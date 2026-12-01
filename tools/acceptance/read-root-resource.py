@@ -1,4 +1,5 @@
 import datetime,http.client,json,os,pathlib,socket,stat,sys,urllib.parse
+from guest_huge_observation import guest_sample
 path,vmuid=sys.argv[1:3]
 if not pathlib.Path(path).is_absolute() or os.path.realpath(path)!=path:raise RuntimeError('Canonical original socket required')
 before=os.stat(path)
@@ -27,4 +28,7 @@ result=request('POST','/dsga/v1/command',{'protocol_version':1,'instance':owner[
 if result['protocol_version']!=1 or result['instance']!=owner['instance'] or result['owner_epoch']!=owner['owner_epoch']:raise RuntimeError('Original Owner changed during read')
 view=result['resource_state'];after=os.stat(path)
 if (before.st_dev,before.st_ino)!=(after.st_dev,after.st_ino) or view['identity']['vm_uid']!=vmuid:raise RuntimeError('Original socket or Guest changed')
-print(json.dumps({'at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'instance':owner['instance'],'ownerEpoch':owner['owner_epoch'],'onlineShrinkProtocol':view.get('online_shrink_protocol_version'),'normalQuotaProtocol':view.get('normal_quota_protocol_version'),'actual':{k:v for k,v in view['actual'].items() if k in ('memory_max_bytes','memory_current_bytes','guest_mem_total_bytes','swap_max_bytes','swap_current_bytes','cgroup_populated')},'heldLimits':None if view.get('held') is None else view['held'].get('limits'),'bootstrapLimits':view['bootstrap'].get('limits')}))
+sample={'at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'instance':owner['instance'],'ownerEpoch':owner['owner_epoch'],'onlineShrinkProtocol':view.get('online_shrink_protocol_version'),'normalQuotaProtocol':view.get('normal_quota_protocol_version'),'actual':{k:v for k,v in view['actual'].items() if k in ('memory_max_bytes','memory_current_bytes','guest_mem_total_bytes','swap_max_bytes','swap_current_bytes','cgroup_populated')},'heldLimits':None if view.get('held') is None else view['held'].get('limits'),'bootstrapLimits':view['bootstrap'].get('limits')}
+if view['actual'].get('huge_array_pools') or any(int(p['pages']) for p in (sample['bootstrapLimits'] or {}).get('huge_pools',())):
+ sample['guestHuge']=guest_sample(view)
+print(json.dumps(sample))

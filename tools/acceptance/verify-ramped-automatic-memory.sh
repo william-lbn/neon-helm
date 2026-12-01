@@ -5,6 +5,7 @@ export NEON_E2E_PG=${1:?Major required} NEON_E2E_CASE=${2:?Case required}
 python3 -B - <<'PY'
 import base64,concurrent.futures,datetime,decimal,hashlib,http.cookiejar,json,math,os,pathlib,re,subprocess,time,urllib.error,urllib.parse,urllib.request,zlib,yaml
 from standard_contract import verify_images
+from standard_business_flavor import catalog_release, check_guest_images, release_sha256
 os.umask(0o077);pg=int(os.environ['NEON_E2E_PG']);caseID=os.environ['NEON_E2E_CASE'];attempt=os.environ.get('NEON_MEMORY_ATTEMPT','003')
 if pg not in (17,18) or not all(re.fullmatch('[0-9]{3}',s) for s in (caseID,attempt)):raise RuntimeError('Invalid acceptance case')
 root=pathlib.Path(os.environ['NEON_SITE_ROOT']);case=root/('business-pg'+str(pg)+'-'+caseID);out=case/('automatic-memory-'+attempt)
@@ -22,11 +23,22 @@ def quantity(value):
  return int(decimal.Decimal(match[1])*factors[match[2]])
 cv=json.loads(run('helm','get','values',entry['release'],'-n',ns,'--all','-o','json'))
 if cv['api']['pgTLSMode']!='verify-full':raise RuntimeError('Verified Proxy TLS required')
-catalogSecret=kube('-n',ns,'get','secret',cv['dsga']['runtimeCatalogSecret']);catalog=next(json.loads(base64.b64decode(v)) for v in catalogSecret['data'].values() if json.loads(base64.b64decode(v)).get('protocol_version')==3);release=next(r for r in catalog['releases'] if int(r['creation']['postgres_version'])==pg);supply=release['creation']['vm']['generic_guest']['supply'];policy=supply['automatic'];low,high=map(lambda t:int(t['vm_memory_bytes']),(supply['targets'][0],supply['targets'][-1]));normalMax=int(supply['targets'][0]['normal_memory_max_bytes'])
+creationRequest=json.loads((case/'creation-intent.private.json').read_text())['request']
+if creationRequest['postgres_version']!=pg:raise RuntimeError('Original acceptance major differs')
+if 'runtimeReleaseSHA256' in business:
+ release=json.loads((case/'selected-runtime.private.json').read_bytes())
+ if release_sha256(release)!=business['runtimeReleaseSHA256']:raise RuntimeError('Original selected release digest differs')
+ release=catalog_release({'releases':[release]},creationRequest)
+else:
+ catalogSecret=kube('-n',ns,'get','secret',cv['dsga']['runtimeCatalogSecret'])
+ catalog=json.loads(base64.b64decode(catalogSecret['data']['catalog.json'],validate=True))
+ release=catalog_release(catalog,creationRequest)
+supply=release['creation']['vm']['generic_guest']['supply'];policy=supply['automatic'];low,high=map(lambda t:int(t['vm_memory_bytes']),(supply['targets'][0],supply['targets'][-1]));normalMax=int(supply['targets'][0]['normal_memory_max_bytes'])
 vms=kube('-n',ns,'get','virtualmachines.vm.neon.tech','-l','neon-control/endpoint-id='+active['endpointID'])['items']
 if len(vms)!=1:raise RuntimeError('Unique active endpoint VM required')
 vm=vms[0];vmName=vm['metadata']['name'];vmUID=vm['metadata']['uid'];podName=vm['status']['podName'];pod=kube('-n',ns,'get','pod',podName);podUID=pod['metadata']['uid'];restart=vm['status'].get('restartCount',0)
 if active.get('vmUID',vmUID)!=vmUID:raise RuntimeError('Active replacement identity changed')
+check_guest_images(vm,release)
 if quantity(vm['status']['memorySize'])!=low:raise RuntimeError('Wait for original minimum capacity before starting new load')
 birth=next(cm for cm in kube('-n',ns,'get','configmaps')['items'] if cm['metadata']['name'].startswith('dsga-b-') and any(o.get('uid')==vmUID for o in cm['metadata'].get('ownerReferences',[])));binding=json.loads(birth['data']['runner.json']);nativeRef=binding['state_claim']
 threshold=(normalMax*int(policy['growThresholdPermille'])+999)//1000;perBytes=min(8<<20,max(1<<20,threshold//20));workers=8;rows=math.ceil(perBytes/1024);workMB=32
@@ -38,6 +50,7 @@ loadSQL="SET statement_timeout='100s'; SET max_parallel_workers_per_gather=0; SE
 out.mkdir(mode=0o700);(out/'load-intent.json').write_text(json.dumps({'sql':loadSQL,'workers':workers,'declaredNormalMaxBytes':normalMax,'growThresholdBytes':threshold,'estimatedPayloadPerClientBytes':perBytes,'changesToPolicyOrVM':False},indent=2)+'\n')
 report={'status':'starting','postgresVersion':pg,'vmUID':vmUID,'podUID':podUID,'node':vm['status']['node'],'minMemoryBytes':low,'maxMemoryBytes':high,'sqlWorkers':workers,'loadTransport':'standard-psql-proxy-verify-full','clientImage':clientContainer['image'],'policyChanged':False,'vmPatchedByTest':False,'businessE2E':'NOT_COMPLETE','guestPhysicalConfirmation':'PENDING_ROOT_WATCH'}
 def save():(out/'receipt.json').write_text(json.dumps(report,indent=2)+'\n')
+report.update(flavorID=release['creation'].get('flavor_id',''),runtimeReleaseSHA256=release_sha256(release))
 save();credentials=kube('-n',ns,'get','secret',cv['api']['existingSecret']);password=base64.b64decode(credentials['data']['admin-password']).decode().strip();service=kube('-n',ns,'get','service',entry['release']+'-api');base='http://'+service['spec']['clusterIP']+':'+str(service['spec']['ports'][0]['port']);jar=http.cookiejar.CookieJar();loginClient=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPCookieProcessor(jar))
 with loginClient.open(urllib.request.Request(base+'/auth/login',data=json.dumps({'username':'admin','password':password}).encode(),headers={'Content-Type':'application/json'}),timeout=30) as response:response.read()
 headers={'Content-Type':'application/json','Cookie':'; '.join(c.name+'='+c.value for c in jar),'X-CSRF-Token':next(c.value for c in jar if c.name=='neon_v2_csrf')};customerPassword=json.loads((case/'creation-intent.private.json').read_text())['request']['password'];endpoint='/api/v1/projects/'+business['projectID']+'/endpoints/'+sqlProof['endpointID']

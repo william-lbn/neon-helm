@@ -5,6 +5,7 @@ import yaml
 from standard_contract import OperationContract,atomic_json,private_state,lock_state,safe_path,verify_images,preflight_image_references
 from standard_contract import require_node_port_free,require_sql_node_port_free,sql_certificate_san,validate_sql_service
 from standard_console import console_identity,install_console_certificate
+from standard_object_entries import preflight_entries
 
 def digest(data):return hashlib.sha256(data).hexdigest()
 def quantity(value):
@@ -110,6 +111,7 @@ class Site:
    if (public['enabled'],public['type'],public.get('nodePort'),api['publicProxyHost'],api['publicProxyPort'],api['pgTLSMode']) != (external,sql['type'],sql.get('nodePort'),sql.get('host',''),sql.get('nodePort',proxy['port']),'verify-full'):
     raise RuntimeError('SQL Service、控制面连接信息、TLS 模式与原站点输入不一致')
    if external:require_sql_node_port_free(sql['nodePort'],self.kube('get','services','-A')['items'])
+  preflight_entries(self)
   refs=set();storageClasses=set()
   def collect(value):
    if isinstance(value,dict):
@@ -164,6 +166,15 @@ class Site:
   self.command('openssl','req','-new','-newkey','rsa:2048','-nodes','-subj','/CN='+host,'-keyout',str(key),'-out',str(csr));self.command('openssl','x509','-req','-in',str(csr),'-CA',str(proxyRoot),'-CAkey',str(proxyKey),'-CAcreateserial','-days','365','-extfile',str(ext),'-out',str(cert));self.secret(core['proxy']['tlsSecret'],{'tls.key':key.read_text(),'tls.crt':cert.read_text(),'ca.crt':proxyRoot.read_text()},type='kubernetes.io/tls');self.secret(control['api']['pgCASecret'],{'ca.crt':proxyRoot.read_text()})
   if 'consolePublicOrigin' in self.config:
    install_console_certificate(self,console_identity(self.config['consolePublicOrigin'],control['service'],self.config['name']))
+  entries=control.get('objectEntrances',{})
+  for role,purpose in [('s3','s3'),('minioConsole','minio-console')]:
+   if role in entries:
+    entry=entries[role];identity=console_identity(entry['origin'],{'type':'NodePort','nodePort':entry['nodePort']},self.config['name'])
+    identity['secret']=entry['tlsSecret']
+    install_console_certificate(self,identity,purpose,role+'Access')
+  if 's3' in entries:
+   keyring={'active':'v1','keys':{'v1':base64.b64encode(secrets.token_bytes(32)).decode('ascii')}}
+   self.secret(control['backendCredentials']['existingSecret'],{'keyring.json':json.dumps(keyring)},immutable=True)
  def checkImages(self,refs):
   verified=verify_images(self.config,refs)
   self.report['harborVerified']=sorted(set(self.report.get('harborVerified',[]))|set(verified));self.save()

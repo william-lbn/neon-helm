@@ -126,6 +126,7 @@
             }
           }
         },
+        "browserRedirectURL": {"type": "string", "pattern": "^https://(\\[[a-fA-F0-9:.]+\\]|[a-zA-Z0-9.-]+):[0-9]{1,5}$"},
         "productStorage": {
           "type": "object",
           "additionalProperties": false,

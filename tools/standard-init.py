@@ -8,6 +8,7 @@ import pathlib
 import re
 from standard_contract import atomic_json, registry_options, safe_path, validate_sql_service
 from standard_console import console_identity
+from standard_object_entries import configure_control, entries_for_site
 
 
 def generate(settings, output, profile=None):
@@ -53,6 +54,8 @@ def generate(settings, output, profile=None):
     console_tls = None
     if 'consolePublicOrigin' in settings:
         console_tls = console_identity(settings['consolePublicOrigin'], console, settings['name'])
+    entries = entries_for_site(settings.get('objectEntrances', {}), settings['name'], console,
+                               console_tls['origin'] if console_tls else None, sql)
     project = settings.get('imageProject', 'neon')
     if not re.fullmatch('[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*', project):
         raise RuntimeError('镜像项目路径无效')
@@ -63,6 +66,9 @@ def generate(settings, output, profile=None):
     config['kubernetesMinor'] = str(settings['kubernetesMinor'])
     config['hostPolicy']['systemBytes'] = str(settings['systemBytes'])
     config['sqlService'] = sql
+    if entries:
+        config['objectEntrances'] = {role: {k: v for k, v in entry.items() if k != 'tlsSecret'}
+                                     for role, entry in entries.items()}
     if console_tls:
         config['consolePublicOrigin'] = console_tls['origin']
     # 发行模板中的摘要保持不变；地址映射不等于搬运镜像或重新认证平台能力。
@@ -92,6 +98,8 @@ def generate(settings, output, profile=None):
                     release['region'] = settings['region']
             elif file.name=='core.json':
                 value['minio']['region'] = settings['objectStoreRegion']
+                if 'minioConsole' in entries:
+                    value['minio']['browserRedirectURL'] = entries['minioConsole']['origin']
             elif file.name=='pageserver.json':value['config'].update(availabilityZone=settings.get('availabilityZone',settings['region']),objectStoreRegion=settings['objectStoreRegion'])
             elif file.name=='control.json':
                 value['service'].update(console)
@@ -99,6 +107,7 @@ def generate(settings, output, profile=None):
                     value['web']['tlsSecret'] = console_tls['secret']
                     value['service']['port'] = 443
                     value['api']['cookieSecure'] = True
+                configure_control(value, entries, config.get('consolePublicOrigin'), core_values['minio']['productStorage'])
                 value['api'].update(publicProxyHost=sql.get('host', ''), publicProxyPort=sql.get('nodePort', proxy['port']))
             atomic_json(output / file.relative_to(profile), value)
         for entry in config['releases'].values():

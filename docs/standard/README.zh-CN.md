@@ -80,12 +80,31 @@ for pg in 17 18; do
 done
 ```
 
+验证 Guest 动态大页时，为 PG17、PG18 各用一个新的业务样本，在创建命令第四个参数显式传入 `guest-hugetlb`。该规格由 API 的 `compute_flavors` 返回。若站点有多个地域，可通过 `NEON_E2E_REGION` 选择。程序会把选中的发行条目保存在样本目录的 `selected-runtime.private.json`，后续负载核对原 VM 的 Guest、Runner 和内核镜像。
+
+```bash
+for pg in 17 18; do
+  bash tools/acceptance/start-business-e2e.sh "$organization" "$pg" 002 guest-hugetlb
+  bash tools/acceptance/verify-business-sql.sh "$pg" 002
+done
+```
+
 对每个当前 Running VM，从真实 VM.status.node 和 Node.InternalIP 找到实际 Host，读取本轮目录、原 VM UID、Node UID、socket 路径与内存 slot。独立观察需具有该 Host 根权限的只读通道及 Python 3，不能拿管理面 manifest 代替：
 
 ```bash
 # 在实际 Host 上执行，参数均来自当前原实例；本命令只读，不改变预算或内存。
 bash tools/acceptance/watch-root-resource.sh SOCKET_PATH VM_UID PRIVATE_OBSERVER_DIR SLOT_BYTES
 ```
+
+大页验收沿用同一原 Host 的 Root 观察器。保留业务增长、收缩、再次增长和最后回落四个阶段的原 `root-observations.jsonl`。观察器按 VM、Compute 和 PG 进程身份记录每个 hstate 的整 Guest 页池、空闲页、已预约页、PG cgroup 的实际用量和内核迁移计数。若运行中缺少原数组登记见证，样本记录 `unknown`。把已经完成的同一实例观测按时间顺序交给下列离线读者；路径变量取自本次样本的实际回执。
+
+```bash
+python3 -B tools/acceptance/guest_huge_observation.py \
+  --case "$NEON_SITE_ROOT/business-pg17-002" --vm-uid "$VM_UID" \
+  --observations "$FIRST_ROOT_LOG" "$SECOND_ROOT_LOG" --output "$PRIVATE_RESULT"
+```
+
+该结果要求整 Guest 池和 PG cgroup 的实际已计费字节均完成往返。它分别保留 cgroup 预约与实际用量。对 PG18 使用本版样本与观测。Host 物理退账单独取自同一 Runner/QEMU 的观测与 Host 账本；还未取得的退账记录为 `unknown`。SQL、WAL 和调度操作结算继续使用各自的原始回执。
 
 确认该实例已取得基线后，在管理节点运行内存验收；每个 PG 分别进行，保留其独立物理增长与回缩回执：
 

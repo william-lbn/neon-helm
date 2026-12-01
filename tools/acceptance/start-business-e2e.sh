@@ -4,12 +4,16 @@ export KUBECONFIG=${KUBECONFIG:?Explicit kubeconfig required}
 export NEON_E2E_ORG=${1:?Organization ID required}
 export NEON_E2E_PG=${2:-17}
 export NEON_E2E_CASE=${3:-001}
+export NEON_E2E_FLAVOR=${4:-${NEON_E2E_FLAVOR:-}}
 python3 -B - <<'PY'
 import base64,concurrent.futures,http.cookiejar,json,os,pathlib,re,secrets,subprocess,time,urllib.error,urllib.parse,urllib.request
 from standard_contract import verify_images
 from standard_console import console_client
+from standard_business_flavor import catalog_release, public_runtime, release_sha256, validate_flavor
 os.umask(0o077);root=pathlib.Path(os.environ['NEON_SITE_ROOT']);pg=int(os.environ['NEON_E2E_PG']);org=os.environ['NEON_E2E_ORG'];case=os.environ['NEON_E2E_CASE']
 if not re.fullmatch('[0-9]{3}',case):raise RuntimeError('Invalid E2E case ID')
+flavor=os.environ['NEON_E2E_FLAVOR']
+validate_flavor(flavor)
 out=root/('business-pg'+str(pg)+'-'+case)
 if out.exists():raise SystemExit('Business request exists; inspect original operation and idempotency key')
 if pg not in (17,18) or not re.fullmatch(r'org_[a-z0-9]+',org):raise RuntimeError('Invalid E2E selection')
@@ -70,8 +74,12 @@ status,headers,login=request('/auth/login',{'username':'admin','password':passwo
 if status!=200:raise RuntimeError('Public API login failed')
 status,headers,caps=request('/api/v1/capabilities')
 (out/'capabilities.json').write_text(json.dumps(caps,indent=2)+'\n')
-runtime=next(r for r in caps['postgres_runtimes'] if r['postgres_version']==pg and r['create_enabled'])
+runtime=public_runtime(caps,pg,flavor,os.environ.get('NEON_E2E_REGION',''))
 intent={'organization':org,'idempotencyKey':'helm-e2e-'+secrets.token_hex(16),'request':{'name':'Helm E2E PG'+str(pg)+' '+time.strftime('%H%M%S')+' '+secrets.token_hex(3),'password':secrets.token_urlsafe(24),'default_branch_name':'main','postgres_version':pg,'region_id':runtime['region_id'],'autoscaling':runtime['bounds']}}
+if flavor:intent['request']['flavor_id']=flavor
+release=catalog_release(catalog,intent['request'])
+(out/'selected-runtime.private.json').write_text(json.dumps(release,indent=2)+'\n')
+report.update(flavorID=release['creation'].get('flavor_id',''),regionID=release['region'],runtimeReleaseSHA256=release_sha256(release))
 (out/'creation-intent.private.json').write_text(json.dumps(intent,indent=2)+'\n')
 report.update(status='create-submitted',creationEnabled=True);save()
 status,headers,response=request('/api/v1/organizations/'+org+'/projects',intent['request'],{'Idempotency-Key':intent['idempotencyKey']})

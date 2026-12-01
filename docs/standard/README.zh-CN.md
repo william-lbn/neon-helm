@@ -137,3 +137,13 @@ Root 资源读取未确认时关闭准入仍是正确选择。已修复已结清
 镜像构建早于最终 Git 提交，其已记录的基线加补丁不能改称为后来提交 SHA 的完整可重现认证。全量镜像与源码发行重新对齐按用户要求后续进行；当前实际所需制品已先发布 Harbor、精确摘要预检后才使用。
 
 权限边界补充：placement.allowedNodeNames 只是放置筛选，开放筛选不能代表全局 Node 写授权。Agent 的 Node GET 与 Scheduler 的 Node GET/PATCH 都由本次可信 dsga.hostIdentities 的完整键集合生成非空 resourceNames；空可信集合直接拒绝。新增 Node 必须先完成可信登记和相应发行更新，不能借空列表扩大全局权限。本次 1、5、16 Host 渲染回归及实际 Kubernetes SubjectAccessReview 均核验该边界；Agent 始终无 Node PATCH 权限。
+
+## 控制面原位升级预演
+
+已有安装升级控制面前，可在管理节点对目标包运行服务端预演。输入保留原安装目录、站点仓库和有效 Helm values。
+
+```sh
+python3 -B neon-standard/tools/standard-control-preview.py --site-operation "$original_site_operation" --out "$new_preview_dir"
+```
+
+回执包含原集群、命名空间、release 修订、API/Worker/Web 的实际目标镜像与资源差异。需要同时轮换运行目录时，提供 `--catalog-file` 和已验证过站点接线的候选文件。预演记录该文件摘要与目标 Secret 引用。运行时资格、业务数据保全、正式升级和升级后的 SQL 读回各自保存回执。

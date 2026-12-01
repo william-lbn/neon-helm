@@ -39,14 +39,14 @@ def console_identity(origin, service, site_name):
     return {'origin': origin, 'san': san, 'secret': 'console-tls-' + suffix}
 
 
-def install_console_certificate(site, identity):
+def install_console_certificate(site, identity, purpose='console', receipt_key='consoleAccess'):
     directory = site.state / 'pki'
-    ca_key, ca = site.rootCA('console-root')
-    key, csr, leaf, extensions = [directory / ('console.' + ext) for ext in ('key', 'csr', 'crt', 'cnf')]
+    ca_key, ca = site.rootCA(purpose + '-root')
+    key, csr, leaf, extensions = [directory / (purpose + '.' + ext) for ext in ('key', 'csr', 'crt', 'cnf')]
     extensions.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n'
                           'extendedKeyUsage=serverAuth\nsubjectAltName=' + identity['san'] + '\n')
     site.command('openssl', 'req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
-                 '-nodes', '-subj', '/CN=Neon Console', '-keyout', str(key), '-out', str(csr))
+                 '-nodes', '-subj', '/CN=Neon ' + purpose.title(), '-keyout', str(key), '-out', str(csr))
     site.command('openssl', 'x509', '-req', '-in', str(csr), '-CA', str(ca), '-CAkey', str(ca_key),
                  '-CAcreateserial', '-days', '365', '-extfile', str(extensions), '-out', str(leaf))
     check = '-verify_ip' if identity['san'].startswith('IP:') else '-verify_hostname'
@@ -54,7 +54,7 @@ def install_console_certificate(site, identity):
                  '-CAfile', str(ca), str(leaf))
     resource = site.secret(identity['secret'], {'tls.crt': leaf.read_text(), 'tls.key': key.read_text()},
                            type='kubernetes.io/tls', immutable=True)
-    site.report['consoleAccess'] = {'origin': identity['origin'], 'secret': identity['secret'],
+    site.report[receipt_key] = {'origin': identity['origin'], 'secret': identity['secret'],
                                     'secretUID': resource['metadata']['uid'],
                                     'caSHA256': hashlib.sha256(ca.read_bytes()).hexdigest()}
     site.save()

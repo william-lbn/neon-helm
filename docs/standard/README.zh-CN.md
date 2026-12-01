@@ -6,6 +6,10 @@
 
 ## 站点边界与前置
 
+启用内网对象入口时，在标准站点输入中声明 `consolePublicOrigin`，并在 `objectEntrances` 中按需提供 `s3` 或 `minioConsole`。各入口的 `origin` 为私有 HTTPS 根地址，带显式的 `nodePort`；所有公开 Service 的端口均须独占。`minioConsole` 另需 `sourceCIDRs` 与 `nodeName`。管理地址使用独立主机名或 IP，解析到该节点的 InternalIP，且 Kubernetes 主机名标签与 `nodeName` 相同。入口的 TLS Secret UID、CA 摘要和地址分别记录在原部署回执的 `s3Access`、`minioConsoleAccess`。将对应公有根证书 `pki/s3-root.crt` 或 `pki/minio-console-root.crt` 分发给需要的内网客户端。
+
+应用 SDK 使用开通分支时颁发的端点、访问密钥、签名区域与 path-style 地址；分支端点形如 `https://<S3 主机>:<端口>/s3/<branch>`。TLS 监听转发到原应用 S3 服务。MinIO 管理员使用原 MinIO Secret 的凭据和自己的管理地址。MinIO 的后端存储地址保持集群内可达；其原始 S3 分享链接的可达范围取决于该地址。管理端口不颁发应用分支密钥。
+
 历史验收采用一个 RKE2 集群和 5 个 worker；这不是通用方案的主机或节点数量要求。当前发行资格要求 Kubernetes 1.36，并在输入显式声明 kubernetesMinor；其他小版本需要独立资格，不能仅改版本开关。当前资格范围为 linux/amd64、KVM、声明的本地存储与内网镜像仓库。内置 MinIO 使用明确许可的实验 HTTP 配置；Compute 管理和 SQL 客户端分别校验 CA 与 verify-full。这不是生产 HA、全链路 TLS、外部 S3 或多站点共享 Host 域的验收。
 
 平台先提供 Kubernetes 管理凭据、Ready/可调度且有 KVM 资源的 worker、网络附件 CRD、共享 cert-manager、实际 StorageClass 和可用的 Harbor 摘要镜像。系统组件按当前原生发行使用 kube-system/neonvm-system；产品空间可配置，独立平台空间沿原生协议采用 neon-control-*。所有普通 Pod（包括 init container）必须有明确的内存硬限；入口检查实际值，缺失时拒绝初始化，不能以估算容量填平。

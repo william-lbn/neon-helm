@@ -208,7 +208,7 @@
     "enabled": true,
     "image": {
       "pullPolicy": "IfNotPresent",
-      "reference": "registry.invalid/neon/dsga403-control-web@sha256:1f90bfdaa6da49d4b64ed5b8da6842e2d84ba3acbfcd9abd3ddf9b35a8bfde99"
+      "reference": "registry.invalid/neon/dsga403-control-web@sha256:901d2218d13bd82aaed9c358ac27329e2fb9ffdc9b57ea23aedd170ee8535265"
     },
     "replicaCount": 1,
     "resources": {

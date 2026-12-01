@@ -3,6 +3,7 @@
 import argparse,base64,copy,decimal,fcntl,hashlib,json,os,pathlib,re,secrets,subprocess,time,urllib.parse,urllib.request
 import yaml
 from standard_contract import OperationContract,atomic_json,private_state,lock_state,safe_path,verify_images,preflight_image_references
+from standard_contract import require_sql_node_port_free,sql_certificate_san,validate_sql_service
 
 def digest(data):return hashlib.sha256(data).hexdigest()
 def quantity(value):
@@ -93,6 +94,14 @@ class Site:
  def preflight(self):
   version=self.kube('version')['serverVersion'];minor=re.sub('[^0-9]','',version['minor'])
   if version['major']!='1' or minor!=self.config['kubernetesMinor']:raise RuntimeError('实际 Kubernetes 版本与显式站点及发行资格不一致，尚未创建产品资源')
+  # 旧站点冻结输入没有 sqlService，继续按原值恢复。新站点先确认 SQL 入口值及端口占用，再创建资源。
+  if 'sqlService' in self.config:
+   control=self.values['control'];proxy=self.values['core']['proxy']['service'];public=proxy['public']
+   sql=validate_sql_service(self.config['sqlService'],control['service']);external=sql['type']=='NodePort'
+   api=control['api']
+   if (public['enabled'],public['type'],public.get('nodePort'),api['publicProxyHost'],api['publicProxyPort'],api['pgTLSMode']) != (external,sql['type'],sql.get('nodePort'),sql.get('host',''),sql.get('nodePort',proxy['port']),'verify-full'):
+    raise RuntimeError('SQL Service、控制面连接信息、TLS 模式与原站点输入不一致')
+   if external:require_sql_node_port_free(sql['nodePort'],self.kube('get','services','-A')['items'])
   refs=set();storageClasses=set()
   def collect(value):
    if isinstance(value,dict):
@@ -137,7 +146,11 @@ class Site:
    enc=lambda b:base64.urlsafe_b64encode(b).rstrip(b'=');message=enc(b'{"alg":"EdDSA","typ":"JWT"}')+b'.'+enc(json.dumps({'scope':scope},separators=(',',':')).encode());path=self.state/'pki/jwt-input.private';path.write_bytes(message);signature=self.command('openssl','pkeyutl','-sign','-rawin','-inkey',str(sign),'-in',str(path));return (message+b'.'+enc(signature)).decode()
   self.secret(mgmt['authSecret'],{'public_key':public,'pageserver_token':jwt('pageserverapi'),'safekeeper_token':jwt('safekeeperdata'),'peer_token':jwt('admin')});self.secret(adapter['storageManagement']['profile']['credential_secret_name'],{'public_key':public,'ca.crt':ca,'observe_token':jwt('scrubber')});self.secret(mgmt['pageserverUpcallSecret'],{'token':jwt('generations_api'),'ca.crt':ca})
   catalog=json.loads((self.base/self.config['catalogTemplate']).read_text());client=catalog['releases'][0]['creation']['storage']['credential_secret_name'];self.secret(client,{'public_key':public,'ca.crt':ca,'observe_token':jwt('scrubber'),'create_token':jwt('pageserverapi')})
-  proxyKey,proxyRoot=self.rootCA('proxy-root');directory=self.state/'pki';key=directory/'proxy.key';csr=directory/'proxy.csr';cert=directory/'proxy.crt';host=control['api']['proxyHost'];ext=directory/'proxy-ext.cnf';ext.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:'+host+',DNS:proxy,DNS:proxy.'+ns+'.svc\n')
+  proxyKey,proxyRoot=self.rootCA('proxy-root');directory=self.state/'pki';key=directory/'proxy.key';csr=directory/'proxy.csr';cert=directory/'proxy.crt';host=control['api']['proxyHost'];ext=directory/'proxy-ext.cnf'
+  sans=['DNS:'+host,'DNS:proxy','DNS:proxy.'+ns+'.svc']
+  sql=self.config.get('sqlService',{})
+  if sql.get('type')=='NodePort':sans.append(sql_certificate_san(sql['host']))
+  ext.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName='+','.join(dict.fromkeys(sans))+'\n')
   self.command('openssl','req','-new','-newkey','rsa:2048','-nodes','-subj','/CN='+host,'-keyout',str(key),'-out',str(csr));self.command('openssl','x509','-req','-in',str(csr),'-CA',str(proxyRoot),'-CAkey',str(proxyKey),'-CAcreateserial','-days','365','-extfile',str(ext),'-out',str(cert));self.secret(core['proxy']['tlsSecret'],{'tls.key':key.read_text(),'tls.crt':cert.read_text(),'ca.crt':proxyRoot.read_text()},type='kubernetes.io/tls');self.secret(control['api']['pgCASecret'],{'ca.crt':proxyRoot.read_text()})
  def checkImages(self,refs):
   verified=verify_images(self.config,refs)

@@ -3,6 +3,7 @@ import contextlib
 import base64
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import pathlib
@@ -18,6 +19,46 @@ import urllib.request
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def sql_certificate_san(host):
+    """校验对客户端公布的 SQL 主机，并生成同一主机的证书 SAN。"""
+    if not isinstance(host, str) or not host or len(host) > 253 or host.lower() == 'localhost':
+        raise RuntimeError('SQL NodePort 必须声明内网 DNS 名称或 IPv4 地址')
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        labels = host.split('.')
+        dns_label = r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+        if not all(re.fullmatch(dns_label, part) for part in labels) or all(part.isdigit() for part in labels):
+            raise RuntimeError('SQL NodePort 的 DNS 证书名称无效') from None
+        return 'DNS:' + host
+    if address.version != 4 or address.is_unspecified or address.is_loopback or address.is_link_local or address.is_multicast:
+        raise RuntimeError('SQL NodePort 当前仅支持可路由的 IPv4 地址或 DNS 名称')
+    return 'IP:' + str(address)
+
+
+def validate_sql_service(value, console):
+    if not isinstance(value, dict):
+        raise RuntimeError('sqlService 必须是对象')
+    if value == {'type': 'ClusterIP'}:
+        return value.copy()
+    if set(value) != {'type', 'nodePort', 'host'} or value['type'] != 'NodePort':
+        raise RuntimeError('sqlService 仅允许 ClusterIP，或明确声明 host 与 nodePort 的 NodePort')
+    port = value['nodePort']
+    if type(port) is not int or not 30000 <= port <= 32767:
+        raise RuntimeError('SQL NodePort 必须为 30000..32767 内的整数')
+    if console.get('type') == 'NodePort' and console.get('nodePort') == port:
+        raise RuntimeError('SQL 与控制台不得使用同一个 NodePort')
+    sql_certificate_san(value['host'])
+    return value.copy()
+
+
+def require_sql_node_port_free(port, services):
+    for service in services:
+        spec = service.get('spec', {})
+        if spec.get('healthCheckNodePort') == port or any(item.get('nodePort') == port for item in spec.get('ports', [])):
+            raise RuntimeError('SQL NodePort 已被集群中的 Service 占用，尚未创建本次产品资源')
 
 
 def safe_path(path):

@@ -6,7 +6,7 @@ import json
 import os
 import pathlib
 import re
-from standard_contract import atomic_json, registry_options, safe_path
+from standard_contract import atomic_json, registry_options, safe_path, validate_sql_service
 
 
 def generate(settings, output, profile=None):
@@ -48,6 +48,7 @@ def generate(settings, output, profile=None):
         raise RuntimeError('consoleService 只能声明 ClusterIP 或明确的 NodePort')
     if console['type']=='NodePort' and (not isinstance(console.get('nodePort'),int) or not 30000<=console['nodePort']<=32767):
         raise RuntimeError('当前 Chart 的 NodePort 模式要求显式声明 30000..32767 端口；默认 ClusterIP 不占固定节点端口')
+    sql = validate_sql_service(settings.get('sqlService', {'type': 'ClusterIP'}), console)
     project = settings.get('imageProject', 'neon')
     if not re.fullmatch('[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*', project):
         raise RuntimeError('镜像项目路径无效')
@@ -57,6 +58,7 @@ def generate(settings, output, profile=None):
     config['computeNodeSelector'] = settings['computeNodeSelector']
     config['kubernetesMinor'] = str(settings['kubernetesMinor'])
     config['hostPolicy']['systemBytes'] = str(settings['systemBytes'])
+    config['sqlService'] = sql
     # 发行模板中的摘要保持不变；地址映射不等于搬运镜像或重新认证平台能力。
     prefix = settings['registry'] + '/' + project + '/'
     def rewrite(value):
@@ -68,16 +70,26 @@ def generate(settings, output, profile=None):
             return value.replace('registry.invalid/neon/', prefix)
         return value
     output = safe_path(output)
+    core_values = rewrite(json.loads((profile / 'values/core.json').read_text()))
+    proxy = core_values['proxy']['service']
+    public = proxy['public']
+    public.update(enabled=sql['type'] == 'NodePort', type=sql['type'])
+    public.pop('nodePort', None)
+    if public['enabled']:
+        public['nodePort'] = sql['nodePort']
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     try:
         for file in [profile / config['catalogTemplate']] + [profile / entry['values'] for entry in config['releases'].values()]:
-            value = rewrite(json.loads(file.read_text()))
+            value = core_values if file.name == 'core.json' else rewrite(json.loads(file.read_text()))
             if file == profile / config['catalogTemplate']:
                 for release in value['releases']:
                     release['region'] = settings['region']
-            elif file.name=='core.json':value['minio']['region']=settings['objectStoreRegion']
+            elif file.name=='core.json':
+                value['minio']['region'] = settings['objectStoreRegion']
             elif file.name=='pageserver.json':value['config'].update(availabilityZone=settings.get('availabilityZone',settings['region']),objectStoreRegion=settings['objectStoreRegion'])
-            elif file.name=='control.json':value['service'].update(console)
+            elif file.name=='control.json':
+                value['service'].update(console)
+                value['api'].update(publicProxyHost=sql.get('host', ''), publicProxyPort=sql.get('nodePort', proxy['port']))
             atomic_json(output / file.relative_to(profile), value)
         for entry in config['releases'].values():
             entry['chart'] = str((profile / entry['chart']).resolve())

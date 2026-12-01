@@ -34,6 +34,8 @@ python3 -B tools/standard-site.py install --site /secure/site-config/site.json -
 
 默认控制台与 MinIO 使用 ClusterIP，不预占固定 NodePort。控制台如需 NodePort，在输入 consoleService 中明确声明 type 与 nodePort；节点 IP 由访问方选择。对象存储区域由 objectStoreRegion 声明，区域和可用区不从实验主机名称推导。组件资源和持久卷容量等细项可在生成的 values 中于首次安装前确定；完整输入锁会拒绝安装接续时混入修改后的值。
 
+新站点默认也仅通过集群内部 Proxy 提供 PostgreSQL；`sqlService` 可显式选择 `{"type":"ClusterIP"}`。要公开给内网 SQL 客户端，设置 `{"type":"NodePort","host":"pg.site.example","nodePort":31543}`，其中 host 使用站点真实可达 DNS 或 IPv4 地址。安装前核对控制台端口与集群现有 Service 的端口占用，生成的 API 连接信息与原 PostgreSQL Proxy TLS 证书使用同一 host，客户端导入站点 Proxy CA 以 `sslmode=verify-full` 验证。原公开 Proxy Service 仍走 PostgreSQL TCP，端点选择协议不变。已有冻结 `site.json` 依据自己的旧入口配置接续。
+
 state 必须是本机所有、权限 0700 的专用目录。先为独占环境选择新的目录；不要把生产或另一站点的 namespace 声明为待清理范围。
 
 入口先确认没有旧 release、VM、Host 域或产品 PV，再生成全新密码、标准 Base64 幂等密钥、存储签名材料与证书。Namespace 的 Helm 归属只允许绑定本次入口已创建、UID 匹配的对象，不接管其他站点。

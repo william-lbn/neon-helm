@@ -4,6 +4,7 @@
   "objectStoreRegion": "us-east-1",
   "kubernetesMinor": "36",
   "consoleService": {"type": "ClusterIP"},
+  "sqlService": {"type": "ClusterIP"},
   "kubeconfig": "/CONFIGURE/cluster-kubeconfig",
   "registry": "registry.invalid",
   "imageProject": "neon",

@@ -1,9 +1,12 @@
 set -eu
-export PYTHONPATH="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)${PYTHONPATH:+:$PYTHONPATH}"
+toolDir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+export PYTHONPATH="$toolDir:$toolDir/..${PYTHONPATH:+:$PYTHONPATH}"
 export KUBECONFIG=${KUBECONFIG:?Explicit kubeconfig required}
 export NEON_E2E_PG=${1:?Major required} NEON_E2E_CASE=${2:?Case required}
 python3 -B - <<'PY'
-import base64,concurrent.futures,datetime,decimal,hashlib,http.cookiejar,json,math,os,pathlib,re,subprocess,time,urllib.error,urllib.parse,urllib.request,zlib,yaml
+import base64,concurrent.futures,datetime,decimal,http.cookiejar,json,math,os,pathlib,re,subprocess,time,urllib.error,urllib.parse,urllib.request,uuid,yaml
+from memory_app_probe import ContinuousSQLProbe
+from memory_cycle import check_journal_identity, next_settled_resize, policy_generation, read_journal, wal_position
 from standard_contract import verify_images
 from standard_console import console_client
 from standard_business_flavor import catalog_release, check_guest_images, release_sha256
@@ -12,6 +15,7 @@ if pg not in (17,18) or not all(re.fullmatch('[0-9]{3}',s) for s in (caseID,atte
 root=pathlib.Path(os.environ['NEON_SITE_ROOT']);case=root/('business-pg'+str(pg)+'-'+caseID);out=case/('automatic-memory-'+attempt)
 if out.exists():raise SystemExit('Original load exists; inspect its running state, never replay unknown requests')
 business=json.loads((case/'receipt.json').read_text());sqlProof=json.loads((case/'sql-001/receipt.json').read_text())
+creation=json.loads((case/'creation-intent.private.json').read_text())['request']
 active=json.loads((case/'active-compute.json').read_text()) if (case/'active-compute.json').exists() else {'endpointID':sqlProof['endpointID']}
 sqlProof=dict(sqlProof,endpointID=active['endpointID'])
 if business.get('operationStatus')!='succeeded' or sqlProof.get('sql')!='PASS':raise RuntimeError('Public creation and verified SQL must pass first')
@@ -24,16 +28,15 @@ def quantity(value):
  return int(decimal.Decimal(match[1])*factors[match[2]])
 cv=json.loads(run('helm','get','values',entry['release'],'-n',ns,'--all','-o','json'))
 if cv['api']['pgTLSMode']!='verify-full':raise RuntimeError('Verified Proxy TLS required')
-creationRequest=json.loads((case/'creation-intent.private.json').read_text())['request']
-if creationRequest['postgres_version']!=pg:raise RuntimeError('Original acceptance major differs')
+if creation['postgres_version']!=pg:raise RuntimeError('Original acceptance major differs')
 if 'runtimeReleaseSHA256' in business:
  release=json.loads((case/'selected-runtime.private.json').read_bytes())
  if release_sha256(release)!=business['runtimeReleaseSHA256']:raise RuntimeError('Original selected release digest differs')
- release=catalog_release({'releases':[release]},creationRequest)
+ release=catalog_release({'releases':[release]},creation)
 else:
  catalogSecret=kube('-n',ns,'get','secret',cv['dsga']['runtimeCatalogSecret'])
  catalog=json.loads(base64.b64decode(catalogSecret['data']['catalog.json'],validate=True))
- release=catalog_release(catalog,creationRequest)
+ release=catalog_release(catalog,creation)
 supply=release['creation']['vm']['generic_guest']['supply'];policy=supply['automatic'];low,high=map(lambda t:int(t['vm_memory_bytes']),(supply['targets'][0],supply['targets'][-1]));normalMax=int(supply['targets'][0]['normal_memory_max_bytes'])
 vms=kube('-n',ns,'get','virtualmachines.vm.neon.tech','-l','neon-control/endpoint-id='+active['endpointID'])['items']
 if len(vms)!=1:raise RuntimeError('Unique active endpoint VM required')
@@ -41,6 +44,14 @@ vm=vms[0];vmName=vm['metadata']['name'];vmUID=vm['metadata']['uid'];podName=vm['
 if active.get('vmUID',vmUID)!=vmUID:raise RuntimeError('Active replacement identity changed')
 check_guest_images(vm,release)
 if quantity(vm['status']['memorySize'])!=low:raise RuntimeError('Wait for original minimum capacity before starting new load')
+targets={int(target['vmMemoryBytes']):int(target['buffers']) for target in policy['targets']}
+if list(targets)!=[low,high] or normalMax>=int(supply['targets'][-1]['normal_memory_max_bytes']):
+ raise RuntimeError('This acceptance requires a qualified two-target policy with distinct normal limits')
+normalLimits={int(target['vm_memory_bytes']):int(target['normal_memory_max_bytes']) for target in supply['targets']}
+baselineJournal=read_journal(vm)
+if baselineJournal['active'] is not None or not baselineJournal.get('pg_instance'):
+ raise RuntimeError('An idle original journal and established PG identity are required before load')
+cursor=int(baselineJournal['sequence'])
 birth=next(cm for cm in kube('-n',ns,'get','configmaps')['items'] if cm['metadata']['name'].startswith('dsga-b-') and any(o.get('uid')==vmUID for o in cm['metadata'].get('ownerReferences',[])));binding=json.loads(birth['data']['runner.json']);nativeRef=binding['state_claim']
 threshold=(normalMax*int(policy['growThresholdPermille'])+999)//1000;perBytes=min(8<<20,max(1<<20,threshold//20));workers=8;rows=math.ceil(perBytes/1024);workMB=32
 if workers*perBytes>normalMax//2:raise RuntimeError('Bounded SQL load would exceed half the original normal budget')
@@ -49,15 +60,19 @@ siteConfig=json.loads(pathlib.Path(json.loads((root/'site.json').read_text())['s
 verify_images(siteConfig,set(json.loads((case/'harbor-images.json').read_text())['available']+[clientContainer['image']]))
 loadSQL="SET statement_timeout='100s'; SET max_parallel_workers_per_gather=0; SET jit=off; SET work_mem='"+str(workMB)+"MB'; WITH ordered AS MATERIALIZED (SELECT repeat(md5(g::text),32) AS payload FROM generate_series(1,"+str(rows)+") g ORDER BY payload) SELECT count(*)::integer, pg_sleep(65) FROM ordered"
 out.mkdir(mode=0o700);(out/'load-intent.json').write_text(json.dumps({'sql':loadSQL,'workers':workers,'declaredNormalMaxBytes':normalMax,'growThresholdBytes':threshold,'estimatedPayloadPerClientBytes':perBytes,'changesToPolicyOrVM':False},indent=2)+'\n')
-report={'status':'starting','postgresVersion':pg,'vmUID':vmUID,'podUID':podUID,'node':vm['status']['node'],'minMemoryBytes':low,'maxMemoryBytes':high,'sqlWorkers':workers,'loadTransport':'standard-psql-proxy-verify-full','clientImage':clientContainer['image'],'policyChanged':False,'vmPatchedByTest':False,'businessE2E':'NOT_COMPLETE','guestPhysicalConfirmation':'PENDING_ROOT_WATCH'}
-def save():(out/'receipt.json').write_text(json.dumps(report,indent=2)+'\n')
+report={'status':'starting','postgresVersion':pg,'vmUID':vmUID,'podUID':podUID,'node':vm['status']['node'],'runnerBirthUID':birth['metadata']['uid'],'runnerStateUID':nativeRef['uid'],'pgInstance':baselineJournal['pg_instance'],'baselineJournalSequence':cursor,'minMemoryBytes':low,'maxMemoryBytes':high,'sqlWorkers':workers,'loadTransport':'standard-psql-proxy-verify-full','clientImage':clientContainer['image'],'policyChanged':False,'vmPatchedByTest':False,'businessE2E':'NOT_COMPLETE','guestPhysicalConfirmation':'PENDING_ROOT_WATCH','phases':{},'loadWaves':{}}
+def save():
+ temp=out/'receipt.tmp'
+ temp.write_text(json.dumps(report,indent=2)+'\n')
+ temp.replace(out/'receipt.json')
 report.update(flavorID=release['creation'].get('flavor_id',''),runtimeReleaseSHA256=release_sha256(release))
 save();credentials=kube('-n',ns,'get','secret',cv['api']['existingSecret']);password=base64.b64decode(credentials['data']['admin-password']).decode().strip()
 base,jar,client=console_client(json.loads((root/'site.json').read_text())['deploymentReceipt'],cv,entry,kube)
 with client.open(urllib.request.Request(base+'/auth/login',data=json.dumps({'username':'admin','password':password}).encode(),headers={'Content-Type':'application/json'}),timeout=30) as response:response.read()
-headers={'Content-Type':'application/json','X-CSRF-Token':next(c.value for c in jar if c.name=='neon_v2_csrf')};customerPassword=json.loads((case/'creation-intent.private.json').read_text())['request']['password'];endpoint='/api/v1/projects/'+business['projectID']+'/endpoints/'+sqlProof['endpointID']
-def query(suffix,sql,timeout=110):
- request=urllib.request.Request(base+endpoint+suffix,data=json.dumps({'password':customerPassword,'sql':sql}).encode(),headers=headers)
+headers={'Content-Type':'application/json','X-CSRF-Token':next(c.value for c in jar if c.name=='neon_v2_csrf')};customerPassword=creation['password'];endpoint='/api/v1/projects/'+business['projectID']+'/endpoints/'+sqlProof['endpointID']
+def query(suffix,sql=None,timeout=110):
+ payload=None if sql is None else json.dumps({'password':customerPassword,'sql':sql}).encode()
+ request=urllib.request.Request(base+endpoint+suffix,data=payload,headers=headers)
  try:
   with client.open(request,timeout=timeout) as response:return response.status,json.load(response)
  except urllib.error.HTTPError as error:
@@ -66,67 +81,201 @@ def query(suffix,sql,timeout=110):
   return error.code,body
 def dataCheck(label):
  for attempt in range(8):
-  code,body=query('/query',"SELECT count(*)::integer, sum(id)::bigint, md5(string_agg(payload, ',' ORDER BY id)), pg_current_wal_lsn()::text FROM public.helm_acceptance",45)
+  code,body=query('/query',"SELECT count(*)::integer, sum(id)::bigint, md5(string_agg(payload, ',' ORDER BY id)), pg_current_wal_flush_lsn()::text, pg_postmaster_start_time()::text FROM public.helm_acceptance",45)
   (out/(label+'-attempt'+str(attempt)+'.json')).write_text(json.dumps({'httpStatus':code,'body':body},indent=2)+'\n')
   if code==200:
    row=body['rows'][0]
    if row[:3]!=[sqlProof['rowCount'],sqlProof['sumID'],sqlProof['dataChecksum']]:raise RuntimeError('Committed data changed during automatic resize')
-   return {'rowCount':row[0],'sumID':row[1],'dataChecksum':row[2],'walLSN':row[3]}
+   return {'rowCount':row[0],'sumID':row[1],'dataChecksum':row[2],'walLSN':row[3],'postmasterStartedAt':row[4]}
   if not body.get('retryable'):raise RuntimeError('Data verification read refused; inspect original response')
   time.sleep(2)
  raise RuntimeError('Bounded data verification read did not complete')
-report['before']=dataCheck('before');report['status']='load-submitted';save();print(json.dumps(report),flush=True)
-identityCode,identityBody=query('/query',"SELECT current_database(),current_user",30)
+report['before']=dataCheck('before')
+identityCode,identityBody=query('/query',"SELECT current_database(),current_user,current_setting('block_size')::integer",30)
 if identityCode!=200:raise RuntimeError('Current endpoint SQL identity unavailable')
-database,role=identityBody['rows'][0];publicCA=kube('-n',ns,'get','secret',cv['api']['pgCASecret'])['data']['ca.crt'];selector='ep-'+sqlProof['endpointID'].removeprefix('ep_')
-checkCode,checkBody=query('/query',"SELECT count(*)::integer FROM pg_stat_activity WHERE usename=current_user AND datname=current_database() AND pid<>pg_backend_pid() AND state='active'",30)
-(out/'prior-load-activity.json').write_text(json.dumps({'httpStatus':checkCode,'body':checkBody},indent=2)+'\n')
-if checkCode!=200 or checkBody['rows'][0][0]!=0:raise RuntimeError('Original SQL load may still be active; do not submit another load')
+database,role,blockSize=identityBody['rows'][0];publicCA=kube('-n',ns,'get','secret',cv['api']['pgCASecret'])['data']['ca.crt'];selector='ep-'+sqlProof['endpointID'].removeprefix('ep_')
+def confirm_load_idle(wave,app_name=None):
+ sql="SELECT count(*)::integer FROM pg_stat_activity WHERE usename=current_user AND datname=current_database() AND pid<>pg_backend_pid() AND state='active'"
+ if app_name is not None:
+  if not re.fullmatch(r'neon-memory-app-[0-9a-f]{32}',app_name):
+   raise RuntimeError('Unexpected original SQL probe application name')
+  sql+=" AND application_name <> '"+app_name+"'"
+ code,body=query('/query',sql,30)
+ (out/f'prior-load-activity-{wave}.json').write_text(json.dumps({'httpStatus':code,'body':body},indent=2)+'\n')
+ if code!=200 or body['rows'][0][0]!=0:
+  raise RuntimeError('Original SQL load may still be active; do not submit another load')
 clientScript='''set -eu
 umask 077
+cert_path="$1"
 read -r public_ca
 read -r PGPASSWORD
 export PGPASSWORD
-printf '%s' "$public_ca" | base64 -d > "$1"
-trap 'rm -f -- "$1"' EXIT
-export PGHOST="$2" PGPORT="$3" PGUSER="$4" PGDATABASE="$5" PGSSLMODE=verify-full PGSSLROOTCERT="$1" PGCONNECT_TIMEOUT=15 PGOPTIONS="endpoint=$6" PGAPPNAME="$8"
-psql -X -w -At --set=ON_ERROR_STOP=1 -c "$7"
+printf '%s' "$public_ca" | base64 -d > "$cert_path"
+trap 'rm -f -- "$cert_path"' EXIT
+export PGHOST="$2" PGPORT="$3" PGUSER="$4" PGDATABASE="$5" PGSSLMODE=verify-full PGSSLROOTCERT="$cert_path" PGCONNECT_TIMEOUT=15 PGOPTIONS="endpoint=$6" PGAPPNAME="$7"
+shift 7
+psql -X -w -q -A -t --set=ON_ERROR_STOP=1 "$@"
 '''
-def load(index):
+def psql_client(app,path,*args):
+ return ['kubectl','-n',metadata['namespace'],'exec','-i',clientPod['metadata']['name'],'-c',
+         clientContainer['name'],'--','sh','-ec',clientScript,'--',path,cv['api']['proxyHost'],
+         str(cv['api']['proxyPort']),role,database,selector,app,*args]
+
+clientInput=publicCA+'\n'+customerPassword+'\n'
+probe=None
+probeFinished=False
+
+def load(wave,index):
  time.sleep(index*5)
  try:
-  path='/tmp/neon-memory-pg'+str(pg)+'-'+caseID+'-'+attempt+'-'+str(index)+'.ca.crt';app='neon-memory-e2e-'+str(pg)+'-'+caseID+'-'+str(index)
-  result=subprocess.run(['kubectl','-n',metadata['namespace'],'exec','-i',clientPod['metadata']['name'],'-c',clientContainer['name'],'--','sh','-ec',clientScript,'--',path,cv['api']['proxyHost'],str(cv['api']['proxyPort']),role,database,selector,loadSQL,app],input=publicCA+'\n'+customerPassword+'\n',capture_output=True,text=True,timeout=110)
-  (out/('client-'+str(index)+'.private.log')).write_text(result.stdout+result.stderr)
+  suffix=f'{pg}-{caseID}-{attempt}-{wave}-{index}'
+  path='/tmp/neon-memory-pg'+suffix+'.ca.crt';app='neon-memory-e2e-'+suffix
+  result=subprocess.run(psql_client(app,path,'-c',loadSQL),input=clientInput,
+                        capture_output=True,text=True,timeout=110)
+  (out/f'client-{wave}-{index}.private.log').write_text(result.stdout+result.stderr)
   passed=result.returncode==0;saved={'exit':result.returncode,'transport':'standard-psql','queryRows':rows,'completed':passed}
  except Exception as error:saved={'outcome':'unconfirmed','errorType':type(error).__name__};passed=False
- (out/('load-'+str(index)+'.json')).write_text(json.dumps(saved,indent=2)+'\n');return passed
-grew=False;loaded=False;last=None;deadline=time.monotonic()+780
-with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
- futures=[executor.submit(load,index) for index in range(workers)]
- while time.monotonic()<deadline:
-  vm=kube('-n',ns,'get','virtualmachines.vm.neon.tech',vmName);currentPod=kube('-n',ns,'get','pod',podName);native=kube('-n',ns,'get','configmap',nativeRef['name'])
-  if vm['metadata']['uid']!=vmUID or currentPod['metadata']['uid']!=podUID or vm['status'].get('restartCount',0)!=restart or native['metadata']['uid']!=nativeRef['uid']:raise RuntimeError('Original Compute/Runner identity changed')
-  nativeState=json.loads(native['data']['runner.json']);size=quantity(vm['status']['memorySize']);actual=int(nativeState['actual']['actual_bytes']);requested=int(nativeState['actual']['requested_bytes']);stamp=datetime.datetime.now(datetime.timezone.utc).isoformat();observation={'at':stamp,'vmMemoryBytes':size,'runnerActualBytes':actual,'runnerRequestedBytes':requested,'vmUID':vmUID,'podUID':podUID}
-  with (out/'native-observations.jsonl').open('a') as file:file.write(json.dumps(observation)+'\n')
-  point=(size,actual,requested)
-  if point!=last:print('NATIVE_MEMORY',json.dumps(observation),flush=True);last=point
-  if not grew and size==high and actual==high and requested==high:
-   grew=True;report.update(status='grown',growthAt=stamp,nativeGrowthConfirmed=True);save();report['afterGrowth']=dataCheck('after-growth');save()
-  if not loaded and all(f.done() for f in futures):
-   passed=all(f.result() for f in futures);loaded=True;report['sqlLoadPassed']=passed;save()
-   if not passed:raise RuntimeError('At least one original SQL load failed; inspect its saved outcome')
-  if grew and loaded and size==low and actual==low and requested==low:
-   wrapped=json.loads(vm['metadata']['annotations']['internal.autoscaling.neon.tech/dsga-journal-v1']);raw=zlib.decompressobj().decompress(base64.b64decode(wrapped['data']),2<<20)
-   if hashlib.sha256(raw).hexdigest()!=wrapped['sha256']:raise RuntimeError('Original WAL checksum changed')
-   model=json.loads(raw)
-   if model['vm_uid']!=vmUID:raise RuntimeError('Original WAL VM changed')
-   if model.get('active') is not None:
-    report.update(status='waiting-original-settlement');save();time.sleep(5);continue
-   if len(model.get('history',[]))<2:raise RuntimeError('Native round trip lacks both original resize records')
-   report.update(status='completed',shrinkAt=stamp,nativeShrinkConfirmed=True,automaticVmMemory='PASS');report['afterShrink']=dataCheck('after-shrink')
-   (out/'journal-after.private.json').write_text(json.dumps(model,indent=2)+'\n');report['historyCount']=len(model.get('history',[]));save();print(json.dumps(report),flush=True);break
-  time.sleep(5)
- else:
-  report.update(status='observation-ended',nativeGrowthConfirmed=grew,reason='Continue observing original WAL; do not replay load');save();print(json.dumps(report),flush=True);raise SystemExit(1)
+ (out/f'load-{wave}-{index}.json').write_text(json.dumps(saved,indent=2)+'\n');return passed
+
+def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+def observe_native():
+ current=kube('-n',ns,'get','virtualmachines.vm.neon.tech',vmName)
+ currentPod=kube('-n',ns,'get','pod',podName)
+ native=kube('-n',ns,'get','configmap',nativeRef['name'])
+ status=current['status']
+ if (current['metadata']['uid']!=vmUID or currentPod['metadata']['uid']!=podUID or
+     status['podName']!=podName or status['node']!=report['node'] or
+     status.get('restartCount',0)!=restart or native['metadata']['uid']!=nativeRef['uid']):
+  raise RuntimeError('Original Compute/Runner identity changed')
+ nativeState=json.loads(native['data']['runner.json'])
+ if nativeState['identity']!=binding['identity']:
+  raise RuntimeError('Original Runner birth and native state differ')
+ model=read_journal(current)
+ check_journal_identity(baselineJournal,model)
+ observation={'at':now(),'vmMemoryBytes':quantity(status['memorySize']),
+              'runnerActualBytes':int(nativeState['actual']['actual_bytes']),
+              'runnerRequestedBytes':int(nativeState['actual']['requested_bytes']),
+              'vmUID':vmUID,'podUID':podUID,'ownerEpoch':model['owner']['epoch']}
+ with (out/'native-observations.jsonl').open('a') as file:
+  file.write(json.dumps(observation)+'\n')
+ return model,observation
+
+def public_policy():
+ code,body=query('/autoscaling',timeout=45)
+ with (out/'public-policy-observations.jsonl').open('a') as file:
+  file.write(json.dumps({'httpStatus':code,'body':body})+'\n')
+ if code==503:return None
+ if code!=200:raise RuntimeError('Public policy read failed')
+ return body
+
+def at_target(observation,target):
+ return all(observation[field]==target for field in ('vmMemoryBytes','runnerActualBytes','runnerRequestedBytes'))
+
+def verify_public_actual(view,target):
+ actual=view['actual']
+ if (int(actual['vm_memory_bytes'])!=target or
+     int(actual['shared_buffer_bytes'])!=targets[target]*blockSize or
+     int(actual['work_memory_max_bytes'])!=normalLimits[target] or
+     actual['sql_admission_open'] is not True):
+  raise RuntimeError('Public resource observation does not match the original settled target')
+ return actual
+
+def run_wave(wave,growth,shrink):
+ global cursor,lastData,capacity,committedSequence
+ confirm_load_idle(wave,probe.application_name)
+ model,native=observe_native()
+ if model['active'] is not None or not at_target(native,low):
+  raise RuntimeError('Original idle low-water state required before submitting load')
+ if any(int(record['closed_sequence'])>cursor for record in model['history']):
+  raise RuntimeError('An unexpected resize settled before the new SQL load')
+ report['status']=f'load-wave-{wave}'
+ report['loadWaves'][str(wave)]={'submittedAt':now(),'sqlLoadPassed':None,
+                                'sqlProbe':probe.mark(f'before-wave-{wave}')}
+ save()
+ deadline=time.monotonic()+780
+ with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+  futures=[executor.submit(load,wave,index) for index in range(workers)]
+  for phase,kind,target in ((growth,'grow',high),(shrink,'shrink',low)):
+   while time.monotonic()<deadline:
+    if all(f.done() for f in futures):
+     passed=all(f.result() for f in futures)
+     report['loadWaves'][str(wave)]['sqlLoadPassed']=passed
+     save()
+     if not passed:raise RuntimeError('An original SQL load did not complete; inspect the saved result')
+    model,native=observe_native()
+    record=next_settled_resize(model,cursor,kind,target,targets[target],capacity)
+    if record and at_target(native,target) and (kind=='grow' or all(f.done() for f in futures)):
+     view=public_policy()
+     if view is not None:
+      if policy_generation(view,pg,low,high)!=report['policyGeneration']:
+       raise RuntimeError('Original applied policy generation changed')
+      actual=verify_public_actual(view,target)
+      nextCapacity=int(actual['capacity_generation'])
+      if nextCapacity<=capacity:raise RuntimeError('Original PG capacity generation did not advance')
+      data=dataCheck(phase)
+      if (data['postmasterStartedAt']!=lastData['postmasterStartedAt'] or
+          wal_position(data['walLSN'])<wal_position(lastData['walLSN'])):
+       raise RuntimeError('Original PG start or WAL continuity changed')
+      key=record['operationKey']['operation_id']
+      if any(p['resize']['operationKey']['operation_id']==key for p in report['phases'].values()):
+       raise RuntimeError('Original resize operation identity was reused')
+      marker=probe.mark(phase)
+      if marker['committedSequence']<=committedSequence:
+       raise RuntimeError('The same SQL session did not confirm a new commit through this resize phase')
+      committedSequence=marker['committedSequence']
+      report['phases'][phase]={'resize':record,'native':native,'publicActual':actual,'sql':data,'sqlProbe':marker}
+      (out/f'journal-{phase}.private.json').write_text(json.dumps(model,indent=2)+'\n')
+      lastData,capacity,cursor=data,nextCapacity,record['closedSequence']
+      report['status']=phase
+      save()
+      print('MEMORY_PHASE',phase,json.dumps(report['phases'][phase]),flush=True)
+      break
+    time.sleep(5)
+   else:
+    raise TimeoutError(f'Waiting for {phase} timed out; inspect the original load and resize, do not replay')
+
+def query_rows(sql,timeout_seconds):
+ code,body=query('/query',sql,timeout_seconds)
+ if code!=200 or body.get('truncated') is True:
+  raise RuntimeError('Independent SQL probe read refused or truncated')
+ return body['rows']
+
+try:
+ initialPolicy=public_policy()
+ if initialPolicy is None:raise RuntimeError('Original public policy is not ready at baseline')
+ report['policyGeneration']=policy_generation(initialPolicy,pg,low,high)
+ baselineActual=verify_public_actual(initialPolicy,low)
+ capacity=int(baselineActual['capacity_generation'])
+ if capacity<=0:raise RuntimeError('Missing original PG capacity generation')
+ lastData=report['before']
+ report['baselinePublicActual']=baselineActual
+ confirm_load_idle('before-application-probe')
+ runID=uuid.uuid4().hex
+ app='neon-memory-app-'+runID
+ path='/tmp/neon-memory-app-'+runID+'.ca.crt'
+ probe=ContinuousSQLProbe(psql_client(app,path),clientInput,out/'application-probe',run_id=runID)
+ appBaseline=probe.start()
+ committedSequence=appBaseline['committedSequence']
+ report['applicationProbe']={'status':'running','runID':runID,
+                             'evidence':'application-probe/receipt.json'}
+ save()
+ run_wave(1,'grow','shrink')
+ run_wave(2,'regrow','automatic-return')
+ appResult=probe.stop_and_verify(query_rows)
+ probeFinished=True
+ if appResult['status']!='completed' or appResult['verification']['status']!='PASS':
+  raise RuntimeError('The original continuous SQL session could not be independently verified')
+ report['applicationProbe'].update(status='completed',committedSequence=appResult['committedSequence'])
+ report.update(status='completed',automaticVmMemory='PASS',sqlLoadPassed=True,
+               nativeGrowthConfirmed=True,nativeShrinkConfirmed=True,nativeRegrowthConfirmed=True,
+               nativeAutomaticReturnConfirmed=True,witnessScope='VM_RUNNER_PUBLIC_PG_AND_CONTINUOUS_SQL')
+ save()
+ print(json.dumps(report),flush=True)
+except Exception as error:
+ report.update(status='failed',errorType=type(error).__name__)
+ save()
+ if probe is not None and not probeFinished:
+  probe.abort()
+ raise
 PY

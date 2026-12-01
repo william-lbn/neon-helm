@@ -106,7 +106,7 @@ python3 -B tools/acceptance/guest_huge_observation.py \
 
 该结果要求整 Guest 池和 PG cgroup 的实际已计费字节均完成往返。它分别保留 cgroup 预约与实际用量。对 PG18 使用本版样本与观测。Host 物理退账单独取自同一 Runner/QEMU 的观测与 Host 账本；还未取得的退账记录为 `unknown`。SQL、WAL 和调度操作结算继续使用各自的原始回执。
 
-确认该实例已取得基线后，在管理节点运行内存验收；每个 PG 分别进行，保留其独立物理增长与回缩回执：
+确认该实例已取得 Root 基线后，在管理节点对每个 PG 大版本运行内存验收。工具使用两轮真实 SQL 负载，分别确认 Grow、安全 normal Shrink、Regrow 和自动回落，记录原 VM、Runner、PG boot、策略代次和每个独立 Resize 操作。第二轮等第一次缩容结清再启动：
 
 ```bash
 export NEON_MEMORY_ATTEMPT=001
@@ -114,7 +114,13 @@ bash tools/acceptance/verify-ramped-automatic-memory.sh 17 001
 bash tools/acceptance/verify-ramped-automatic-memory.sh 18 001
 ```
 
-只有两版本的原实例内存往返、Guest 物理证据、原数据和 WAL 结清均通过，才进入生命周期验收：
+将原 Host 的私有 `receipt.json` 取回管理节点，按实际案例路径关联两份同一实例的观测：
+
+```bash
+python3 -B tools/acceptance/verify-memory-cycle-witness.py MANAGEMENT_RECEIPT ROOT_RECEIPT WITNESS_OUT
+```
+
+两版本分别保留关联结果、同一 TLS 会话的连续提交回执和原项目数据校验。还需取得原 Timeline 的三个 Safekeeper 持久及提交位点、标准 Gate 上的 Host 结算和 PG 原范围释放证据，才能宣布对应的内存和 WAL 场景完成。观察超时或原操作状态不明时，按本轮现有证据接续读取。完成内存验收后进入生命周期验收：
 
 ```bash
 for pg in 17 18; do

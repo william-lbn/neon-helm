@@ -11,6 +11,8 @@ PLACEHOLDER = "registry.invalid/neon/"
 PROXY_RECEIPT = "docs/standard/evidence/round4-fresh-install.json"
 TOOLS = {"tools/package-standard-site.py", "tools/standard_release_profile.py"}
 ROLES = {"maintenance", "sql_nodeport", "binder", "catalog", "api_worker", "web", "web_stage", "proxy"}
+INTEGRATED_ROLES = {"maintenance", "sql_nodeport", "binder", "catalog", "proxy",
+                    "control_build", "control_harbor", "api_manifest", "web_manifest"}
 VM_FIELDS = {"runner_image": "runner", "kernel_image": "kernel"}
 PHYSICAL_HASHES = ("kernel_artifact_sha256", "kernel_config_sha256", "kernel_notes_sha256")
 
@@ -61,8 +63,8 @@ def published_reference(ref, registry, repository):
 
 def read_inputs(path):
     manifest, raw = document(path)
-    require(manifest.get("apiVersion") == "neon-standard-c1-package-input/v1"
-            and isinstance(manifest.get("proofs"), dict) and set(manifest["proofs"]) == ROLES,
+    roles = {"neon-standard-c1-package-input/v1": ROLES, "neon-standard-c1-package-input/v2": INTEGRATED_ROLES}
+    require(isinstance(manifest.get("proofs"), dict) and set(manifest["proofs"]) == roles.get(manifest.get("apiVersion")),
             "Expected the exact C1 release evidence roles")
     parsed, originals, checksums = {}, {}, {}
     for role, entry in manifest["proofs"].items():
@@ -179,10 +181,7 @@ def bound_template(template, bound, bound_raw, binding):
     return output
 
 
-def bind_images(git, helm, source, control_path, core_path, proofs, originals):
-    registry = proofs["binder"]["registry"]
-    control, _ = document(control_path)
-    core, core_raw = document(core_path)
+def separate_image_references(source, proofs, originals):
     on_site = proofs["api_worker"]
     api = on_site.get("publication", on_site)
     require(api.get("status") == "PUBLISHED_VERIFIED" and api["source_commit"] == source["controlPlaneCommit"]
@@ -197,6 +196,57 @@ def bind_images(git, helm, source, control_path, core_path, proofs, originals):
             and all(web[key] == stage[key] for key in ("image_config", "source_tree", "parent_source"))
             and digest(web["image_config"]) and pinned(web["source_tree"], 40) and pinned(web["parent_source"], 40),
             "Web publication does not bind its original Linux staging artifact")
+    return api["reference"], web["image"]
+
+
+def integrated_image_references(git, control_repo, source, proofs, originals):
+    build, harbor = proofs["control_build"], proofs["control_harbor"]
+    head = source["controlPlaneCommit"]
+    registry = proofs["binder"]["registry"]
+    tree = git(control_repo, "rev-parse", "HEAD^{tree}").decode().strip()
+    require(build.get("status") == "BUILT_VERIFIED" and harbor.get("status") == "PUBLISHED_VERIFIED"
+            and build["commit"] == harbor["commit"] == head and build["tree"] == harbor["tree"] == tree
+            and build["chart_tree"] == harbor["chart_tree"] == source["auditedControlChartTree"]
+            and build["api_tree"] == git(control_repo, "rev-parse", "HEAD:api").decode().strip()
+            and build["web_tree"] == git(control_repo, "rev-parse", "HEAD:web").decode().strip()
+            and harbor["build_sha256"] == sha256(originals["control_build"]).hexdigest()
+            and set(build["images"]) == set(harbor["images"]) == {"api", "web"},
+            "Integrated image build, Harbor receipt and exact control-plane sources differ")
+    render = proofs["sql_nodeport"]
+    chart_source = render.get("control_commit")
+    require(pinned(chart_source, 40) and git(control_repo, "merge-base", head, chart_source).decode().strip() == chart_source
+            and git(control_repo, "rev-parse", chart_source + ":charts/neon-control-plane").decode().strip() == source["auditedControlChartTree"]
+            and {r["mode"]: r.get("console_tls") for r in render["rendered_modes"]} == {"default": False, "nodeport": True},
+            "Integrated chart lacks the verified default and direct TLS render")
+    refs = {}
+    for component in ("api", "web"):
+        original = proofs[component + "_manifest"]
+        image = harbor["images"][component]
+        local = build["images"][component]
+        manifest_digest = "sha256:" + sha256(originals[component + "_manifest"]).hexdigest()
+        require(original.get("schemaVersion") == 2 and original.get("mediaType") in
+                ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
+                and isinstance(original.get("layers"), list) and original["layers"]
+                and image["source_commit"] == head and image["staging_and_harbor_identical"] is True
+                and image["digest"] == manifest_digest and image["config"] == original["config"]["digest"] == local["config_id"]
+                and image["reference"] == f"{registry}/neon/dsga403-control-{component}@{manifest_digest}",
+                f"Integrated {component} manifest or image configuration differs")
+        descriptors = [original["config"], *original["layers"]]
+        require(all(digest(d["digest"]) and type(d["size"]) is int and d["size"] > 0 for d in descriptors)
+                and image["blobs_verified"] == len({d["digest"] for d in descriptors}),
+                f"Integrated {component} Harbor readback is incomplete")
+        refs[component] = image["reference"]
+    return refs["api"], refs["web"]
+
+
+def bind_images(git, helm, source, control_path, core_path, proofs, originals, control_repo=None):
+    registry = proofs["binder"]["registry"]
+    control, _ = document(control_path)
+    core, core_raw = document(core_path)
+    if "control_build" in proofs:
+        api_ref, web_ref = integrated_image_references(git, control_repo, source, proofs, originals)
+    else:
+        api_ref, web_ref = separate_image_references(source, proofs, originals)
     proxy = core["global"]["componentImages"]["proxy"]
     require(proxy.startswith(PLACEHOLDER + "neon-proxy@") and digest(proxy.rsplit("@", 1)[1])
             and git(helm, "show", f"{source['auditedHelmTree']}:{PROXY_RECEIPT}") == originals["proxy"]
@@ -206,8 +256,8 @@ def bind_images(git, helm, source, control_path, core_path, proofs, originals):
     require(control["worker"]["enabled"] is True and control["web"]["enabled"] is True
             and core["proxy"]["enabled"] is True and core["proxy"]["legacyApiEnabled"] is False,
             "The audited standard profile must render the shared API/Worker image, Web and native SQL Proxy")
-    images = {"apiWorker": published_reference(api["reference"], registry, "dsga403-control-api"),
-              "web": published_reference(web["image"], registry, "dsga403-control-web"), "proxy": proxy}
+    images = {"apiWorker": published_reference(api_ref, registry, "dsga403-control-api"),
+              "web": published_reference(web_ref, registry, "dsga403-control-web"), "proxy": proxy}
     control["api"]["image"]["reference"] = images["apiWorker"]
     control["web"]["image"]["reference"] = images["web"]
     return encode(control), core_raw, images
@@ -228,7 +278,7 @@ def apply_c1_release(bundle, helm, control, git, input_manifest):
     core_path = profile / site["releases"]["core"]["values"]
     template, _ = document(catalog_path)
     catalog = bound_template(template, proofs["catalog"], originals["catalog"], proofs["binder"])
-    control_values, core_values, images = bind_images(git, helm, sources, control_path, core_path, proofs, originals)
+    control_values, core_values, images = bind_images(git, helm, sources, control_path, core_path, proofs, originals, control)
     writes = {catalog_path: encode(catalog), control_path: control_values}
     for path, raw in writes.items():
         path.write_bytes(raw)

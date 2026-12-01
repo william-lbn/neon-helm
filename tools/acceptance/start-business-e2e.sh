@@ -7,6 +7,7 @@ export NEON_E2E_CASE=${3:-001}
 python3 -B - <<'PY'
 import base64,concurrent.futures,http.cookiejar,json,os,pathlib,re,secrets,subprocess,time,urllib.error,urllib.parse,urllib.request
 from standard_contract import verify_images
+from standard_console import console_client
 os.umask(0o077);root=pathlib.Path(os.environ['NEON_SITE_ROOT']);pg=int(os.environ['NEON_E2E_PG']);org=os.environ['NEON_E2E_ORG'];case=os.environ['NEON_E2E_CASE']
 if not re.fullmatch('[0-9]{3}',case):raise RuntimeError('Invalid E2E case ID')
 out=root/('business-pg'+str(pg)+'-'+case)
@@ -51,7 +52,7 @@ if not(current['api']['creationEnabled'] and current['dsga']['createEnabled'] an
   result=subprocess.run(['helm','upgrade',e['release'],str(root/e['chart']),'-n',ns,'--reset-values','-f',str(out/'control-before.private.json'),'-f',str(out/'enable-overlay.json'),'--wait','--timeout','5m'],stdout=log,stderr=subprocess.STDOUT,timeout=330)
  if result.returncode:report.update(status='failed',reason='Control creation gate upgrade failed',helmExit=result.returncode);save();print(json.dumps(report));raise SystemExit(1)
 secret=kube('-n',ns,'get','secret',current['api']['existingSecret']);password=base64.b64decode(secret['data']['admin-password']).decode().strip()
-service=kube('-n',ns,'get','service',e['release']+'-api');base='http://'+service['spec']['clusterIP']+':'+str(service['spec']['ports'][0]['port']);jar=http.cookiejar.CookieJar();client=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPCookieProcessor(jar))
+base,jar,client=console_client(json.loads((root/'site.json').read_text())['deploymentReceipt'],current,e,kube)
 def request(path,body=None,headers=None):
  h={'Content-Type':'application/json'};h.update(headers or {})
  if body is not None:

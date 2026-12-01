@@ -1,8 +1,10 @@
 set -eu
+export PYTHONPATH="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)${PYTHONPATH:+:$PYTHONPATH}"
 export KUBECONFIG=${KUBECONFIG:?Explicit kubeconfig required}
 export NEON_E2E_PG=${1:?PostgreSQL major required} NEON_E2E_CASE=${2:?Case ID required}
 python3 -B - <<'PY'
 import base64,hashlib,http.cookiejar,json,os,pathlib,re,subprocess,urllib.error,urllib.request
+from standard_console import console_client
 os.umask(0o077);pg=os.environ['NEON_E2E_PG'];case=os.environ['NEON_E2E_CASE']
 if pg not in ('17','18') or not re.fullmatch('[0-9]{3}',case):raise RuntimeError('Invalid acceptance case')
 root=pathlib.Path(os.environ['NEON_SITE_ROOT']);business=root/('business-pg'+pg+'-'+case);out=business/'sql-001'
@@ -15,7 +17,7 @@ def kube(*args):return json.loads(run('kubectl',*args,'-o','json'))
 values=json.loads(run('helm','get','values',entry['release'],'-n',ns,'--all','-o','json'))
 if values['api']['pgTLSMode']!='verify-full' or not values['api']['pgCASecret']:raise RuntimeError('Verified Proxy TLS must remain enabled')
 secret=kube('-n',ns,'get','secret',values['api']['existingSecret']);password=base64.b64decode(secret['data']['admin-password']).decode().strip()
-service=kube('-n',ns,'get','service',entry['release']+'-api');base='http://'+service['spec']['clusterIP']+':'+str(service['spec']['ports'][0]['port']);jar=http.cookiejar.CookieJar();client=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPCookieProcessor(jar))
+base,jar,client=console_client(json.loads((root/'site.json').read_text())['deploymentReceipt'],values,entry,kube)
 def request(path,body=None):
  headers={'Content-Type':'application/json'}
  if body is not None:

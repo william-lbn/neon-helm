@@ -54,11 +54,15 @@ def validate_sql_service(value, console):
     return value.copy()
 
 
-def require_sql_node_port_free(port, services):
+def require_node_port_free(port, services, purpose):
     for service in services:
         spec = service.get('spec', {})
         if spec.get('healthCheckNodePort') == port or any(item.get('nodePort') == port for item in spec.get('ports', [])):
-            raise RuntimeError('SQL NodePort 已被集群中的 Service 占用，尚未创建本次产品资源')
+            raise RuntimeError(purpose + ' NodePort 已被集群中的 Service 占用，尚未创建本次产品资源')
+
+
+def require_sql_node_port_free(port, services):
+    require_node_port_free(port, services, 'SQL')
 
 
 def safe_path(path):

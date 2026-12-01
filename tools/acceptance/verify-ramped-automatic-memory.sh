@@ -5,6 +5,7 @@ export NEON_E2E_PG=${1:?Major required} NEON_E2E_CASE=${2:?Case required}
 python3 -B - <<'PY'
 import base64,concurrent.futures,datetime,decimal,hashlib,http.cookiejar,json,math,os,pathlib,re,subprocess,time,urllib.error,urllib.parse,urllib.request,zlib,yaml
 from standard_contract import verify_images
+from standard_console import console_client
 os.umask(0o077);pg=int(os.environ['NEON_E2E_PG']);caseID=os.environ['NEON_E2E_CASE'];attempt=os.environ.get('NEON_MEMORY_ATTEMPT','003')
 if pg not in (17,18) or not all(re.fullmatch('[0-9]{3}',s) for s in (caseID,attempt)):raise RuntimeError('Invalid acceptance case')
 root=pathlib.Path(os.environ['NEON_SITE_ROOT']);case=root/('business-pg'+str(pg)+'-'+caseID);out=case/('automatic-memory-'+attempt)
@@ -38,11 +39,12 @@ loadSQL="SET statement_timeout='100s'; SET max_parallel_workers_per_gather=0; SE
 out.mkdir(mode=0o700);(out/'load-intent.json').write_text(json.dumps({'sql':loadSQL,'workers':workers,'declaredNormalMaxBytes':normalMax,'growThresholdBytes':threshold,'estimatedPayloadPerClientBytes':perBytes,'changesToPolicyOrVM':False},indent=2)+'\n')
 report={'status':'starting','postgresVersion':pg,'vmUID':vmUID,'podUID':podUID,'node':vm['status']['node'],'minMemoryBytes':low,'maxMemoryBytes':high,'sqlWorkers':workers,'loadTransport':'standard-psql-proxy-verify-full','clientImage':clientContainer['image'],'policyChanged':False,'vmPatchedByTest':False,'businessE2E':'NOT_COMPLETE','guestPhysicalConfirmation':'PENDING_ROOT_WATCH'}
 def save():(out/'receipt.json').write_text(json.dumps(report,indent=2)+'\n')
-save();credentials=kube('-n',ns,'get','secret',cv['api']['existingSecret']);password=base64.b64decode(credentials['data']['admin-password']).decode().strip();service=kube('-n',ns,'get','service',entry['release']+'-api');base='http://'+service['spec']['clusterIP']+':'+str(service['spec']['ports'][0]['port']);jar=http.cookiejar.CookieJar();loginClient=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPCookieProcessor(jar))
-with loginClient.open(urllib.request.Request(base+'/auth/login',data=json.dumps({'username':'admin','password':password}).encode(),headers={'Content-Type':'application/json'}),timeout=30) as response:response.read()
-headers={'Content-Type':'application/json','Cookie':'; '.join(c.name+'='+c.value for c in jar),'X-CSRF-Token':next(c.value for c in jar if c.name=='neon_v2_csrf')};customerPassword=json.loads((case/'creation-intent.private.json').read_text())['request']['password'];endpoint='/api/v1/projects/'+business['projectID']+'/endpoints/'+sqlProof['endpointID']
+save();credentials=kube('-n',ns,'get','secret',cv['api']['existingSecret']);password=base64.b64decode(credentials['data']['admin-password']).decode().strip()
+base,jar,client=console_client(json.loads((root/'site.json').read_text())['deploymentReceipt'],cv,entry,kube)
+with client.open(urllib.request.Request(base+'/auth/login',data=json.dumps({'username':'admin','password':password}).encode(),headers={'Content-Type':'application/json'}),timeout=30) as response:response.read()
+headers={'Content-Type':'application/json','X-CSRF-Token':next(c.value for c in jar if c.name=='neon_v2_csrf')};customerPassword=json.loads((case/'creation-intent.private.json').read_text())['request']['password'];endpoint='/api/v1/projects/'+business['projectID']+'/endpoints/'+sqlProof['endpointID']
 def query(suffix,sql,timeout=110):
- client=urllib.request.build_opener(urllib.request.ProxyHandler({}));request=urllib.request.Request(base+endpoint+suffix,data=json.dumps({'password':customerPassword,'sql':sql}).encode(),headers=headers)
+ request=urllib.request.Request(base+endpoint+suffix,data=json.dumps({'password':customerPassword,'sql':sql}).encode(),headers=headers)
  try:
   with client.open(request,timeout=timeout) as response:return response.status,json.load(response)
  except urllib.error.HTTPError as error:

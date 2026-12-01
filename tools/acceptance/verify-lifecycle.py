@@ -1,6 +1,7 @@
 import base64,hashlib,http.cookiejar,json,os,pathlib,re,secrets,subprocess,sys,time,urllib.error,urllib.parse,urllib.request,zlib
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
 from standard_contract import verify_images
+from standard_console import console_client
 os.umask(0o077)
 pg,caseID,action=sys.argv[1:4]
 if pg not in ('17','18') or not re.fullmatch('[0-9]{3}',caseID) or action not in ('inspect','suspend','retry-suspend','status-suspend','observe-suspend','resume','verify','retire'):raise RuntimeError('Invalid lifecycle scope')
@@ -9,7 +10,9 @@ business=json.loads((case/'receipt.json').read_text());proof=json.loads((case/'s
 entries={e['id']:e for e in json.loads((root/'site.json').read_text())['releases']};entry=entries['control'];ns=entry['namespace'];project=business['projectID'];endpoint=active['endpointID'];endpointPath='/api/v1/projects/'+project+'/endpoints/'+endpoint
 def run(*args):return subprocess.check_output(args,text=True,timeout=40)
 def kube(*args):return json.loads(run('kubectl',*args,'-o','json'))
-values=json.loads(run('helm','get','values',entry['release'],'-n',ns,'--all','-o','json'));credential=kube('-n',ns,'get','secret',values['api']['existingSecret']);admin=base64.b64decode(credential['data']['admin-password']).decode().strip();service=kube('-n',ns,'get','service',entry['release']+'-api');base='http://'+service['spec']['clusterIP']+':'+str(service['spec']['ports'][0]['port']);jar=http.cookiejar.CookieJar();client=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPCookieProcessor(jar));customer=json.loads((case/'creation-intent.private.json').read_text())['request']['password']
+values=json.loads(run('helm','get','values',entry['release'],'-n',ns,'--all','-o','json'));credential=kube('-n',ns,'get','secret',values['api']['existingSecret']);admin=base64.b64decode(credential['data']['admin-password']).decode().strip()
+base,jar,client=console_client(json.loads((root/'site.json').read_text())['deploymentReceipt'],values,entry,kube)
+customer=json.loads((case/'creation-intent.private.json').read_text())['request']['password']
 def request(path,body=None,method=None,extra=None):
  headers={'Content-Type':'application/json'};headers.update(extra or {})
  if body is not None:

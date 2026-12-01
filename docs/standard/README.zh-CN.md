@@ -44,6 +44,12 @@ state 必须是本机所有、权限 0700 的专用目录。先为独占环境�
 
 每次实际 Helm 渲染均检查使用的镜像来自声明的 Harbor 并按 digest 可用；不能用节点缓存代替仓库可用证明。当前发行默认使用主 CNI，不部署旧的额外 VXLAN；Controller 启动仍需要的 IPAM 配置附件保留。
 
+## 内网控制台 HTTPS
+
+在新站点输入中设置 `consolePublicOrigin` 为内网客户端实际访问的 HTTPS Origin。使用 NodePort 时，同时在 `consoleService` 指定 `type: NodePort` 及相同的 `nodePort`。使用 ClusterIP 时需要站点已有通向此 Service 的通路。可选用内网 DNS 或可路由的 IP。安装会为实际主机生成对应的 DNS 或 IP SAN，将 Web 与 API 放在同一 TLS 监听器，并对会话启用 Secure Cookie。
+
+将本次安装状态目录下的公开 CA 文件 `pki/console-root.crt` 交给客户端并核对安装收据 `consoleAccess.caSHA256`。访问 `consoleAccess.origin`，用状态目录的 `admin.private.json` 私下交接初始账户。叶证书有效期一年。更新证书时以新的 TLS Secret 引用滚动更新 Web，确认原站点凭据保留、实际证书名称和新有效期可由客户端验证。数据库客户端继续使用 SQL Proxy 和其独立 CA。S3 与 MinIO 的外部入口各自验收。
+
 ## 端到端流程
 
 使用 tools/acceptance/prepare-standard-acceptance.py 的 --site、--deployment、--out 建立新验收目录。它核对本次安装输入摘要和 Namespace、API Secret、发行目录 Secret 的实际 UID，经公开 API 创建新组织。所有业务 helper 必须显式设置 NEON_SITE_ROOT、KUBECONFIG，不能复制旧 Host/PKI 回执或组织 ID。

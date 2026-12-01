@@ -3,7 +3,8 @@
 import argparse,base64,copy,decimal,fcntl,hashlib,json,os,pathlib,re,secrets,subprocess,time,urllib.parse,urllib.request
 import yaml
 from standard_contract import OperationContract,atomic_json,private_state,lock_state,safe_path,verify_images,preflight_image_references
-from standard_contract import require_sql_node_port_free,sql_certificate_san,validate_sql_service
+from standard_contract import require_node_port_free,require_sql_node_port_free,sql_certificate_san,validate_sql_service
+from standard_console import console_identity,install_console_certificate
 
 def digest(data):return hashlib.sha256(data).hexdigest()
 def quantity(value):
@@ -94,6 +95,13 @@ class Site:
  def preflight(self):
   version=self.kube('version')['serverVersion'];minor=re.sub('[^0-9]','',version['minor'])
   if version['major']!='1' or minor!=self.config['kubernetesMinor']:raise RuntimeError('实际 Kubernetes 版本与显式站点及发行资格不一致，尚未创建产品资源')
+  if 'consolePublicOrigin' in self.config:
+   control=self.values['control']
+   identity=console_identity(self.config['consolePublicOrigin'],control['service'],self.config['name'])
+   if control['web'].get('tlsSecret')!=identity['secret'] or control['api'].get('cookieSecure') is not True or control['service']['port']!=443:
+    raise RuntimeError('Console origin, TLS Secret, Service and secure cookies must agree before installation')
+   if control['service']['type']=='NodePort':
+    require_node_port_free(control['service']['nodePort'],self.kube('get','services','-A')['items'],'Console')
   # 旧站点冻结输入没有 sqlService，继续按原值恢复。新站点先确认 SQL 入口值及端口占用，再创建资源。
   if 'sqlService' in self.config:
    control=self.values['control'];proxy=self.values['core']['proxy']['service'];public=proxy['public']
@@ -129,7 +137,9 @@ class Site:
   self.report['serverVersion']=version['gitVersion'];self.save()
  def rootCA(self,name):
   directory=self.state/'pki';directory.mkdir(exist_ok=True,mode=0o700);key=directory/(name+'.key');cert=directory/(name+'.crt')
-  self.command('openssl','req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:P-256','-nodes','-days','3650','-subj','/CN='+self.config['name']+' '+name,'-addext','basicConstraints=critical,CA:TRUE,pathlen:0','-addext','keyUsage=critical,keyCertSign,cRLSign','-keyout',str(key),'-out',str(cert));return key,cert
+  subject=(self.config['name']+' '+name)
+  if len(subject)>64:subject=self.config['name'][:40]+'-'+digest(subject.encode())[:12]+' '+name[:10]
+  self.command('openssl','req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:P-256','-nodes','-days','3650','-subj','/CN='+subject,'-addext','basicConstraints=critical,CA:TRUE,pathlen:0','-addext','keyUsage=critical,keyCertSign,cRLSign','-keyout',str(key),'-out',str(cert));return key,cert
  def credentials(self):
   core=self.values['core'];control=self.values['control'];metadata=self.values['metadata'];pageserver=self.values['pageserver'];adapter=self.values['adapter'];ns=self.ns['workload'];token=lambda:secrets.token_urlsafe(32)
   cpPassword=token();controllerPassword=token();admin=token();self.private('admin.private.json',{'username':'admin','password':admin})
@@ -152,6 +162,8 @@ class Site:
   if sql.get('type')=='NodePort':sans.append(sql_certificate_san(sql['host']))
   ext.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName='+','.join(dict.fromkeys(sans))+'\n')
   self.command('openssl','req','-new','-newkey','rsa:2048','-nodes','-subj','/CN='+host,'-keyout',str(key),'-out',str(csr));self.command('openssl','x509','-req','-in',str(csr),'-CA',str(proxyRoot),'-CAkey',str(proxyKey),'-CAcreateserial','-days','365','-extfile',str(ext),'-out',str(cert));self.secret(core['proxy']['tlsSecret'],{'tls.key':key.read_text(),'tls.crt':cert.read_text(),'ca.crt':proxyRoot.read_text()},type='kubernetes.io/tls');self.secret(control['api']['pgCASecret'],{'ca.crt':proxyRoot.read_text()})
+  if 'consolePublicOrigin' in self.config:
+   install_console_certificate(self,console_identity(self.config['consolePublicOrigin'],control['service'],self.config['name']))
  def checkImages(self,refs):
   verified=verify_images(self.config,refs)
   self.report['harborVerified']=sorted(set(self.report.get('harborVerified',[]))|set(verified));self.save()

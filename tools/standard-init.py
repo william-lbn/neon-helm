@@ -7,6 +7,7 @@ import os
 import pathlib
 import re
 from standard_contract import atomic_json, registry_options, safe_path, validate_sql_service
+from standard_console import console_identity
 
 
 def generate(settings, output, profile=None):
@@ -49,6 +50,9 @@ def generate(settings, output, profile=None):
     if console['type']=='NodePort' and (not isinstance(console.get('nodePort'),int) or not 30000<=console['nodePort']<=32767):
         raise RuntimeError('当前 Chart 的 NodePort 模式要求显式声明 30000..32767 端口；默认 ClusterIP 不占固定节点端口')
     sql = validate_sql_service(settings.get('sqlService', {'type': 'ClusterIP'}), console)
+    console_tls = None
+    if 'consolePublicOrigin' in settings:
+        console_tls = console_identity(settings['consolePublicOrigin'], console, settings['name'])
     project = settings.get('imageProject', 'neon')
     if not re.fullmatch('[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*', project):
         raise RuntimeError('镜像项目路径无效')
@@ -59,6 +63,8 @@ def generate(settings, output, profile=None):
     config['kubernetesMinor'] = str(settings['kubernetesMinor'])
     config['hostPolicy']['systemBytes'] = str(settings['systemBytes'])
     config['sqlService'] = sql
+    if console_tls:
+        config['consolePublicOrigin'] = console_tls['origin']
     # 发行模板中的摘要保持不变；地址映射不等于搬运镜像或重新认证平台能力。
     prefix = settings['registry'] + '/' + project + '/'
     def rewrite(value):
@@ -89,6 +95,10 @@ def generate(settings, output, profile=None):
             elif file.name=='pageserver.json':value['config'].update(availabilityZone=settings.get('availabilityZone',settings['region']),objectStoreRegion=settings['objectStoreRegion'])
             elif file.name=='control.json':
                 value['service'].update(console)
+                if console_tls:
+                    value['web']['tlsSecret'] = console_tls['secret']
+                    value['service']['port'] = 443
+                    value['api']['cookieSecure'] = True
                 value['api'].update(publicProxyHost=sql.get('host', ''), publicProxyPort=sql.get('nodePort', proxy['port']))
             atomic_json(output / file.relative_to(profile), value)
         for entry in config['releases'].values():

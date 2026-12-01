@@ -162,3 +162,9 @@ Root 资源读取未确认时关闭准入仍是正确选择。已修复已结清
 镜像构建早于最终 Git 提交，其已记录的基线加补丁不能改称为后来提交 SHA 的完整可重现认证。全量镜像与源码发行重新对齐按用户要求后续进行；当前实际所需制品已先发布 Harbor、精确摘要预检后才使用。
 
 权限边界补充：placement.allowedNodeNames 只是放置筛选，开放筛选不能代表全局 Node 写授权。Agent 的 Node GET 与 Scheduler 的 Node GET/PATCH 都由本次可信 dsga.hostIdentities 的完整键集合生成非空 resourceNames；空可信集合直接拒绝。新增 Node 必须先完成可信登记和相应发行更新，不能借空列表扩大全局权限。本次 1、5、16 Host 渲染回归及实际 Kubernetes SubjectAccessReview 均核验该边界；Agent 始终无 Node PATCH 权限。
+
+## 双版普通页与 Guest 大页发行
+
+在 Linux 的标准组包命令中使用 `--dual-release <发行凭据清单>`。清单绑定原普通页模板、两版可重定位的大页资产、现场的独立四条目目录、两版 PostgreSQL 磁盘，以及 API、Web、Owner Agent 和其余运行镜像。可分发包包含通用模板和凭据摘要。现场原目录留在该场地私有证据目录。
+
+`standard-up.sh` 按站点输入替换 registry、项目和区域，按原 Service、Secret、Host Lease 与 Node 发现结果绑定所有四条发行。PG17 和 PG18 默认均为 `standard`。请求 `guest-hugetlb` 才会选择对应的大页磁盘、Kernel、Runner 和资格作业。Daemon 制品由磁盘 Builder 消费。节点 Agent 使用独立的原授权续期修订，实际来源记录于包内 `standard-source-lock.json` 的 `dualFlavorRelease`。

@@ -25,7 +25,7 @@ data:
     {{ end }}
     virtual_file_io_mode='buffered'
     {{ if .Values.minio.enabled }}
-    remote_storage={ endpoint='http://minio:9000', bucket_name='{{ .Values.minio.bucket }}', bucket_region='{{ .Values.minio.region }}', prefix_in_bucket='/pageserver' }
+    remote_storage={ endpoint='{{ if .Values.minio.internalTLS }}https://{{ .Values.minio.internalTLS.serverDNS }}:9000{{ else }}http://minio:9000{{ end }}', bucket_name='{{ .Values.minio.bucket }}', bucket_region='{{ .Values.minio.region }}', prefix_in_bucket='/pageserver' }
     {{ else }}
     remote_storage={ endpoint='{{ .Values.objectStore.endpoint }}', bucket_name='{{ .Values.objectStore.bucket }}', bucket_region='{{ .Values.objectStore.region }}', prefix_in_bucket='{{ .Values.objectStore.prefixPageserver }}' }
     {{ end }}
@@ -96,6 +96,9 @@ spec:
         imagePullPolicy: {{ .Values.global.neonImage.pullPolicy }}
         command: ["/usr/local/bin/pageserver","-D","/data/.neon"]
         env:
+        {{- if .Values.minio.internalTLS }}
+        - {name: SSL_CERT_FILE, value: /run/object-trust/ca.crt}
+        {{- end }}
         {{- if .Values.minio.enabled }}
         - { name: AWS_ACCESS_KEY_ID, valueFrom: { secretKeyRef: { name: {{ .Values.minio.existingSecret }}, key: accessKey } } }
         - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: {{ .Values.minio.existingSecret }}, key: secretKey } } }
@@ -110,6 +113,9 @@ spec:
           tcpSocket: { port: 6400 }
           initialDelaySeconds: 3
         volumeMounts:
+        {{- if .Values.minio.internalTLS }}
+        - {name: object-trust, mountPath: /run/object-trust, readOnly: true}
+        {{- end }}
         - { name: data, mountPath: /data }
         {{- if and .Values.storageController.enabled .Values.storageController.managePageserver .Values.storageController.management.enabled }}
         - { name: storage-upcall, mountPath: /run/neon/storage-upcall, readOnly: true }
@@ -119,6 +125,9 @@ spec:
 {{ toYaml . | nindent 10 }}
         {{- end }}
       volumes:
+      {{- if .Values.minio.internalTLS }}
+      - {name: object-trust, secret: {secretName: {{ .Values.minio.internalTLS.caSecret | quote }}, items: [{key: ca.crt, path: ca.crt}]}}
+      {{- end }}
       - name: data
         persistentVolumeClaim: { claimName: pageserver-cache }
       - name: config

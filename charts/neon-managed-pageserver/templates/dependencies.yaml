@@ -1,5 +1,8 @@
 # The original runtime depended on resources made by a workstation script.
 # Fresh installs now declare them; migration adopts only the exact existing UID.
+{{- if and .Values.objectStoreCASecret (not (hasPrefix (printf "https://minio.%s.svc." .Release.Namespace) .Values.config.objectStoreEndpoint)) }}
+{{- fail "The private object CA requires the original namespace MinIO HTTPS endpoint" }}
+{{- end }}
 {{- if .Values.config.create }}
 apiVersion: v1
 kind: ConfigMap

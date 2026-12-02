@@ -48,8 +48,15 @@ spec:
           {{- toYaml .Values.minio.resources | nindent 10 }}
         image: {{ .Values.minio.image | quote }}
         command: ["minio"]
+        {{- if .Values.minio.internalTLS }}
+        args: ["server","/data","--certs-dir","/run/minio-certs","--address",":9000","--console-address",":9001"]
+        {{- else }}
         args: ["server","/data","--address",":9000","--console-address",":9001"]
+        {{- end }}
         env:
+        {{- if .Values.minio.internalTLS }}
+        - {name: MINIO_SERVER_URL, value: {{ printf "https://%s:9000" .Values.minio.internalTLS.serverDNS | quote }}}
+        {{- end }}
         {{- with .Values.minio.browserRedirectURL }}
         {{- if ne (($.Values.minio.service).type | default "ClusterIP") "ClusterIP" }}
         {{- fail "MinIO Console requires a private HTTPS origin and a ClusterIP storage backend" }}
@@ -59,15 +66,28 @@ spec:
         - { name: MINIO_ROOT_USER, valueFrom: { secretKeyRef: { name: {{ .Values.minio.existingSecret }}, key: accessKey } } }
         - { name: MINIO_ROOT_PASSWORD, valueFrom: { secretKeyRef: { name: {{ .Values.minio.existingSecret }}, key: secretKey } } }
         readinessProbe:
-          httpGet: { path: /minio/health/ready, port: 9000 }
+          httpGet: { path: /minio/health/ready, port: 9000, scheme: {{ ternary "HTTPS" "HTTP" (not (empty .Values.minio.internalTLS)) }} }
           initialDelaySeconds: 5
           periodSeconds: 10
         ports:
         - { name: api, containerPort: 9000 }
         - { name: console, containerPort: 9001 }
         volumeMounts:
+        {{- if .Values.minio.internalTLS }}
+        - {name: object-listener, mountPath: /run/minio-certs, readOnly: true}
+        {{- end }}
         - { name: data, mountPath: /data }
       volumes:
+      {{- if .Values.minio.internalTLS }}
+      - name: object-listener
+        projected:
+          # This private projection is mounted only in the one UID-1000 MinIO container.
+          # Changing pod fsGroup to access the key could change ownership on the data PVC.
+          defaultMode: 292
+          sources:
+            - secret: {name: {{ .Values.minio.internalTLS.serverSecret | quote }}, items: [{key: tls.crt, path: public.crt}, {key: tls.key, path: private.key}]}
+            - secret: {name: {{ .Values.minio.internalTLS.caSecret | quote }}, items: [{key: ca.crt, path: CAs/site.crt}]}
+      {{- end }}
       - name: data
         persistentVolumeClaim: { claimName: minio-data }
 ---
@@ -121,7 +141,20 @@ spec:
         - { name: MINIO_ROOT_PASSWORD, valueFrom: { secretKeyRef: { name: {{ .Values.minio.existingSecret }}, key: secretKey } } }
         # mc 镜像只保证自身二进制，不依赖 /bin/sh。Kubernetes 按前序 env
         # 展开 Secret 引用，凭据不写入 Helm values、参数或命令日志。
+        {{- if .Values.minio.internalTLS }}
+        - {name: SSL_CERT_FILE, value: /run/object-trust/ca.crt}
+        - {name: MC_HOST_local, value: "https://$(MINIO_ROOT_USER):$(MINIO_ROOT_PASSWORD)@{{ .Values.minio.internalTLS.serverDNS }}:9000"}
+        {{- else }}
         - { name: MC_HOST_local, value: "http://$(MINIO_ROOT_USER):$(MINIO_ROOT_PASSWORD)@minio:9000" }
+        {{- end }}
+        {{- if .Values.minio.internalTLS }}
+        volumeMounts:
+        - {name: object-trust, mountPath: /run/object-trust, readOnly: true}
+        {{- end }}
         command: ["/usr/bin/mc"]
         args: ["mb", "--ignore-existing", "--region", {{ .Values.minio.region | quote }}, {{ printf "local/%s" .Values.minio.bucket | quote }}]
+      {{- if .Values.minio.internalTLS }}
+      volumes:
+      - {name: object-trust, secret: {secretName: {{ .Values.minio.internalTLS.caSecret | quote }}, items: [{key: ca.crt, path: ca.crt}]}}
+      {{- end }}
 {{- end }}

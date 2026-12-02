@@ -9,6 +9,7 @@ import re
 from standard_contract import atomic_json, registry_options, safe_path, validate_sql_service
 from standard_console import console_identity
 from standard_branch_relay import configure_branch_services
+from standard_object_tls import bind_values as bind_object_tls,object_tls_mode
 from standard_object_entries import configure_control, entries_for_site
 
 
@@ -34,8 +35,10 @@ def generate(settings, output, profile=None):
         raise RuntimeError('systemBytes 必须为明确的正整数字节数')
     if not isinstance(settings['allowLabHTTPObjectStorage'], bool):
         raise RuntimeError('必须显式选择内网对象存储 HTTP 策略')
-    if settings['allowLabHTTPObjectStorage'] is not True:
-        raise RuntimeError('本发行采用内置 HTTP 对象存储；内网使用需显式允许 allowLabHTTPObjectStorage，完整 TLS 方案另行认证')
+    try:
+        object_tls = object_tls_mode(settings)
+    except ValueError as err:
+        raise RuntimeError(str(err)) from err
     if not re.fullmatch('[a-z0-9]([-a-z0-9.]*[a-z0-9])?', settings['clusterDomain']) or '..' in settings['clusterDomain'] or len(settings['clusterDomain']) > 253:
         raise RuntimeError('必须提供有效的集群 DNS 后缀')
     if settings['workloadNamespace'] in ('default','kube-system','kube-public','kube-node-lease','neonvm-system','cert-manager'):
@@ -63,6 +66,7 @@ def generate(settings, output, profile=None):
     config = json.loads((profile / 'site.json').read_text())
     config.update({k: copy.deepcopy(settings[k]) for k in ('name', 'kubeconfig', 'registry', 'registryAccess', 'storageRoots', 'clusterDomain', 'allowLabHTTPObjectStorage')})
     config['namespaces'].update(workload=settings['workloadNamespace'], platform=settings['platformNamespace'])
+    if object_tls:config['objectStorageTransport']='site-tls'
     config['computeNodeSelector'] = settings['computeNodeSelector']
     config['kubernetesMinor'] = str(settings['kubernetesMinor'])
     config['hostPolicy']['systemBytes'] = str(settings['systemBytes'])
@@ -84,6 +88,9 @@ def generate(settings, output, profile=None):
         return value
     output = safe_path(output)
     core_values = rewrite(json.loads((profile / 'values/core.json').read_text()))
+    control_values = rewrite(json.loads((profile / 'values/control.json').read_text()))
+    pages_values = rewrite(json.loads((profile / 'values/pageserver.json').read_text()))
+    if object_tls:bind_object_tls(config,control_values,core_values,pages_values)
     proxy = core_values['proxy']['service']
     public = proxy['public']
     public.update(enabled=sql['type'] == 'NodePort', type=sql['type'])
@@ -93,7 +100,8 @@ def generate(settings, output, profile=None):
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     try:
         for file in [profile / config['catalogTemplate']] + [profile / entry['values'] for entry in config['releases'].values()]:
-            value = core_values if file.name == 'core.json' else rewrite(json.loads(file.read_text()))
+            prepared = {'core.json':core_values,'control.json':control_values,'pageserver.json':pages_values}
+            value = prepared[file.name] if file.name in prepared else rewrite(json.loads(file.read_text()))
             if file == profile / config['catalogTemplate']:
                 for release in value['releases']:
                     release['region'] = settings['region']

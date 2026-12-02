@@ -40,6 +40,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "internalTLS": {"type":"object","additionalProperties":false,"required":["caSecret","serverSecret","serverDNS"],"properties":{"caSecret":{"type":"string","pattern":"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$"},"serverSecret":{"type":"string","pattern":"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$"},"serverDNS":{"type":"string","pattern":"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$"}}},
         "resources": {
           "type": "object",
           "additionalProperties": false,

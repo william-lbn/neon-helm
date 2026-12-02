@@ -7,6 +7,7 @@ from standard_contract import require_node_port_free,require_sql_node_port_free,
 from standard_console import console_identity,install_console_certificate
 from standard_branch_relay import install_branch_trust,bind_branch
 from standard_object_entries import preflight_entries
+from standard_object_tls import object_tls_mode,prepare_credentials as prepare_object_credentials
 
 def digest(data):return hashlib.sha256(data).hexdigest()
 def quantity(value):
@@ -42,7 +43,7 @@ class Site:
   if not re.fullmatch('neon-control-[a-z0-9]([-a-z0-9]*[a-z0-9])?',self.ns['platform']) or self.ns['platform']==self.ns['workload']:raise RuntimeError('Current native protocol requires a distinct neon-control-* platform namespace')
   for ns in self.ns.values():
    if len(ns)>63 or not re.fullmatch('[a-z0-9]([-a-z0-9]*[a-z0-9])?',ns):raise RuntimeError('Explicit DNS namespace required')
-  if self.config.get('allowLabHTTPObjectStorage') is not True:raise RuntimeError('本发行的内置对象存储使用 HTTP，必须显式允许；当前尚未进行任何集群变更')
+  self.object_tls=object_tls_mode(self.config)
   self.values={id:json.loads((self.base/e['values']).read_text()) for id,e in self.entries.items()};self.wireNamespaces();self.checkContract();self.save()
  def checkContract(self):self.contract.check(self.kube('get','namespace','kube-system')['metadata']['uid'])
  def wireNamespaces(self):
@@ -149,9 +150,9 @@ class Site:
   self.secret(metadata.get('existingSecret','neon-control-v2-db'),{'password':cpPassword});self.secret(control['api']['existingSecret'],{'database-url':'postgresql://'+metadata.get('username','neon_control_v2')+':'+cpPassword+'@'+metadata.get('fullnameOverride','neon-control-v2-db')+':5432/'+metadata.get('database','neon_control_v2')+'?sslmode=disable','admin-password':admin,'idempotency-key':base64.b64encode(secrets.token_bytes(32)).decode()})
   self.secret(core['storageController']['existingSecret'],{'password':controllerPassword,'url':'postgresql://neon_controller:'+controllerPassword+'@controller-db:5432/storage_controller'})
   self.secret(core['minio']['existingSecret'],{'accessKey':'neon'+secrets.token_hex(8),'secretKey':secrets.token_hex(16)});self.secret(core['proxy']['authSecret'],{'proxyToken':token()});self.secret(core['storageController']['hookTokenSecret'],{'token':token()})
-  endpoint='http://minio.'+ns+'.svc.'+self.domain+':9000'
-  if not self.config.get('allowLabHTTPObjectStorage'):raise RuntimeError('Internal MinIO requires the explicit lab HTTP profile; it is not production TLS acceptance')
-  product=core['minio']['productStorage'];access='neon-product-'+secrets.token_hex(12);key=token();config={'endpoint':endpoint,'bucket':product.get('bucket','neon-product-blobs'),'region':core['minio']['region'],'access_key':access,'secret_key':key,'lab_http':True};self.secret(product['existingSecret'],{'accessKey':access,'secretKey':key,'config.json':json.dumps(config)},immutable=True)
+  if self.object_tls:prepare_object_credentials(self)
+  endpoint=('https://' if self.object_tls else 'http://')+'minio.'+ns+'.svc.'+self.domain+':9000'
+  product=core['minio']['productStorage'];access='neon-product-'+secrets.token_hex(12);key=token();config={'endpoint':endpoint,'bucket':product.get('bucket','neon-product-blobs'),'region':core['minio']['region'],'access_key':access,'secret_key':key,'lab_http':not self.object_tls};self.secret(product['existingSecret'],{'accessKey':access,'secretKey':key,'config.json':json.dumps(config)},immutable=True)
   self.secret(adapter['routesSecret'],{'routes.json':'{}'});self.create({'apiVersion':'v1','kind':'ConfigMap','metadata':{'name':adapter['notificationsConfigMap'],'namespace':ns},'data':{'receipts.json':'{}'}})
   caKey,caCert=self.rootCA('storage-management');ca=caCert.read_text();mgmt=core['storageController']['management'];self.secret(mgmt['issuerName'],{'tls.key':caKey.read_text(),'tls.crt':ca},type='kubernetes.io/tls');self.create({'apiVersion':'cert-manager.io/v1','kind':'Issuer','metadata':{'name':mgmt['issuerName'],'namespace':ns},'spec':{'ca':{'secretName':mgmt['issuerName']}}})
   sign=self.state/'pki/storage-signing.key';self.command('openssl','genpkey','-algorithm','ED25519','-out',str(sign));public=self.command('openssl','pkey','-in',str(sign),'-pubout').decode()

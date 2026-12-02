@@ -34,6 +34,9 @@ spec:
           # Keep a soft Go heap budget and bound the temporary process to 512 MiB.
           resources: {requests: {cpu: 25m, memory: 128Mi}, limits: {cpu: 200m, memory: 512Mi}}
           env:
+            {{- if .Values.minio.internalTLS }}
+            - {name: SSL_CERT_FILE, value: /run/object-trust/ca.crt}
+            {{- end }}
             - {name: MC_CONFIG_DIR, value: /tmp/mc}
             - {name: GOMEMLIMIT, value: 128MiB}
             - {name: MINIO_ROOT_USER, valueFrom: {secretKeyRef: {name: {{ .Values.minio.existingSecret }}, key: accessKey}}}
@@ -46,7 +49,7 @@ spec:
               # Every command suppresses connection/credential output. Failed
               # hooks are retained; never delete either bucket on rollback.
               echo 'Product bootstrap: configure authenticated connection'
-              mc --config-dir /tmp/mc alias set local http://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
+              mc --config-dir /tmp/mc alias set local {{ if .Values.minio.internalTLS }}https://{{ .Values.minio.internalTLS.serverDNS }}:9000{{ else }}http://minio:9000{{ end }} "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
               echo 'Product bootstrap: reconcile dedicated bucket'
               mc --config-dir /tmp/mc mb --ignore-existing --region {{ .Values.minio.region | quote }} local/{{ .Values.minio.productStorage.bucket }} >/dev/null
               cat > /tmp/policy.json <<'POLICY'
@@ -57,6 +60,14 @@ spec:
               mc --config-dir /tmp/mc admin policy create local neon-product-storage-v1 /tmp/policy.json >/dev/null
               mc --config-dir /tmp/mc admin policy attach local neon-product-storage-v1 --user "$PRODUCT_ACCESS_KEY" >/dev/null
               echo 'Dedicated product bucket and restricted identity reconciled; database bucket retained.'
-          volumeMounts: [{name: tmp, mountPath: /tmp}]
-      volumes: [{name: tmp, emptyDir: {sizeLimit: 16Mi}}]
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            {{- if .Values.minio.internalTLS }}
+            - {name: object-trust, mountPath: /run/object-trust, readOnly: true}
+            {{- end }}
+      volumes:
+        - {name: tmp, emptyDir: {sizeLimit: 16Mi}}
+        {{- if .Values.minio.internalTLS }}
+        - {name: object-trust, secret: {secretName: {{ .Values.minio.internalTLS.caSecret | quote }}, items: [{key: ca.crt, path: ca.crt}]}}
+        {{- end }}
 {{- end }}

@@ -47,13 +47,13 @@ def configure_branch_services(control, config, settings, image_prefix):
     config['branchServices']={'authImage':auth['runtimeImage'],'gatewayImage':data['gatewayImage'],'postgrestImage':postgrest}
 
 
-def issue(site, folder, identity, usage, key, ca):
+def issue(site, folder, identity, usage, key, ca, common_name='Neon branch relay'):
     if not folder.exists():
         with tempfile.TemporaryDirectory(dir=folder.parent) as tmp:
             work=pathlib.Path(tmp)
             ext=work/'leaf.cnf'
             ext.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage='+usage+'\nsubjectAltName=DNS:'+identity+'\n')
-            site.command('openssl','req','-new','-newkey','ec','-pkeyopt','ec_paramgen_curve:P-256','-nodes','-subj','/CN=Neon branch relay','-keyout',str(work/'tls.key'),'-out',str(work/'leaf.csr'))
+            site.command('openssl','req','-new','-newkey','ec','-pkeyopt','ec_paramgen_curve:P-256','-nodes','-subj','/CN='+common_name,'-keyout',str(work/'tls.key'),'-out',str(work/'leaf.csr'))
             site.command('openssl','x509','-req','-in',str(work/'leaf.csr'),'-CA',str(ca),'-CAkey',str(key),'-set_serial','0x'+os.urandom(16).hex(),'-days','365','-extfile',str(ext),'-out',str(work/'tls.crt'))
             work.rename(folder)
     site.command('openssl','verify','-CAfile',str(ca),'-purpose','sslclient' if usage=='clientAuth' else 'sslserver','-verify_hostname',identity,str(folder/'tls.crt'))

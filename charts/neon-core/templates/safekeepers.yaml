@@ -43,6 +43,9 @@ spec:
         image: "{{ include "neon-lab.component-image" (list $root "safekeeper") }}"
         imagePullPolicy: {{ $root.Values.global.neonImage.pullPolicy }}
         env:
+        {{- if $root.Values.minio.internalTLS }}
+        - {name: SSL_CERT_FILE, value: /run/object-trust/ca.crt}
+        {{- end }}
         {{- if $root.Values.minio.enabled }}
         - { name: AWS_ACCESS_KEY_ID, valueFrom: { secretKeyRef: { name: {{ $root.Values.minio.existingSecret }}, key: accessKey } } }
         - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: {{ $root.Values.minio.existingSecret }}, key: secretKey } } }
@@ -61,7 +64,7 @@ spec:
           --broker-endpoint=http://storage-broker:50051
           -D /data
           {{- if $root.Values.minio.enabled }}
-          --remote-storage="{endpoint='http://minio:9000',bucket_name='{{ $root.Values.minio.bucket }}',bucket_region='{{ $root.Values.minio.region }}',prefix_in_bucket='/safekeeper/'}"
+          --remote-storage="{endpoint='{{ if $root.Values.minio.internalTLS }}https://{{ $root.Values.minio.internalTLS.serverDNS }}:9000{{ else }}http://minio:9000{{ end }}',bucket_name='{{ $root.Values.minio.bucket }}',bucket_region='{{ $root.Values.minio.region }}',prefix_in_bucket='/safekeeper/'}"
           {{- else }}
           --remote-storage="{endpoint='{{ $root.Values.objectStore.endpoint }}',bucket_name='{{ $root.Values.objectStore.bucket }}',bucket_region='{{ $root.Values.objectStore.region }}',prefix_in_bucket='{{ $root.Values.objectStore.prefixSafekeeper }}'}"
           {{- end }}
@@ -69,12 +72,18 @@ spec:
         - { name: pg, containerPort: 5454 }
         - { name: http, containerPort: 7676 }
         volumeMounts:
+        {{- if $root.Values.minio.internalTLS }}
+        - {name: object-trust, mountPath: /run/object-trust, readOnly: true}
+        {{- end }}
         - { name: data, mountPath: /data }
         {{- with $root.Values.safekeeper.resources }}
         resources:
 {{ toYaml . | nindent 10 }}
         {{- end }}
       volumes:
+      {{- if $root.Values.minio.internalTLS }}
+      - {name: object-trust, secret: {secretName: {{ $root.Values.minio.internalTLS.caSecret | quote }}, items: [{key: ca.crt, path: ca.crt}]}}
+      {{- end }}
       - name: data
         persistentVolumeClaim: { claimName: safekeeper{{ $n }}-data }
 ---

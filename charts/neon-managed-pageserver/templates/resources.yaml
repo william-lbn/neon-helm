@@ -54,6 +54,9 @@ spec:
         - {name: pg, containerPort: 6400}
         - {name: http, containerPort: 9898}
         env:
+        {{- if .Values.objectStoreCASecret }}
+        - {name: SSL_CERT_FILE, value: /run/object-trust/ca.crt}
+        {{- end }}
         - {name: AWS_ACCESS_KEY_ID, valueFrom: {secretKeyRef: {name: {{ .Values.objectStoreSecret }}, key: accessKey}}}
         - {name: AWS_SECRET_ACCESS_KEY, valueFrom: {secretKeyRef: {name: {{ .Values.objectStoreSecret }}, key: secretKey}}}
         readinessProbe:
@@ -62,11 +65,17 @@ spec:
         resources:
 {{ toYaml .Values.resources | nindent 10 }}
         volumeMounts:
+        {{- if .Values.objectStoreCASecret }}
+        - {name: object-trust, mountPath: /run/object-trust, readOnly: true}
+        {{- end }}
         - {name: data, mountPath: /data}
         {{- if .Values.config.upcallSecret }}
         - {name: storage-upcall, mountPath: /run/neon/storage-upcall/ca.crt, subPath: ca.crt, readOnly: true}
         {{- end }}
       volumes:
+      {{- if .Values.objectStoreCASecret }}
+      - {name: object-trust, secret: {secretName: {{ .Values.objectStoreCASecret | quote }}, items: [{key: ca.crt, path: ca.crt}]}}
+      {{- end }}
       - {name: data, persistentVolumeClaim: {claimName: {{ .Values.existingClaim }}}}
       - {name: config, configMap: {name: {{ .Values.configMap }}}}
       {{- if .Values.config.upcallSecret }}

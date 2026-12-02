@@ -36,6 +36,11 @@
 {{- end -}}
 {{- if and .Values.validation.requirePinnedImages (not (regexMatch "@sha256:[a-f0-9]{64}$" .Values.global.initImage)) -}}{{- fail "global.initImage must be pinned full @sha256 (pageserver init container)" -}}{{- end -}}
 {{- if .Values.minio.enabled -}}
+  {{- with .Values.minio.internalTLS -}}
+    {{- if or (ne $.Values.minio.service.type "ClusterIP") (not (hasPrefix (printf "minio.%s.svc." $.Release.Namespace) .serverDNS)) (eq .caSecret .serverSecret) -}}
+      {{- fail "Object storage TLS requires a private MinIO Service, its original namespace DNS, and separate CA and server Secrets" -}}
+    {{- end -}}
+  {{- end -}}
   {{- if or (not (regexMatch "@sha256:[a-f0-9]{64}$" .Values.minio.image)) (not (regexMatch "@sha256:[a-f0-9]{64}$" .Values.minio.mcImage)) -}}
     {{- fail "pin minio.image and minio.mcImage to full @sha256 digests (never latest)" -}}
   {{- end -}}

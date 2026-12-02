@@ -58,7 +58,76 @@ def site_images(source_lock, registry, tools_image=None):
     return result
 
 
-def validate_catalog(lock, original_raw, candidate_raw, uid_for):
+def canonical(value):
+    return (json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode()
+
+
+def foundation_bindings(root, site, release_lock, identity, held_name, helm_read, deployment, live_name=None):
+    """Read the certified foundations from the original operation; verify current Helm and control bindings."""
+    scopes = {'neonvm': {'controller': 'dsga403-controller', 'runner': 'neonvm-runner'},
+              'autoscaler': {'agent': 'autoscaler-agent', 'scheduler': 'dsga403-scheduler'}}
+    _, product = release_scope(release_lock)
+    hashes, held, archive = {}, None, None
+    project = site['toolsImage'].rsplit('/', 1)[0] + '/'
+    for role, assets in scopes.items():
+        raw = (root / (role + '.private.json')).read_bytes()
+        proof = json.loads(raw)
+        cfg = site['releases'][role]
+        history = json.loads(helm_read('history', cfg, '-o', 'json'))[-1]
+        require(proof['status'] == 'verified' and proof['release'] == cfg['release']
+                and proof['clusterUID'] == identity['clusterUID'] and history['status'] == 'deployed'
+                and proof['from'] + 1 == proof['to'] == int(history['revision']), 'Foundation revision is unconfirmed')
+        require(re.fullmatch('[0-9a-f]{64}', proof['packageSHA256']) and archive in (None, proof['packageSHA256']),
+                'Foundation package identities disagree')
+        archive = proof['packageSHA256']
+        pins = {}
+        for field, asset in assets.items():
+            ref = product['assets'][asset]['reference']
+            require(ref.startswith('registry.invalid/neon/') and re.fullmatch(r'[^@]+@sha256:[0-9a-f]{64}',ref), 'Invalid foundation pin')
+            pins[field] = project + ref.removeprefix('registry.invalid/neon/')
+        require(proof['pins'] == pins and set(pins.values()) == {w['image'] for w in proof['after']['workloads'].values()},
+                'Foundation has not settled all package image pins')
+        docs = objects(helm_read('get manifest', cfg), cfg['namespace'])
+        native = sha256(canonical(sorted((list(k),v) for k,v in docs.items()))).hexdigest()
+        require(native == proof['targetManifestSHA256']
+                and json.loads(helm_read('get values',cfg,'-o','json')) == proof['values'], 'Foundation manifest or values changed')
+        observed = proof['after']['catalog']
+        require(observed == proof['before']['catalog'] and (held is None or held == observed),
+                'Foundation did not retain the same original catalog')
+        hashes[role] = sha256(raw).hexdigest()
+        held = observed
+    require(held['name'] == held_name and held['uid'] == identity['catalogUID'] and held['bytesSHA256'] == identity['catalogSHA256'],
+            'Foundation held another original Secret')
+    for role in ('api', 'worker'):
+        obj = deployment(role)
+        refs = [e for c in obj['spec']['template']['spec']['containers'] for e in c.get('env',[])
+                if e['name'] == 'NEON_DSGA_RUNTIME_CATALOG']
+        expected = {'name':held_name,'key':'catalog.json'} if role == 'api' else None
+        current = dict(expected,name=live_name or held_name) if expected else None
+        require(held['bindings'][role] == {'deploymentUID':obj['metadata']['uid'],'secretKeyRef':expected}
+                and not obj['metadata'].get('deletionTimestamp')
+                and refs == ([{'name':'NEON_DSGA_RUNTIME_CATALOG','valueFrom':{'secretKeyRef':current}}] if current else []),
+                'Original API or Worker Catalog consumer changed')
+    return {'files':hashes,'archiveSHA256':archive,'held':held}
+
+
+def installed_images(values):
+    api = values['api']['image']['reference']
+    images = {'api':api,'worker':api,'web':values['web']['image']['reference']}
+    require(all(isinstance(v,str) and re.fullmatch(r'[^@\s]+@sha256:[0-9a-f]{64}',v) for v in images.values()),
+            'Catalog-only mode requires every installed image pin')
+    return images
+
+
+def role_deployment_name(manifest, ns, release, role):
+    names = [k[3] for k, obj in objects(manifest, ns).items() if k[:3] == ('apps/v1','Deployment',ns)
+             and obj['spec']['template']['metadata']['labels'].get('app.kubernetes.io/instance') == release
+             and obj['spec']['template']['metadata']['labels'].get('app.kubernetes.io/component') == role]
+    require(len(names)==1,'Expected one original control Deployment per role')
+    return names[0]
+
+
+def validate_catalog(lock, original_raw, candidate_raw, uid_for, transition=None):
     key, release = release_scope(lock)
     selected = json.loads(candidate_raw)
     require(selected.get('protocol_version') == 3, 'Expected runtime Catalog v3')
@@ -74,13 +143,31 @@ def validate_catalog(lock, original_raw, candidate_raw, uid_for):
             require(identity not in result, 'Duplicate runtime flavor')
             result[identity] = row
         return result
-    held, wanted = rows(json.loads(original_raw)), rows(selected)
+    original = json.loads(original_raw)
+    held, wanted = rows(original), rows(selected)
     require(set(wanted) == {(major, flavor) for major in (17, 18) for flavor in ('standard', 'guest-hugetlb')},
             'Expected four runtime flavors')
     verified = {}
+    material_fields = (('image',), ('vm','kernel_image'), ('vm','runner_image'),
+                       ('vm','generic_guest','supply','qualifier_image'), ('vm','generic_guest','policy_templates','templates'))
+    if transition:
+        ordinary = dict(selected, releases=[r for r in selected['releases'] if r['creation']['flavor_id']=='standard'])
+        require(transition['bytesSHA256'] == sha256(original_raw).hexdigest()
+                and transition['canonicalSHA256'] == sha256(canonical(original)).hexdigest()
+                and transition['candidateC1SHA256'] == sha256(canonical(ordinary)).hexdigest()
+                and transition['count'] == len(held) == 2, 'Foundation transition hashes do not match the actual Catalogs')
     for (major, flavor), row in wanted.items():
         old = held.get((major, 'standard'))
-        require(old and (flavor != 'standard' or old == row), 'Original ordinary flavor differs from the selected site')
+        require(old, 'Original ordinary flavor is absent')
+        if flavor == 'standard' and old != row:
+            require(transition, 'Original ordinary flavor differs from the selected site')
+            projected = copy.deepcopy(old)
+            for path in material_fields:
+                old_value, new_value = projected['creation'], row['creation']
+                for field in path[:-1]:
+                    old_value,new_value=old_value[field],new_value[field]
+                old_value[path[-1]]=copy.deepcopy(new_value[path[-1]])
+            require(projected == row, 'Ordinary Catalog change exceeds the approved material fields')
         current, previous = row['creation'], old['creation']
         storage, vm, old_vm = current['storage'], current['vm'], previous['vm']
         require(row['region'] == old['region'] and current['namespace'] == previous['namespace']

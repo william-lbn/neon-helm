@@ -20,6 +20,8 @@ from standard_control_upgrade import (
     catalog_ref,
     container_for,
     control_changes,
+    foundation_bindings,
+    installed_images,
     manifest_digest,
     objects,
     require,
@@ -338,6 +340,20 @@ class Site:
         )
         self.source = source
         self.images = site_images(source, self.config['registry'], self.config['toolsImage'])
+        self.scope = p.get('scope', 'control-release')
+        require(self.scope in ('catalog-only', 'control-release'), 'Unknown preview scope')
+        if self.scope == 'catalog-only':
+            installed = safe_path(self.contract['originalPackage'])
+            require(
+                digest((installed / 'SHA256SUMS').read_bytes()) == p['chartPackageInventorySHA256']
+                and p['foundations']
+                and self.catalog['changed']
+                and not self.contract['forwardMigrations'],
+                'Installed Chart package or Catalog-only scope changed',
+            )
+            run(['sha256sum', '--check', '--strict', '--status', 'SHA256SUMS'], cwd=installed, timeout=180)
+            self.chart = installed / 'control-plane-chart/neon-control-plane'
+            self.images = installed_images(self.values)
         self.op = safe_path(
             self.site / 'control-upgrades' / f"{self.name}-r{o['revision']}-r{p['targetRevision']}"
         )
@@ -366,6 +382,9 @@ class Site:
         secret = self.get_catalog(state['originalCatalog'])
         require(
             obj_uid(secret) == self.original['catalogUID']
+            and not secret['metadata'].get('deletionTimestamp')
+            and secret['metadata']['namespace'] == self.ns
+            and secret['metadata']['name'] == state['originalCatalog']
             and secret['metadata']['resourceVersion'] == self.original['catalogResourceVersion']
             and digest(base64.b64decode(secret['data']['catalog.json'], validate=True))
             == self.original['catalogSHA256'],
@@ -448,7 +467,7 @@ class Site:
                 and prev['original']['release'] == self.name,
                 'Previous control transaction is unresolved or belongs to another release',
             )
-            original = prev['packages']['candidate']
+            original = prev['packages'].get('effectiveControl', prev['packages']['candidate'])
         else:
             # Works for initial installs and for earlier native upgrades outside this journal.
             p = safe_path(self.contract['originalPackage'])
@@ -502,7 +521,43 @@ class Site:
                 all(pins[k] == v['previous'] for k, v in self.preview['changes']['workloads'].items()),
                 'Original package image pins differ from the running release',
             )
-        return {'original': original, 'candidate': candidate}
+        result = {'original': original, 'candidate': candidate}
+        if self.preview.get('scope') == 'catalog-only':
+            require(
+                original['inventorySHA256'] == self.preview['chartPackageInventorySHA256'],
+                'Live original control package differs from Catalog-only Chart package',
+            )
+            result['effectiveControl'] = original
+        return result
+
+    def foundations(self, old, live_name=None):
+        if self.preview.get('scope') != 'catalog-only':
+            return None
+
+        def h(action, cfg, *args):
+            return run(
+                [self.helm, *action.split(), cfg['release'], '-n', cfg['namespace'], *args], env=self.env
+            )
+
+        def deployed(role):
+            name = self.preview['changes']['workloads'][role]['name']
+            return self.kube('get', 'deployment', name, '-o', 'json')
+
+        proof = foundation_bindings(
+            private_state(self.contract['foundationReceipts'], readonly=True),
+            self.config,
+            self.source,
+            self.original,
+            old,
+            h,
+            deployed,
+            live_name,
+        )
+        require(
+            proof == self.preview['foundations'],
+            'Original foundation receipts or held consumer identities changed',
+        )
+        return proof['held']
 
     def metadata_read(self):
         m = self.contract['metadata']
@@ -603,7 +658,7 @@ COMMIT;
         held = self.verify_original_catalog({'originalCatalog': old})
         candidate = safe_path(catalog_file).read_bytes() if catalog_file is not None else held
         require(digest(candidate) == self.catalog['sha256'], 'Reviewed private Catalog input differs')
-        validate_catalog(self.source, held, candidate, self.uid_for)
+        validate_catalog(self.source, held, candidate, self.uid_for, self.foundations(old))
         args = [
             self.helm,
             'upgrade',
@@ -640,6 +695,14 @@ COMMIT;
             self.catalog['name'],
         )
         require(changes == p['changes'], 'Reviewed workload changes differ')
+        if self.preview.get('scope') == 'catalog-only':
+            require(
+                installed_images(values) == self.images
+                and p['targetChart'] == o['chart']
+                and not changes['chartLabelChanges']
+                and all(w['candidate'] == w['previous'] for w in changes['workloads'].values()),
+                'Catalog-only would change a workload image or chart',
+            )
         return old
 
     def next_catalog(self, state, secret):
@@ -718,6 +781,7 @@ COMMIT;
             'Deployed manifest or complete Helm values differ',
         )
         self.verify_original_catalog(state)
+        self.foundations(state['originalCatalog'], live_name=self.catalog['name'])
         if self.catalog['changed']:
             self.next_catalog(state, self.get_catalog(self.catalog['name']))
         require(
@@ -801,6 +865,8 @@ COMMIT;
             probes = original_sql(self.contract['businessSQL'])
             state = {
                 'apiVersion': 'neon-control-upgrade/v1',
+                'scope': self.preview.get('scope', 'control-release'),
+                'foundations': self.preview.get('foundations'),
                 'id': secrets.token_hex(16),
                 'binding': self.binding,
                 'original': self.original,

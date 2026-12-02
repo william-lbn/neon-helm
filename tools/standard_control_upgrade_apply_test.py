@@ -13,7 +13,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import yaml
-from standard_control_upgrade import site_images, validate_catalog
+from standard_control_upgrade import (
+    canonical,
+    foundation_bindings,
+    installed_images,
+    site_images,
+    validate_catalog,
+)
 
 spec = importlib.util.spec_from_file_location(
     'control_apply', Path(__file__).with_name('standard-control-upgrade.py')
@@ -123,6 +129,127 @@ class ReleaseProfile(unittest.TestCase):
 
 
 class Transaction(unittest.TestCase):
+    def test_only_approved_material_can_change_from_the_held_ordinary_pair(self):
+        rel = ReleaseProfile()
+        rel.setUp()
+        rows = copy.deepcopy(rel.rows)
+
+        def material(r, pin):
+            c = r['creation']
+            vm = c['vm']
+            s = vm['generic_guest']
+            c['image'] = pin
+            vm.update(kernel_image=pin, runner_image=pin)
+            s['supply']['qualifier_image'] = pin
+            s['policy_templates'] = {'templates': [pin]}
+
+        for r in rows:
+            material(r, 'new')
+        target = {'protocol_version': 3, 'releases': rows}
+        current = copy.deepcopy(target)
+        current['releases'] = [r for r in current['releases'] if r['default_flavor']]
+        for r in current['releases']:
+            material(r, 'old')
+        source = raw(current)
+        dest = raw(target)
+        prefix = dict(target, releases=[r for r in rows if r['default_flavor']])
+        approved = {
+            'bytesSHA256': app.digest(source),
+            'canonicalSHA256': app.digest(canonical(current)),
+            'candidateC1SHA256': app.digest(canonical(prefix)),
+            'count': 2,
+        }
+        rel.key['dualFlavorRelease']['siteCatalogSHA256'] = app.digest(dest)
+        validate_catalog(rel.key, source, dest, rel.lookup, approved)
+        with self.assertRaisesRegex(ValueError, 'ordinary flavor'):
+            validate_catalog(rel.key, source, dest, rel.lookup)
+        with self.assertRaisesRegex(ValueError, 'transition'):
+            validate_catalog(rel.key, source + b' ', dest, rel.lookup, approved)
+        rows[0]['creation']['extra'] = 'foreign'
+        dest = raw(target)
+        rel.key['dualFlavorRelease']['siteCatalogSHA256'] = app.digest(dest)
+        approved['candidateC1SHA256'] = app.digest(canonical(prefix))
+        with self.assertRaisesRegex(ValueError, 'material fields'):
+            validate_catalog(rel.key, source, dest, rel.lookup, approved)
+
+    def test_catalog_only_uses_three_original_pins(self):
+        p = 'repo/a@sha256:' + 'a' * 64
+        w = 'repo/w@sha256:' + 'b' * 64
+        vals = {'api': {'image': {'reference': p}}, 'web': {'image': {'reference': w}}}
+        self.assertEqual(installed_images(vals), {'api': p, 'worker': p, 'web': w})
+        vals['web']['image']['reference'] = 'repo/w:latest'
+        with self.assertRaisesRegex(ValueError, 'every installed'):
+            installed_images(vals)
+
+    def test_two_original_foundations_helm_values_and_control_consumer_uids(self):
+        registry = 'r/site'
+        img = lambda name, prefix: prefix + name + '@sha256:' + '1' * 64
+        roles = {
+            'neonvm': {'controller': 'dsga403-controller', 'runner': 'neonvm-runner'},
+            'autoscaler': {'agent': 'autoscaler-agent', 'scheduler': 'dsga403-scheduler'},
+        }
+        assets = {
+            n: {'reference': img(n, 'registry.invalid/neon/')}
+            for group in roles.values()
+            for n in group.values()
+        }
+        lock = {'dualFlavorRelease': {'assets': assets}}
+        config = {
+            'toolsImage': img('tools', registry + '/'),
+            'releases': {r: {'release': r, 'namespace': 'default'} for r in roles},
+        }
+        ident = {'clusterUID': 'c', 'catalogUID': 's', 'catalogSHA256': 'a' * 64}
+        ref = {'name': 'old', 'key': 'catalog.json'}
+        held = {
+            'name': 'old',
+            'uid': 's',
+            'bytesSHA256': 'a' * 64,
+            'bindings': {
+                'api': {'deploymentUID': 'a', 'secretKeyRef': ref},
+                'worker': {'deploymentUID': 'w', 'secretKeyRef': None},
+            },
+        }
+        manifest = {'apiVersion': 'v1', 'kind': 'Service', 'metadata': {'name': 'svc'}}
+        manifest_sha = app.digest(canonical([(['v1', 'Service', 'default', 'svc'], manifest)]))
+
+        def h(verb, cfg, *args):
+            if verb == 'get manifest':
+                return yaml.safe_dump(manifest).encode()
+            return raw({} if verb == 'get values' else [{'status': 'deployed', 'revision': 2}])
+
+        def dep(r):
+            env = (
+                [{'name': 'NEON_DSGA_RUNTIME_CATALOG', 'valueFrom': {'secretKeyRef': ref}}]
+                if r == 'api'
+                else []
+            )
+            return {'metadata': {'uid': r[0]}, 'spec': {'template': {'spec': {'containers': [{'env': env}]}}}}
+
+        for r, group in roles.items():
+            pins = {k: img(n, registry + '/') for k, n in group.items()}
+            proof = {
+                'status': 'verified',
+                'release': r,
+                'clusterUID': 'c',
+                'from': 1,
+                'to': 2,
+                'packageSHA256': 'f' * 64,
+                'pins': pins,
+                'targetManifestSHA256': manifest_sha,
+                'values': {},
+                'before': {'catalog': held},
+                'after': {'catalog': held, 'workloads': {k: {'image': p} for k, p in pins.items()}},
+            }
+            (self.directory / (r + '.private.json')).write_bytes(raw(proof))
+        result = foundation_bindings(self.directory, config, lock, ident, 'old', h, dep)
+        self.assertEqual(result['held'], held)
+        with self.assertRaisesRegex(ValueError, 'consumer'):
+            foundation_bindings(self.directory, config, lock, ident, 'old', h, dep, 'new')
+        proof['status'] = 'submitted'
+        (self.directory / 'autoscaler.private.json').write_bytes(raw(proof))
+        with self.assertRaisesRegex(ValueError, 'unconfirmed'):
+            foundation_bindings(self.directory, config, lock, ident, 'old', h, dep)
+
     def setUp(self):
         t = tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)

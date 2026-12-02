@@ -11,7 +11,7 @@ import subprocess
 import yaml
 
 from standard_contract import atomic_json, lock_state, private_state, safe_path, verify_images
-from standard_control_upgrade import candidate_values, control_changes, manifest_digest, require, site_images, validate_catalog
+from standard_control_upgrade import candidate_values, control_changes, foundation_bindings, installed_images, manifest_digest, require, role_deployment_name, site_images, validate_catalog
 
 
 def run(args, *, cwd=None, timeout=45):
@@ -29,7 +29,7 @@ def digest(data):
     return sha256(data).hexdigest()
 
 
-def preview(package, state, out, catalog_file=None):
+def preview(package, state, out, catalog_file=None, installed_package=None, foundations=None):
     os.umask(0o077)
     config_file = safe_path(state / 'config' / 'site.json')
     config = read(config_file)
@@ -38,9 +38,17 @@ def preview(package, state, out, catalog_file=None):
     namespace, release = entry['namespace'], entry['release']
     package = safe_path(package)
     helm = str(package / 'bin' / 'helm')
-    chart = package / 'control-plane-chart' / 'neon-control-plane'
+    chart_package = safe_path(installed_package) if installed_package is not None else package
+    kind = 'catalog-only' if installed_package is not None else 'control-release'
+    chart = chart_package / 'control-plane-chart' / 'neon-control-plane'
     run(['sha256sum', '--check', '--strict', '--status', 'SHA256SUMS'], cwd=package)
     source = read(package / 'standard-source-lock.json')
+    if kind == 'catalog-only':
+        require(foundations is not None and catalog_file is not None and 'dualFlavorRelease' in source,
+                'Catalog-only upgrade requires a dual release, private Catalog and two verified foundations')
+        run(['sha256sum','--check','--strict','--status','SHA256SUMS'],cwd=chart_package)
+    else:
+        require(foundations is None,'Foundation inputs require catalog-only mode')
     meta = yaml.safe_load((chart / 'Chart.yaml').read_bytes())
     requested_chart = meta['name'] + '-' + str(meta['version'])
     images = site_images(source, config['registry'], config['toolsImage'])
@@ -70,13 +78,24 @@ def preview(package, state, out, catalog_file=None):
     out = safe_path(out)
     with lock_state(install, readonly=True):
         original, previous, values, held_catalog = snapshot()
+        if kind == 'catalog-only':
+            require(original['chart']==requested_chart,'Catalog-only mode must use the installed Chart version')
+            images=installed_images(values)
         require(not any(yaml.safe_load_all(run([helm, 'get', 'hooks', *release_scope]))), 'Control hooks require separate upgrade review')
         current_secret = values['dsga']['runtimeCatalogSecret']
         next_secret, next_hash = current_secret, original['catalogSHA256']
         candidate = safe_path(catalog_file).read_bytes() if catalog_file is not None else held_catalog
         def uid_for(kind, ns, name):
             return run(kube + ['-n', ns, 'get', kind, name, '-o', 'jsonpath={.metadata.uid}']).decode()
-        validate_catalog(source, held_catalog, candidate, uid_for)
+        foundation=None
+        if foundations is not None:
+            def foundation_helm(action, cfg, *args):
+                return run([helm,*action.split(),cfg['release'],'-n',cfg['namespace'],*args])
+            def deploy(role):
+                name=role_deployment_name(previous,namespace,release,role)
+                return json.loads(run(kube+scope+['get','deployment',name,'-o','json']))
+            foundation=foundation_bindings(safe_path(foundations),config,source,original,current_secret,foundation_helm,deploy)
+        validate_catalog(source, held_catalog, candidate, uid_for, foundation['held'] if foundation else None)
         next_hash = digest(candidate)
         if next_hash != original['catalogSHA256']:
             next_secret = 'neon-c1-runtime-' + next_hash[:24]
@@ -94,9 +113,13 @@ def preview(package, state, out, catalog_file=None):
         rendered = proposed['manifest'].encode()
         diff = control_changes(previous, rendered, namespace, release, original['chart'], requested_chart, images,
                                current_secret, next_secret)
+        if kind=='catalog-only':
+            require(next_secret!=current_secret and not diff['chartLabelChanges']
+                    and all(w['previous']==w['candidate'] for w in diff['workloads'].values()),'Catalog-only exceeds one original API reference')
         again, _, live_values, _ = snapshot()
         require(again == original and live_values == values, 'Site changed during server-side preview')
         report = {'apiVersion': 'neon-control-upgrade-preview/v1', 'status': 'server-previewed',
+                  'scope':kind,'foundations':foundation,'chartPackageInventorySHA256':digest((chart_package/'SHA256SUMS').read_bytes()),
                   'original': original, 'targetChart': requested_chart, 'targetRevision': int(proposed['version']),
                   'helmCommit': source['helmCommit'], 'controlPlaneCommit': source['controlPlaneCommit'],
                   'packageInventorySHA256': digest((package / 'SHA256SUMS').read_bytes()),
@@ -114,8 +137,10 @@ def main():
     parser.add_argument('--site-operation', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--catalog-file', type=Path, help='已绑定到原站点的候选 Catalog；此动作只预演引用')
+    parser.add_argument('--catalog-only-installed-package',type=Path,help='以原已部署包 Chart 单独切换 API Catalog')
+    parser.add_argument('--foundation-receipts',type=Path,help='两项独立基础 Helm 操作的已结清私有收据目录')
     args = parser.parse_args()
-    result = preview(args.package, args.site_operation, args.out, args.catalog_file)
+    result = preview(args.package, args.site_operation, args.out, args.catalog_file,args.catalog_only_installed_package,args.foundation_receipts)
     print(json.dumps({'status': result['status'], 'originalRevision': result['original']['revision'],
                       'targetRevision': result['targetRevision'], 'objects': result['changes']['objects'],
                       'clusterChanged': False}))

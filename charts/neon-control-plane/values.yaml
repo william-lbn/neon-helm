@@ -4,16 +4,36 @@
 objectStorage:
   enabled: false
   existingSecret: ''
+  # Admission stays conservative until an operator provides a larger disk budget.
+  capacity:
+    objectBytes: 67108864
+    branchBytes: 268435456
+    bufferMiB: 256
+    transferSeconds: 150
   # Core S3 protocol preview: application credentials, never MinIO root keys.
   s3:
     enabled: false
+    # false transfers public S3 and signed /storage/v1/ data to gatewayService.
+    # The core release then removes its legacy S3 Service/NodePort.
+    apiListenerEnabled: true
+    # Standalone Storage chart Service DNS (port 8793); no scheme/port/path.
+    gatewayService: ''
     origin: ''
     region: us-east-2
     labHTTP: false
     serviceType: ClusterIP
     nodePort: 30893
 
+# Protected operator-provisioned config.json; API-only payment keys. Disabled by default.
+billing:
+  enabled: false
+  existingSecret: ''
+
 fullnameOverride: neon-control
+# Operator-provisioned OIDC clients; config.json is mounted only in the API.
+consoleSSO:
+  enabled: false
+  existingSecret: ''
 # Independent inference process. It has no Kubernetes service-account token.
 # config.json is an operator-approved immutable route snapshot; provider keys
 # are mounted only in the gateway, never in the Console or API projection.
@@ -26,11 +46,39 @@ aiGateway:
   resources:
     requests: {cpu: 50m, memory: 64Mi}
     limits: {cpu: 500m, memory: 256Mi}
+platformManagement:
+  enabled: false
+  operatorIds: []
+  # Empty means all organizations for the explicitly approved operators.
+  allowedOrganizations: []
 # Native Functions preview uses private TLS between the Worker and microVM.
 # Config/MAC/public certificates are separate from Worker-only issuer keys.
 # Existing Secrets are operator-managed and are retained across Helm upgrades.
 functions:
   enabled: false
+  edge:
+    enabled: false
+    nodeSelector: {}  # empty = any Ready node; do not pin worker-117/118/119
+    replicaCount: 1
+    existingClientSecret: ''
+    existingBrokerSecret: ''
+    resources:
+      requests: {cpu: 100m, memory: 64Mi}
+      limits: {cpu: 500m, memory: 256Mi}
+  objectEvents:
+    enabled: false
+  outputLogs:
+    enabled: false
+  branchCopies:
+    enabled: false
+  managerCertificateRenewal:
+    enabled: false
+    # Refresh a two-hour leaf before expiry, without replacing the Guest boot.
+    renewBeforeSeconds: 2700
+  # Requires an upgraded Guest supervisor with signed trigger invocation support.
+  # Off by default. Persistent UTC plans remain inspectable while disabled.
+  schedules:
+    enabled: false
   # Dedicated web origin. Never proxy customer responses through Console nginx.
   # With a shared lab host, Cookie/Set-Cookie are suppressed in both directions.
   publicHTTP:
@@ -43,8 +91,15 @@ functions:
   existingIssuerSecret: ''
   proxyCASecret: ''
   proxyCAKey: ca.crt
+# Site-owned relay client key, certificate and backend server CA for mTLS.
+branchRelayClientSecret: ''
 managedAuth:
   enabled: false
+  # Hostname labels of nodes with the trusted Auth runtime artifact available.
+  runtimeHostnames: []
+  # Immutable operator registry; only authorized selected entries are copied
+  # into an owned branch Secret. The global registry is never mounted there.
+  integrationsSecret: ''
   # SMTP operator identity is external and immutable. It is mounted only into
   # branch Auth runtimes; never into Web or metadata responses.
   mail:
@@ -62,7 +117,7 @@ managedAuth:
     existingClaim: ''
     storageClass: ''
     storageSize: 512Mi
-  # Version 1 requires the explicit lab HTTP profile. It is not a trusted TLS gate.
+  # Explicitly opt into plaintext branch transport on a laboratory site.
   labHTTP: false
   runtimeImage: ''
   # Exact browser-facing origin; no path, trailing slash, wildcard or credentials.
@@ -76,19 +131,37 @@ backendCredentials:
   enabled: false
   existingSecret: ''
   labHTTP: false
-# 仅显式启用；必须使用已验证支持 Realtime 的 Control Plane 发行。
 realtime:
   enabled: false
   subscriptionLimit: 0
   sourceLimit: 0
 dataAPI:
   enabled: false
-  # Native Driver v1 requires this explicit development transport exception.
-  # It does not satisfy the trusted TLS production gate.
+  # Explicit laboratory override for the control relay to the branch gateway.
+  # Leave disabled for the site-managed mutual TLS profile.
   labHTTP: false
   gatewayImage: ''
   postgrestImage: ''
+  # Verify the original Writer's Proxy using api.proxyHost and api.pgCASecret.
+  verifyWriterTLS: false
+  runtimeHostnames: []
+# PG17/PG18 DSGA 发行目录由平台运维侧以独立 Secret 预先审核并管理。
+# 禁止在公开 API 请求或 Helm values 中直接提交镜像选择和预算原始 JSON。
+# 默认关闭新建；只配置目录但不开启创建时，可以安全展示只读版本选项。
+dsga:
+  # 站点权限引用必须与 runtime-access Chart 和发行目录一致；不绑定实验集群。
+  runtimeSelectionNamespace: neon-control-runtime
+  agentNamespace: kube-system
+  runtimeAccessRolePrefix: neon-control-runtime-neon-runtime-access
+  nodeReadClusterRole: neon-control-runtime-worker-nodes
+  createEnabled: false
+  # Enable after the Agent that understands the versioned suspension selection.
+  suspensionEnabled: false
+  autoSuspensionEnabled: false
+  runtimeCatalogSecret: ''
+
 worker:
+  nodeSelector: {}
   # Upgrade from combined mode requires the documented stop/drain procedure.
   enabled: true
   replicaCount: 1
@@ -96,6 +169,10 @@ worker:
     requests: {cpu: 100m, memory: 128Mi}
     limits: {cpu: '1', memory: 512Mi}
 api:
+  nodeSelector: {}
+  # Optional display threshold for the Worker SQL/TLS probe. By default a
+  # sample expires after three 30-second collection intervals.
+  serviceProbeStaleAfterSeconds: null
   # Multiple APIs still require external connection fencing and a separate gate.
   replicaCount: 1
   image: {reference: '', pullPolicy: IfNotPresent}
@@ -118,7 +195,11 @@ api:
     requests: {cpu: 150m, memory: 128Mi}
     limits: {cpu: '1', memory: 512Mi}
 web:
+  enabled: true
   replicaCount: 1
+  # Existing kubernetes.io/tls Secret for direct HTTPS on the Web Service.
+  # Rotate certificates by selecting a new versioned Secret.
+  tlsSecret: ''
   image: {reference: '', pullPolicy: IfNotPresent}
   resources:
     requests: {cpu: 50m, memory: 32Mi}
@@ -134,3 +215,15 @@ ingress:
   host: ''
   annotations: {}
   tls: []
+
+# SQL text may contain sensitive literals. Explicit operator opt-in; encrypted
+# personal history never records connection passwords or result rows.
+sqlHistory:
+  enabled: false
+
+# Explicit platform operators, exact private origins and public encryption keys
+# are approved policy inputs. The API receives no private-key volume.
+aiProviderManagement:
+  enabled: false
+  existingPublicSecret: ''
+  existingPrivateSecret: ''

@@ -7,6 +7,88 @@
     "service"
   ],
   "properties": {
+    "objectEntrances": {
+      "type": "object",
+      "minProperties": 2,
+      "additionalProperties": false,
+      "required": [
+        "consoleOrigin"
+      ],
+      "properties": {
+        "consoleOrigin": {
+          "type": "string",
+          "pattern": "^https://(\\[[a-f0-9:.]+\\]|[a-z0-9.-]+)(:[0-9]{1,5})?$"
+        },
+        "s3": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "origin",
+            "nodePort",
+            "tlsSecret"
+          ],
+          "properties": {
+            "origin": {
+              "type": "string",
+              "pattern": "^https://(\\[[a-f0-9:.]+\\]|[a-z0-9.-]+):[0-9]{1,5}$"
+            },
+            "nodePort": {
+              "type": "integer",
+              "minimum": 30000,
+              "maximum": 32767
+            },
+            "tlsSecret": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+            }
+          }
+        },
+        "minioConsole": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "origin",
+            "nodePort",
+            "tlsSecret",
+            "nodeName",
+            "sourceCIDRs"
+          ],
+          "properties": {
+            "origin": {
+              "type": "string",
+              "pattern": "^https://(\\[[a-f0-9:.]+\\]|[a-z0-9.-]+):[0-9]{1,5}$"
+            },
+            "nodePort": {
+              "type": "integer",
+              "minimum": 30000,
+              "maximum": 32767
+            },
+            "tlsSecret": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+            },
+            "nodeName": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+            },
+            "sourceCIDRs": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 64,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[0-9A-Fa-f:.]+/[1-9][0-9]{0,2}$"
+              }
+            }
+          }
+        }
+      }
+    },
+    "branchRelayClientSecret": {"type":"string","maxLength":253},
     "worker": {
       "type": "object",
       "required": [
@@ -14,6 +96,10 @@
         "replicaCount"
       ],
       "properties": {
+        "nodeSelector": {
+          "type": "object",
+          "additionalProperties": {"type": "string"}
+        },
         "enabled": {
           "type": "boolean"
         },
@@ -37,6 +123,15 @@
         "pgTLSMode"
       ],
       "properties": {
+        "serviceProbeStaleAfterSeconds": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "nodeSelector": {
+          "type": "object",
+          "additionalProperties": {"type": "string"}
+        },
         "replicaCount": {
           "type": "integer",
           "const": 1
@@ -53,7 +148,7 @@
         },
         "computeImage": {
           "type": "string",
-          "pattern": "^[a-z0-9./_-]+@sha256:[a-f0-9]{64}$"
+          "pattern": "^[a-z0-9][a-z0-9.:/_-]*@sha256:[a-f0-9]{64}$"
         },
         "image": {
           "$ref": "#/definitions/image",
@@ -111,6 +206,11 @@
     "web": {
       "type": "object",
       "properties": {
+        "tlsSecret": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+        },
         "replicaCount": {
           "type": "integer",
           "minimum": 1
@@ -131,6 +231,9 @@
         "resources": {
           "type": "object",
           "additionalProperties": true
+        },
+        "enabled": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -164,10 +267,23 @@
         "postgrestImage"
       ],
       "properties": {
+        "runtimeHostnames": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 63,
+            "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$"
+          }
+        },
         "enabled": {
           "type": "boolean"
         },
         "labHTTP": {
+          "type": "boolean"
+        },
+        "verifyWriterTLS": {
           "type": "boolean"
         },
         "gatewayImage": {
@@ -188,14 +304,11 @@
           },
           "then": {
             "properties": {
-              "labHTTP": {
-                "const": true
-              },
               "gatewayImage": {
-                "pattern": "^[a-z0-9./_-]+@sha256:[a-f0-9]{64}$"
+                "pattern": "^[a-z0-9][a-z0-9.:/_-]*@sha256:[a-f0-9]{64}$"
               },
               "postgrestImage": {
-                "pattern": "^[a-z0-9./_-]+@sha256:[a-f0-9]{64}$"
+                "pattern": "^[a-z0-9][a-z0-9.:/_-]*@sha256:[a-f0-9]{64}$"
               }
             }
           }
@@ -242,6 +355,21 @@
         }
       ],
       "additionalProperties": false
+    },
+    "realtime": {
+      "type": "object",
+      "required": ["enabled", "subscriptionLimit", "sourceLimit"],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "subscriptionLimit": {"type": "integer", "minimum": 0},
+        "sourceLimit": {"type": "integer", "minimum": 0}
+      },
+      "if": {"properties": {"enabled": {"const": true}}},
+      "then": {"properties": {
+        "subscriptionLimit": {"minimum": 1},
+        "sourceLimit": {"minimum": 1}
+      }}
     },
     "fullnameOverride": {
       "type": "string"
@@ -294,6 +422,20 @@
         "pgServerName"
       ],
       "properties": {
+        "runtimeHostnames": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 63,
+            "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$"
+          }
+        },
+        "integrationsSecret": {
+          "type": "string",
+          "pattern": "^$|^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$"
+        },
         "enabled": {
           "type": "boolean"
         },
@@ -432,11 +574,8 @@
           },
           "then": {
             "properties": {
-              "labHTTP": {
-                "const": true
-              },
               "runtimeImage": {
-                "pattern": "^[a-z0-9./_-]+@sha256:[a-f0-9]{64}$"
+                "pattern": "^[a-z0-9][a-z0-9.:/_-]*@sha256:[a-f0-9]{64}$"
               },
               "publicOrigin": {
                 "pattern": "^https?://[^/\\s*?#@]+$"
@@ -476,6 +615,14 @@
             "enabled": {
               "type": "boolean"
             },
+            "apiListenerEnabled": {
+              "type": "boolean"
+            },
+            "gatewayService": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^$|^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?([.][a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$"
+            },
             "origin": {
               "type": "string",
               "maxLength": 255
@@ -497,6 +644,38 @@
               "type": "integer",
               "minimum": 30000,
               "maximum": 32767
+            }
+          }
+        },
+        "capacity": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "objectBytes",
+            "branchBytes",
+            "bufferMiB",
+            "transferSeconds"
+          ],
+          "properties": {
+            "objectBytes": {
+              "type": "integer",
+              "minimum": 8388608,
+              "maximum": 5368709120
+            },
+            "branchBytes": {
+              "type": "integer",
+              "minimum": 8388608,
+              "maximum": 21474836480
+            },
+            "bufferMiB": {
+              "type": "integer",
+              "minimum": 16,
+              "maximum": 12288
+            },
+            "transferSeconds": {
+              "type": "integer",
+              "minimum": 150,
+              "maximum": 3600
             }
           }
         }
@@ -533,6 +712,65 @@
       "properties": {
         "enabled": {
           "type": "boolean"
+        },
+        "edge": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enabled",
+            "replicaCount",
+            "existingClientSecret",
+            "existingBrokerSecret",
+            "resources"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "replicaCount": {
+              "type": "integer",
+              "const": 1
+            },
+            "nodeSelector": {
+              "type": "object",
+              "additionalProperties": {"type": "string"}
+            },
+            "existingClientSecret": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^$|^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$"
+            },
+            "existingBrokerSecret": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^$|^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$"
+            },
+            "resources": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "existingClientSecret": {
+                    "minLength": 1
+                  },
+                  "existingBrokerSecret": {
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          ]
         },
         "existingConfigSecret": {
           "type": "string",
@@ -581,6 +819,72 @@
               "type": "integer",
               "minimum": 30000,
               "maximum": 32767
+            }
+          }
+        },
+        "schedules": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enabled"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "objectEvents": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enabled"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "outputLogs": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enabled"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "branchCopies": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enabled"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "managerCertificateRenewal": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enabled",
+            "renewBeforeSeconds"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "renewBeforeSeconds": {
+              "type": "integer",
+              "minimum": 600,
+              "maximum": 7140
             }
           }
         }
@@ -645,42 +949,179 @@
         }
       }
     },
-    "realtime": {
+    "sqlHistory": {
       "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "aiProviderManagement": {
+      "type": "object",
+      "additionalProperties": false,
       "required": [
         "enabled",
-        "subscriptionLimit",
-        "sourceLimit"
+        "existingPublicSecret",
+        "existingPrivateSecret"
       ],
-      "additionalProperties": false,
       "properties": {
         "enabled": {
           "type": "boolean"
         },
-        "subscriptionLimit": {
-          "type": "integer",
-          "minimum": 0
+        "existingPublicSecret": {
+          "type": "string"
         },
-        "sourceLimit": {
-          "type": "integer",
-          "minimum": 0
+        "existingPrivateSecret": {
+          "type": "string"
+        }
+      }
+    },
+    "consoleSSO": {
+      "type": "object",
+      "required": [
+        "enabled"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "existingSecret": {
+          "type": "string"
         }
       },
-      "if": {
-        "properties": {
-          "enabled": {
-            "const": true
+      "additionalProperties": false
+    },
+    "platformManagement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "operatorIds",
+        "allowedOrganizations"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "operatorIds": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+          }
+        },
+        "allowedOrganizations": {
+          "type": "array",
+          "maxItems": 128,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,128}$"
           }
         }
       },
-      "then": {
-        "properties": {
-          "subscriptionLimit": {
-            "minimum": 1
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            }
           },
-          "sourceLimit": {
-            "minimum": 1
+          "then": {
+            "properties": {
+              "operatorIds": {
+                "minItems": 1
+              }
+            }
           }
+        }
+      ]
+    },
+    "billing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "existingSecret"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "existingSecret": {
+          "type": "string",
+          "maxLength": 253
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "existingSecret": {
+                "minLength": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "dsga": {
+      "type": "object",
+      "required": [
+        "createEnabled",
+        "runtimeCatalogSecret"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "runtimeSelectionNamespace": {
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "^neon-control-[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+        },
+        "agentNamespace": {
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+        },
+        "runtimeAccessRolePrefix": {
+          "type": "string",
+          "maxLength": 48,
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+        },
+        "nodeReadClusterRole": {
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+        },
+        "createEnabled": {
+          "type": "boolean"
+        },
+        "suspensionEnabled": {
+          "type": "boolean"
+        },
+        "autoSuspensionEnabled": {
+          "type": "boolean"
+        },
+        "runtimeCatalogSecret": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^$|^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$"
         }
       }
     }
@@ -695,7 +1136,7 @@
       "properties": {
         "reference": {
           "type": "string",
-          "pattern": "^[a-z0-9./_-]+@sha256:[a-f0-9]{64}$"
+          "pattern": "^[a-z0-9][a-z0-9.:/_-]*@sha256:[a-f0-9]{64}$"
         },
         "pullPolicy": {
           "enum": [

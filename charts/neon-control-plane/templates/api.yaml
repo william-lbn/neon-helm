@@ -1,4 +1,17 @@
+{{- if and .Values.sqlHistory.enabled (not .Values.backendCredentials.enabled) }}
+{{- fail "sqlHistory requires backendCredentials.enabled and a retained versioned encryption keyring" }}
+{{- end }}
 {{- $name := include "neonControl.name" . -}}
+{{- $_ := include "neonControl.storageGatewayService" . -}}
+{{- if and .Values.consoleSSO.enabled (not .Values.backendCredentials.enabled) }}
+{{- fail "consoleSSO requires backendCredentials.enabled and retained versioned encryption keys" }}
+{{- end }}
+{{- if and .Values.billing.enabled (not (and .Values.backendCredentials.enabled .Values.worker.enabled)) }}
+{{- fail "billing requires retained Backend encryption keys and a separated API/Worker" }}
+{{- end }}
+{{- if and .Values.aiProviderManagement.enabled (not (and .Values.aiGateway.enabled .Values.backendCredentials.enabled .Values.worker.enabled)) }}
+{{- fail "aiProviderManagement requires AI Gateway, versioned Backend keys and separated Worker" }}
+{{- end }}
 {{- if and .Values.backendCredentials.enabled (not .Values.api.cookieSecure) (not .Values.backendCredentials.labHTTP) -}}
 {{- fail "Backend credentials require secure cookies or explicit backendCredentials.labHTTP laboratory override" -}}
 {{- end -}}
@@ -28,7 +41,7 @@ spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets: {{ toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.nodeSelector }}
+      {{- with mergeOverwrite (deepCopy (default dict .Values.nodeSelector)) (default dict .Values.api.nodeSelector) }}
       nodeSelector: {{ toYaml . | nindent 8 }}
       {{- end }}
       {{- with .Values.tolerations }}
@@ -46,17 +59,38 @@ spec:
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           ports:
             - {name: http, containerPort: 8788}
-            {{- if and .Values.objectStorage.enabled .Values.objectStorage.s3.enabled }}
+            {{- if and .Values.objectStorage.enabled .Values.objectStorage.s3.enabled .Values.objectStorage.s3.apiListenerEnabled }}
             - {name: s3, containerPort: 8793}
             {{- end }}
             {{- if and .Values.functions.enabled .Values.functions.publicHTTP.enabled }}
+            {{- if (dig "edge" "enabled" false .Values.functions) }}
+            - {name: edge-broker, containerPort: 8795}
+            {{- else }}
             - {name: functions-http, containerPort: 8792}
+            {{- end }}
             {{- end }}
           resources: {{ toYaml .Values.api.resources | nindent 12 }}
           env:
+            {{- with .Values.api.serviceProbeStaleAfterSeconds }}
+            - {name: NEON_SERVICE_PROBE_STALE_AFTER_SECONDS, value: {{ . | quote }}}
+            {{- end }}
+            {{- include "neonControl.providerEnv" (dict "root" . "private" false) | nindent 12 }}
             - {name: NEON_CONTROL_PROCESS_ROLE, value: {{ ternary "api" "all" .Values.worker.enabled | quote }}}
             - {name: NEON_V2_BIND, value: ':8788'}
+            - {name: NEON_V2_SQL_HISTORY_ENABLED, value: {{ .Values.sqlHistory.enabled | quote }}}
             - {name: NEON_V2_ADMIN_PASSWORD_FILE, value: /run/neon-secrets/admin-password}
+            {{- if .Values.billing.enabled }}
+            - {name: NEON_BILLING_CONFIG_FILE, value: /run/billing/config.json}
+            {{- end }}
+            {{- if .Values.platformManagement.enabled }}
+            - {name: NEON_PLATFORM_POLICY_FILE, value: /run/platform-policy/config.json}
+            {{- end }}
+            {{- if .Values.consoleSSO.enabled }}
+            - {name: NEON_CONSOLE_OIDC_CONFIG_FILE, value: /run/console-oidc/config.json}
+            {{- end }}
+            {{- if .Values.objectStorage.enabled }}
+            - {name: NEON_STORAGE_BUFFER_DIR, value: /run/object-buffer}
+            {{- end }}
             {{- if .Values.aiGateway.enabled }}
             - {name: NEON_AI_CONFIG_FILE, value: /run/ai-config/config.json}
             - {name: NEON_AI_GATEWAY_URL, value: 'http://{{ $name }}-ai:8791'}
@@ -65,13 +99,32 @@ spec:
             - {name: NEON_BACKEND_CREDENTIAL_KEYS_FILE, value: /run/backend-keys/keyring.json}
             {{- end }}
             {{- include "neonControl.runtimeEnv" . | nindent 12 }}
+            {{- include "neonControl.dsgaApiEnv" . | nindent 12 }}
+            {{- include "neonControl.storageCapacityEnv" . | nindent 12 }}
+            - {name: NEON_S3_LISTENER_ENABLED, value: {{ .Values.objectStorage.s3.apiListenerEnabled | quote }}}
+            {{- include "neonControl.functionEdgeBrokerEnv" . | nindent 12 }}
           volumeMounts:
+            {{- if or (and .Values.managedAuth.enabled (not .Values.managedAuth.labHTTP)) (and .Values.dataAPI.enabled (not .Values.dataAPI.labHTTP)) }}
+            - {name: branch-relay-client, mountPath: /run/branch-relay-client, readOnly: true}
+            {{- end }}
+            {{- if .Values.billing.enabled }}
+            - {name: billing, mountPath: /run/billing, readOnly: true}
+            {{- end }}
+            {{- if .Values.platformManagement.enabled }}
+            - {name: platform-policy, mountPath: /run/platform-policy, readOnly: true}
+            {{- end }}
+            {{- if .Values.consoleSSO.enabled }}
+            - {name: console-oidc, mountPath: /run/console-oidc, readOnly: true}
+            {{- end }}
+            {{- include "neonControl.providerMounts" (dict "root" . "private" false) | nindent 12 }}
             {{- if .Values.aiGateway.enabled }}
             - {name: ai-config, mountPath: /run/ai-config, readOnly: true}
             {{- end }}
             {{- include "neonControl.functionsMounts" . | nindent 12 }}
+            {{- include "neonControl.functionEdgeBrokerMounts" . | nindent 12 }}
             {{- if .Values.objectStorage.enabled }}
             - {name: product-storage, mountPath: /run/product-storage, readOnly: true}
+            - {name: product-storage-buffer, mountPath: /run/object-buffer}
             {{- end }}
             - {name: credentials, mountPath: /run/neon-secrets, readOnly: true}
             {{- if .Values.backendCredentials.enabled }}
@@ -84,6 +137,35 @@ spec:
           readinessProbe: {httpGet: {path: /readyz, port: http}, periodSeconds: 10, timeoutSeconds: 4, failureThreshold: 3}
           livenessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 15, timeoutSeconds: 3, failureThreshold: 3}
       volumes:
+        {{- if or (and .Values.managedAuth.enabled (not .Values.managedAuth.labHTTP)) (and .Values.dataAPI.enabled (not .Values.dataAPI.labHTTP)) }}
+        - name: branch-relay-client
+          secret:
+            secretName: {{ .Values.branchRelayClientSecret | quote }}
+            defaultMode: 0440
+            items: [{key: ca.crt, path: ca.crt}, {key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
+        {{- end }}
+        {{- if .Values.billing.enabled }}
+        - name: billing
+          secret:
+            secretName: {{ required "billing.existingSecret required" .Values.billing.existingSecret }}
+            defaultMode: 288
+            items: [{key: config.json, path: config.json}]
+        {{- end }}
+        {{- if .Values.platformManagement.enabled }}
+        - name: platform-policy
+          configMap:
+            name: {{ include "neonControl.platformPolicyName" . }}
+            defaultMode: 0444
+            items: [{key: config.json, path: config.json}]
+        {{- end }}
+        {{- if .Values.consoleSSO.enabled }}
+        - name: console-oidc
+          secret:
+            secretName: {{ required "consoleSSO.existingSecret required" .Values.consoleSSO.existingSecret }}
+            defaultMode: 0440
+            items: [{key: config.json, path: config.json}]
+        {{- end }}
+        {{- include "neonControl.providerVolumes" (dict "root" . "private" false) | nindent 8 }}
         {{- if .Values.aiGateway.enabled }}
         - name: ai-config
           secret:
@@ -92,12 +174,15 @@ spec:
             items: [{key: config.json, path: config.json}]
         {{- end }}
         {{- include "neonControl.functionsVolumes" . | nindent 8 }}
+        {{- include "neonControl.functionEdgeBrokerVolumes" . | nindent 8 }}
         {{- if .Values.objectStorage.enabled }}
         - name: product-storage
           secret:
             secretName: {{ required "objectStorage.existingSecret is required" .Values.objectStorage.existingSecret }}
             defaultMode: 0440
             items: [{key: config.json, path: config.json}]
+        - name: product-storage-buffer
+          emptyDir: {sizeLimit: {{ printf "%dMi" (int64 .Values.objectStorage.capacity.bufferMiB) | quote }}}
         {{- end }}
         - name: credentials
           secret: {secretName: {{ .Values.api.existingSecret }}, defaultMode: 0440}
@@ -120,7 +205,7 @@ metadata:
 spec:
   selector: {app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: api}
   ports: [{name: http, port: 8788, targetPort: http}]
-{{- if and .Values.objectStorage.enabled .Values.objectStorage.s3.enabled }}
+{{- if and .Values.objectStorage.enabled .Values.objectStorage.s3.enabled .Values.objectStorage.s3.apiListenerEnabled }}
 ---
 apiVersion: v1
 kind: Service
@@ -149,7 +234,7 @@ metadata:
     {{- include "neonControl.labels" . | nindent 4 }}
 spec:
   type: {{ .Values.functions.publicHTTP.serviceType }}
-  selector: {app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: api}
+  selector: {app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: {{ ternary "function-edge" "api" (dig "edge" "enabled" false .Values.functions) }}}
   ports:
     - name: functions-http
       port: 8792

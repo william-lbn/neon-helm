@@ -1,4 +1,10 @@
 {{- define "neonControl.runtimeEnv" -}}
+{{- if or (and .Values.managedAuth.enabled (not .Values.managedAuth.labHTTP)) (and .Values.dataAPI.enabled (not .Values.dataAPI.labHTTP)) }}
+{{- if not (and .Values.branchRelayClientSecret .Values.api.cookieSecure) }}
+{{- fail "Branch relay TLS requires branchRelayClientSecret and api.cookieSecure" }}
+{{- end }}
+- {name: NEON_BRANCH_RELAY_CLIENT_DNS, value: {{ printf "%s-api.%s.svc.cluster.local" (include "neonControl.name" .) .Release.Namespace | quote }}}
+{{- end }}
 {{- if .Values.realtime.enabled }}
 {{- if not (and .Values.backendCredentials.enabled .Values.worker.enabled) }}
 {{- fail "Realtime requires Backend credentials and a separated Worker" }}
@@ -8,10 +14,34 @@
 - {name: NEON_REALTIME_SOURCE_LIMIT, value: {{ .Values.realtime.sourceLimit | quote }}}
 - {name: NEON_REALTIME_CREDENTIAL_NAMESPACE, value: {{ include "neonControl.realtimeCredentialNamespace" . | quote }}}
 {{- end }}
+{{- if and .Values.functions.managerCertificateRenewal.enabled (not .Values.functions.enabled) }}
+{{- fail "Manager certificate renewal requires functions.enabled" }}
+{{- end }}
+{{- if and .Values.functions.branchCopies.enabled (not .Values.functions.enabled) }}
+{{- fail "Function branch copies require functions.enabled" }}
+{{- end }}
+{{- if and .Values.functions.outputLogs.enabled (not .Values.functions.enabled) }}
+{{- fail "Function output collection requires functions.enabled" }}
+{{- end }}
+{{- if and .Values.functions.schedules.enabled (not .Values.functions.enabled) }}
+{{- fail "Functions schedules require functions.enabled" }}
+{{- end }}
+{{- if and .Values.functions.objectEvents.enabled (or (not .Values.functions.enabled) (not .Values.functions.publicHTTP.enabled) (not .Values.objectStorage.enabled)) }}
+{{- fail "Functions object events require Functions, public HTTP, and Object Storage" }}
+{{- end }}
 {{- if and .Values.objectStorage.s3.enabled (not .Values.objectStorage.enabled) }}
 {{- fail "S3 requires objectStorage.enabled" }}
 {{- end }}
 {{- if .Values.functions.enabled }}
+{{- if and .Values.functions.schedules.enabled (not .Values.functions.publicHTTP.enabled) }}
+{{- fail "Functions schedules require functions.publicHTTP.enabled" }}
+{{- end }}
+- {name: NEON_FUNCTION_SCHEDULES_ENABLED, value: {{ .Values.functions.schedules.enabled | quote }}}
+- {name: NEON_FUNCTION_OBJECT_EVENTS_ENABLED, value: {{ .Values.functions.objectEvents.enabled | quote }}}
+- {name: NEON_FUNCTION_OUTPUT_ENABLED, value: {{ .Values.functions.outputLogs.enabled | quote }}}
+- {name: NEON_FUNCTION_BRANCH_COPY_ENABLED, value: {{ .Values.functions.branchCopies.enabled | quote }}}
+- {name: NEON_FUNCTION_MANAGER_RENEWAL_ENABLED, value: {{ .Values.functions.managerCertificateRenewal.enabled | quote }}}
+- {name: NEON_FUNCTION_MANAGER_RENEW_BEFORE_SECONDS, value: {{ .Values.functions.managerCertificateRenewal.renewBeforeSeconds | quote }}}
 - {name: NEON_FUNCTIONS_PREVIEW_ENABLED, value: 'true'}
 - {name: NEON_FUNCTIONS_CONFIG_FILE, value: /run/functions-common/config.json}
 {{- if .Values.functions.publicHTTP.enabled }}
@@ -54,19 +84,25 @@
 {{- end }}
 {{- end }}
 {{- if .Values.managedAuth.enabled }}
+{{- if .Values.managedAuth.integrationsSecret }}
+- {name: NEON_AUTH_INTEGRATIONS_SECRET, value: {{ .Values.managedAuth.integrationsSecret | quote }}}
+{{- end }}
 {{- if .Values.managedAuth.mail.enabled }}
 - {name: NEON_AUTH_MAIL_ENABLED, value: 'true'}
 - {name: NEON_AUTH_MAIL_SECRET, value: {{ required "Auth mail requires managedAuth.mail.existingSecret" .Values.managedAuth.mail.existingSecret | quote }}}
 {{- end }}
-{{- if or (not .Values.managedAuth.labHTTP) (not .Values.managedAuth.publicOrigin) }}
-{{- fail "Managed Auth v1 requires explicit managedAuth.labHTTP and publicOrigin; trusted TLS has not passed" }}
+{{- if or (not .Values.managedAuth.publicOrigin) (and (not .Values.managedAuth.labHTTP) (not (hasPrefix "https://" .Values.managedAuth.publicOrigin))) }}
+{{- fail "Managed Auth requires a public origin; branch relay TLS requires an HTTPS origin" }}
 {{- end }}
 {{- if or (not .Values.managedAuth.pgCASecret) (not .Values.managedAuth.pgServerName) }}
 {{- fail "Managed Auth requires an explicit SQL CA Secret and certificate DNS identity" }}
 {{- end }}
 - {name: NEON_AUTH_ENABLED, value: 'true'}
-- {name: NEON_AUTH_LAB_HTTP, value: 'true'}
+- {name: NEON_AUTH_LAB_HTTP, value: {{ .Values.managedAuth.labHTTP | quote }}}
 - {name: NEON_AUTH_RUNTIME_IMAGE, value: {{ .Values.managedAuth.runtimeImage | quote }}}
+{{- with .Values.managedAuth.runtimeHostnames }}
+- {name: NEON_AUTH_RUNTIME_HOSTNAMES, value: {{ join "," . | quote }}}
+{{- end }}
 - {name: NEON_AUTH_PUBLIC_ORIGIN, value: {{ .Values.managedAuth.publicOrigin | quote }}}
 - {name: NEON_AUTH_PG_CA_SECRET, value: {{ .Values.managedAuth.pgCASecret | quote }}}
 - {name: NEON_AUTH_PG_CA_KEY, value: {{ .Values.managedAuth.pgCAKey | quote }}}
@@ -76,18 +112,32 @@
 {{- fail "Historical branch restore requires api.creationEnabled" }}
 {{- end }}
 {{- if .Values.dataAPI.enabled }}
-{{- if not .Values.dataAPI.labHTTP }}
-{{- fail "Data API native Driver v1 requires explicit dataAPI.labHTTP; trusted TLS has not passed" }}
+{{- if and (not .Values.dataAPI.labHTTP) (not .Values.dataAPI.verifyWriterTLS) }}
+{{- fail "Data API branch relay TLS requires dataAPI.verifyWriterTLS" }}
 {{- end }}
 - {name: NEON_DATA_API_ENABLED, value: 'true'}
-- {name: NEON_DATA_API_LAB_HTTP, value: 'true'}
+{{- if .Values.dataAPI.verifyWriterTLS }}
+{{- if ne .Values.api.pgTLSMode "verify-full" }}
+{{- fail "Data API Writer verification requires api.pgTLSMode=verify-full" }}
+{{- end }}
+- {name: NEON_DATA_API_VERIFY_WRITER_TLS, value: 'true'}
+- {name: NEON_DATA_API_WRITER_CA_SECRET, value: {{ required "Data API Writer verification requires api.pgCASecret" .Values.api.pgCASecret | quote }}}
+{{- end }}
+- {name: NEON_DATA_API_LAB_HTTP, value: {{ .Values.dataAPI.labHTTP | quote }}}
 - {name: NEON_DATA_API_GATEWAY_IMAGE, value: {{ .Values.dataAPI.gatewayImage | quote }}}
 - {name: NEON_DATA_API_POSTGREST_IMAGE, value: {{ .Values.dataAPI.postgrestImage | quote }}}
+{{- with .Values.dataAPI.runtimeHostnames }}
+- {name: NEON_DATA_API_RUNTIME_HOSTNAMES, value: {{ join "," . | quote }}}
+{{- end }}
 {{- end }}
 - {name: NEON_KUBE_NAMESPACE, value: {{ .Release.Namespace | quote }}}
 - {name: NEON_V2_CREATE_ENABLED, value: {{ .Values.api.creationEnabled | quote }}}
 - {name: NEON_V2_PITR_ENABLED, value: {{ .Values.api.pitrEnabled | quote }}}
 - {name: NEON_V2_SCALE_ZERO_ENABLED, value: {{ .Values.api.scaleToZeroEnabled | quote }}}
+{{- if and .Values.dsga.autoSuspensionEnabled (not .Values.dsga.suspensionEnabled) }}
+{{- fail "dsga.autoSuspensionEnabled requires dsga.suspensionEnabled" }}
+{{- end }}
+- {name: NEON_DSGA_AUTO_SUSPENSION_ENABLED, value: {{ .Values.dsga.autoSuspensionEnabled | quote }}}
 - {name: NEON_COOKIE_SECURE, value: {{ .Values.api.cookieSecure | quote }}}
 - {name: NEON_PROXY_HOST, value: {{ .Values.api.proxyHost | quote }}}
 - {name: NEON_PROXY_PORT, value: {{ .Values.api.proxyPort | quote }}}

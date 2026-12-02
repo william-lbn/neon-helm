@@ -123,6 +123,10 @@ def image_contract(proofs, sums, catalog, registry):
         built=proofs["agentSuccessorBuild"]
         require(later["status"]=="PUBLISHED_VERIFIED" and later["verified_descriptors"]>1 and digest(later["config"])
                 and later["base_manifest"]==agent["image"].split("@")[1] and built["source_parent"]==agent["source_commit"]
+                and built["runtime_base"]==agent["source_commit"] and built["prior_agent_manifest"]==agent["image"]
+                and built["prior_release_receipt_sha256"]==sums["agent"] and built["status"]=="PASS_RETAINED_ROOT_INITIAL_READ_118"
+                and all(isinstance(built[k],str) and len(built[k])==64 for k in (
+                    "unit_receipt_sha256","retained_root_fixture_sha256","source_bundle_sha256"))
                 and later["source_receipt_sha256"]==sums["agentSuccessorBuild"] and later["source_commit"]==built["source_commit"]
                 and later["elf"]["usr/bin/autoscaler-agent"]==built["elf"]["autoscaler-agent"]["sha256"],
                 "Agent successor does not preserve the original credential-rotation source and published carrier")

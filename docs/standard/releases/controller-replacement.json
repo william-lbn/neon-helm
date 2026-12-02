@@ -1,0 +1,10 @@
+{
+  "apiVersion": "neon-controller-release-source/v1",
+  "parentArchiveSHA256": "cb69c8732c20c00b3491ac23548e3f8fd6048960256077a267450daa71de6439",
+  "parentHelm": "d5cbf135bda64a4242a2b0d06d546b5fe0583582",
+  "sourceCommit": "7575357cc3f10bd436b04ee79570232cda4cca5b",
+  "maintainedCommit": "1a56d99c77dfae219f34dae0d20f06ce18b2aafc",
+  "reference": "registry.invalid/neon/dsga403-controller@sha256:5c7d3c8779295cc6a88b270cfafcfcbf02fa26119107f399a6ff36475eff3a40",
+  "buildSHA256": "aa396b299a1016cd9f63176c2860a26747cb5e598086875650930b0129fc2a35",
+  "harborSHA256": "0c94477cdc95c8ffc350f5592cfb8465282a8623d05f8c0a2a825bafc5d77c1e"
+}

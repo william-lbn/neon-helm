@@ -13,6 +13,12 @@
       },
       "runtimeBaseDigest": "sha256:d112dd1453912548078ab076bc45a32e67949e728738f59741366ff494d1bbc2",
       "ledgerWireProtocolChanged": false
+    },
+    "dsga403-controller": {
+      "reference": "registry.invalid/neon/dsga403-controller@sha256:5c7d3c8779295cc6a88b270cfafcfcbf02fa26119107f399a6ff36475eff3a40",
+      "sourceCommit": "7575357cc3f10bd436b04ee79570232cda4cca5b",
+      "baseManifest": "sha256:052b0ecfedf6e153b79dfcf31351f4713ea2453de0ae58630b2538c96651bc4d",
+      "config": "sha256:67cd6698a4c7282e30bc04067c238723532a25f3b8cfab5bf667c957838a55e9"
     }
   },
   "description": "镜像记录实际编译源码；之后纯测试或文档提交不冒充重新构建。站点仓库由显式输入替换占位主机。"

@@ -11,7 +11,8 @@ import subprocess
 import yaml
 
 from standard_contract import atomic_json, lock_state, private_state, safe_path, verify_images
-from standard_control_upgrade import candidate_values, control_changes, foundation_bindings, installed_images, manifest_digest, require, role_deployment_name, site_images, validate_catalog
+from standard_console_activation import activation_values, certificate_binding, checked_changes, login_binding
+from standard_control_upgrade import candidate_values, foundation_bindings, installed_images, manifest_digest, require, role_deployment_name, site_images, validate_catalog
 
 
 def run(args, *, cwd=None, timeout=45):
@@ -29,7 +30,7 @@ def digest(data):
     return sha256(data).hexdigest()
 
 
-def preview(package, state, out, catalog_file=None, installed_package=None, foundations=None):
+def preview(package, state, out, catalog_file=None, installed_package=None, foundations=None, console_state=None):
     os.umask(0o077)
     config_file = safe_path(state / 'config' / 'site.json')
     config = read(config_file)
@@ -40,6 +41,8 @@ def preview(package, state, out, catalog_file=None, installed_package=None, foun
     helm = str(package / 'bin' / 'helm')
     chart_package = safe_path(installed_package) if installed_package is not None else package
     kind = 'catalog-only' if installed_package is not None else 'control-release'
+    require(console_state is None or (kind == 'control-release' and catalog_file is None),
+            'Activate Console HTTPS using the original installed Catalog')
     chart = chart_package / 'control-plane-chart' / 'neon-control-plane'
     run(['sha256sum', '--check', '--strict', '--status', 'SHA256SUMS'], cwd=package)
     source = read(package / 'standard-source-lock.json')
@@ -99,7 +102,12 @@ def preview(package, state, out, catalog_file=None, installed_package=None, foun
         next_hash = digest(candidate)
         if next_hash != original['catalogSHA256']:
             next_secret = 'neon-c1-runtime-' + next_hash[:24]
-        wanted = candidate_values(values, images, next_secret)
+        console = None
+        if console_state is not None:
+            get = lambda args: run(kube + scope + args)
+            console, _ = certificate_binding(console_state, config['name'], original, values, get)
+            console['login'] = login_binding(values, namespace, receipt, get)
+        wanted = activation_values(candidate_values(values, images, next_secret), console)
         verified = verify_images(config, set(images.values()))
         require(set(verified) == set(images.values()), 'Registry did not verify each candidate image')
         # A new private directory prevents overwriting an earlier partial or complete preview.
@@ -111,8 +119,8 @@ def preview(package, state, out, catalog_file=None, installed_package=None, foun
         require(not proposed.get('hooks') and proposed['name'] == release and proposed['namespace'] == namespace
                 and int(proposed['version']) == original['revision'] + 1, 'Unexpected server upgrade identity or hooks')
         rendered = proposed['manifest'].encode()
-        diff = control_changes(previous, rendered, namespace, release, original['chart'], requested_chart, images,
-                               current_secret, next_secret)
+        diff = checked_changes(previous, rendered, namespace, release, original['chart'], requested_chart, images,
+                               current_secret, next_secret, console)
         if kind=='catalog-only':
             require(next_secret!=current_secret and not diff['chartLabelChanges']
                     and all(w['previous']==w['candidate'] for w in diff['workloads'].values()),'Catalog-only exceeds one original API reference')
@@ -127,6 +135,8 @@ def preview(package, state, out, catalog_file=None, installed_package=None, foun
                   'candidateValuesSHA256': digest(candidate_path.read_bytes()),
                   'candidateCatalog': {'name': next_secret, 'sha256': next_hash, 'changed': current_secret != next_secret},
                   'changes': diff, 'clusterChanged': False}
+        if console:
+            report['consoleActivation'] = console
         atomic_json(out / 'preview.json', report)
         return report
 
@@ -139,8 +149,9 @@ def main():
     parser.add_argument('--catalog-file', type=Path, help='已绑定到原站点的候选 Catalog；此动作只预演引用')
     parser.add_argument('--catalog-only-installed-package',type=Path,help='以原已部署包 Chart 单独切换 API Catalog')
     parser.add_argument('--foundation-receipts',type=Path,help='两项独立基础 Helm 操作的已结清私有收据目录')
+    parser.add_argument('--console-certificate-state', type=Path, help='既有 Web Service 专用证书已就绪的原操作目录')
     args = parser.parse_args()
-    result = preview(args.package, args.site_operation, args.out, args.catalog_file,args.catalog_only_installed_package,args.foundation_receipts)
+    result = preview(args.package, args.site_operation, args.out, args.catalog_file,args.catalog_only_installed_package,args.foundation_receipts,args.console_certificate_state)
     print(json.dumps({'status': result['status'], 'originalRevision': result['original']['revision'],
                       'targetRevision': result['targetRevision'], 'objects': result['changes']['objects'],
                       'clusterChanged': False}))

@@ -129,6 +129,57 @@ class ReleaseProfile(unittest.TestCase):
 
 
 class Transaction(unittest.TestCase):
+    def test_pod_sql_keeps_credentials_out_of_arguments_and_limits_passfile_to_the_original_role(self):
+        ca = self.directory / 'ca'
+        ca.write_bytes(b'public-test-ca')
+        pw = self.directory / 'pgpass'
+        line = b'sql.site:5432:db:role:fixture-test-password'
+        pw.write_bytes(b'sql.site:5432:db:other:excluded-test-value\n' + line + b'\n')
+        fields = {
+            'PGHOST': 'sql.site',
+            'PGHOSTADDR': '192.0.2.2',
+            'PGDATABASE': 'db',
+            'PGUSER': 'role',
+            'PGPORT': '5432',
+            'PGOPTIONS': 'endpoint=ep-original',
+            'PGSSLROOTCERT': str(ca),
+            'PGPASSFILE': str(pw),
+        }
+        target = {'namespace': 'metadata', 'pod': 'db-1', 'kubeEnv': {}}
+        with patch.object(app.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as invoke:
+            app.pod_sql(target, fields, b'SELECT 1;', None)
+        cmd, kw = invoke.call_args.args[0], invoke.call_args.kwargs
+        self.assertNotIn('fixture-test-password', ' '.join(cmd))
+        self.assertEqual(cmd[cmd.index('exec') : cmd.index('--')], ['exec', '-i', 'db-1', '-c', 'postgres'])
+        self.assertIn('PGSSLMODE=verify-full', app.POD_PSQL)
+        self.assertIn('endpoint=ep-original', cmd)
+        encoded_ca, encoded_pass, query = kw['input'].split(b'\n', 2)
+        self.assertEqual(base64.b64decode(encoded_ca), ca.read_bytes())
+        self.assertEqual(base64.b64decode(encoded_pass), line + b'\n')
+        self.assertEqual(query, b'SELECT 1;')
+        fields['PGUSER'] = 'absent'
+        with self.assertRaisesRegex(ValueError, 'matching entry'):
+            app.dedicated_pgpass(pw, fields)
+
+    def test_original_client_uid_is_required_before_and_after_the_read(self):
+        s = self.site
+        s.contract.update(
+            businessSQLClient={'mode': 'installed-postgres', 'podUID': 'held'},
+            metadata={'mode': 'installed-postgres'},
+        )
+        base = {'namespace': 'meta', 'pod': 'original', 'kubeEnv': {}, 'uid': 'held'}
+        s.installed_client = Mock(return_value=base)
+        self.assertEqual(
+            s.business_read()['ep_x']['client'], {'namespace': 'meta', 'pod': 'original', 'uid': 'held'}
+        )
+        s.installed_client.side_effect = [base, dict(base, uid='changed')]
+        with self.assertRaisesRegex(ValueError, 'during readback'):
+            s.business_read()
+        s.installed_client.side_effect = None
+        s.installed_client.return_value = dict(base, uid='foreign')
+        with self.assertRaisesRegex(ValueError, 'Pod UID changed'):
+            s.business_read()
+
     def test_only_approved_material_can_change_from_the_held_ordinary_pair(self):
         rel = ReleaseProfile()
         rel.setUp()
@@ -493,7 +544,7 @@ class Transaction(unittest.TestCase):
 
         def sql(cmd, **kw):
             env = kw['env']
-            self.assertEqual((env['PGSSLMODE'], env['PGOPTIONS']), ('verify-full', 'endpoint=ep_test'))
+            self.assertEqual((env['PGSSLMODE'], env['PGOPTIONS']), ('verify-full', 'endpoint=ep-test'))
             self.assertNotIn('PGPASSWORD', env)
             self.assertIn(b'REPEATABLE READ READ ONLY', kw['input'])
             values = {k: conn[k] for k in ('user', 'database', 'recovery', 'tenant', 'timeline')}

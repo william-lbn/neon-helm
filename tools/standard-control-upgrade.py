@@ -198,7 +198,71 @@ def sql_env(connection):
     return env
 
 
-def original_sql(checks):
+def dedicated_pgpass(path, env):
+    targets = [env[k].encode() for k in ('PGHOST', 'PGPORT', 'PGDATABASE', 'PGUSER')]
+    for line in safe_path(path).read_bytes().splitlines():
+        if not line or line.startswith(b'#'):
+            continue
+        fields = re.findall(rb'(?:\\.|[^:\\])*:', line)
+        if len(fields) < 4:
+            continue
+        patterns = [re.sub(rb'\\(.)', rb'\1', field[:-1]) for field in fields[:4]]
+        if all(p == b'*' or p == value for p, value in zip(patterns, targets)):
+            return line + b'\n'
+    raise ValueError('No matching entry in the original libpq passfile')
+
+
+POD_PSQL = """set -eu
+umask 077
+d=$(mktemp -d /dev/shm/neon-control-sql.XXXXXXXX)
+trap 'rm -f "$d/ca" "$d/pass"; rmdir "$d"' EXIT
+IFS= read -r cert
+IFS= read -r pass
+printf '%s' "$cert" | base64 -d > "$d/ca"
+printf '%s' "$pass" | base64 -d > "$d/pass"
+unset cert pass
+export HOME="$d" PGHOST="$1" PGHOSTADDR="$2" PGPORT="$3" PGUSER="$4" PGDATABASE="$5" PGOPTIONS="$6"
+export PGSSLROOTCERT="$d/ca" PGPASSFILE="$d/pass" PGSSLMODE=verify-full PGGSSENCMODE=disable PGCONNECT_TIMEOUT=5
+export PGAPPNAME=neon-control-upgrade-readback
+psql -XqAtw --set=ON_ERROR_STOP=1 -f -
+"""
+
+
+def pod_sql(target, env, sql, output):
+    args = [
+        'kubectl',
+        '--request-timeout=60s',
+        '-n',
+        target['namespace'],
+        'exec',
+        '-i',
+        target['pod'],
+        '-c',
+        'postgres',
+        '--',
+        'env',
+        '-i',
+        'PATH=/usr/local/bin:/usr/bin:/bin',
+        'sh',
+        '-ec',
+        POD_PSQL,
+        'sh',
+        env['PGHOST'],
+        env.get('PGHOSTADDR', ''),
+        env['PGPORT'],
+        env['PGUSER'],
+        env['PGDATABASE'],
+        env['PGOPTIONS'],
+    ]
+    ca = safe_path(env['PGSSLROOTCERT']).read_bytes()
+    account = dedicated_pgpass(env['PGPASSFILE'], env)
+    data = base64.b64encode(ca) + b'\n' + base64.b64encode(account) + b'\n' + sql
+    return subprocess.run(
+        args, input=data, env=target['kubeEnv'], stdout=output, stderr=subprocess.DEVNULL, timeout=65
+    )
+
+
+def original_sql(checks, client=None):
     require(isinstance(checks, list) and checks, 'Original business SQL scope is empty')
     result = {}
     for c in checks:
@@ -220,7 +284,7 @@ def original_sql(checks):
             'Invalid original dataset size or role',
         )
         env = sql_env(c)
-        env['PGOPTIONS'] = 'endpoint=' + endpoint
+        env['PGOPTIONS'] = 'endpoint=ep-' + endpoint.removeprefix('ep_')
         # Hash the fixed-length row digests in order; PostgreSQL may spill the sort to disk.
         sql = f"""BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL statement_timeout='20s';
@@ -233,13 +297,17 @@ SELECT h FROM (SELECT encode(sha256(convert_to(to_jsonb(t)::text,'UTF8')),'hex')
 COMMIT;
 """
         with tempfile.TemporaryFile() as output:
-            proc = subprocess.run(
-                ['psql', '-XqAtw', '--set=ON_ERROR_STOP=1', '-f', '-'],
-                input=sql.encode(),
-                env=env,
-                stdout=output,
-                stderr=subprocess.DEVNULL,
-                timeout=55,
+            proc = (
+                pod_sql(client, env, sql.encode(), output)
+                if client
+                else subprocess.run(
+                    ['psql', '-XqAtw', '--set=ON_ERROR_STOP=1', '-f', '-'],
+                    input=sql.encode(),
+                    env=env,
+                    stdout=output,
+                    stderr=subprocess.DEVNULL,
+                    timeout=55,
+                )
             )
             require(proc.returncode == 0, 'Original verify-full SQL probe failed')
             output.seek(0)
@@ -267,6 +335,7 @@ COMMIT;
                 row['dataSHA256'] == c['expectedDataSHA256'], 'Business rows differ from original receipt'
             )
         result[endpoint] = {
+            'selector': env['PGOPTIONS'].removeprefix('endpoint='),
             'rows': rows,
             'dataSHA256': row['dataSHA256'],
             'identitySHA256': digest(
@@ -559,6 +628,65 @@ class Site:
         )
         return proof['held']
 
+    def installed_client(self, m):
+        require(m['mode'] == 'installed-postgres', 'Unknown installed PostgreSQL client mode')
+        metadata = self.config['releases']['metadata']
+        ns = metadata['namespace']
+
+        def metadata_get(kind, *extra):
+            return json.loads(
+                run(
+                    ['kubectl', '--request-timeout=12s', '-n', ns, 'get', kind, *extra, '-o', 'json'],
+                    env=self.env,
+                )
+            )
+
+        rows = metadata_get('deployment,replicaset,pod')['items']
+        (dep,) = [
+            r
+            for r in rows
+            if r['kind'] == 'Deployment'
+            and r['metadata']['name'] == m['workload']
+            and obj_uid(r) == m['workloadUID']
+        ]
+        require(
+            dep['metadata']['annotations'].get('meta.helm.sh/release-name')
+            == self.config['releases']['metadata']['release'],
+            'Metadata Deployment does not belong to the installed metadata release',
+        )
+        (pod,) = ready_pods(dep, rows)
+        require(
+            any(
+                v.get('persistentVolumeClaim', {}).get('claimName') == m['pvc']
+                for v in pod['spec']['volumes']
+            )
+            and obj_uid(metadata_get('pvc', m['pvc'])) == m['pvcUID'],
+            'Metadata PVC provenance changed',
+        )
+        require(
+            any(c['name'] == 'postgres' for c in pod['spec']['containers']),
+            'Original PostgreSQL client container absent',
+        )
+        return {'namespace': ns, 'pod': pod['metadata']['name'], 'uid': obj_uid(pod), 'kubeEnv': self.env}
+
+    def business_read(self):
+        config = self.contract.get('businessSQLClient')
+        if config is None:
+            return original_sql(self.contract['businessSQL'])
+        require(
+            config['mode'] == 'installed-postgres'
+            and self.contract['metadata']['mode'] == 'installed-postgres',
+            'Business SQL client must be the original installed PostgreSQL workload',
+        )
+        target = self.installed_client(self.contract['metadata'])
+        require(target['uid'] == config['podUID'], 'Original business SQL client Pod UID changed')
+        probes = original_sql(self.contract['businessSQL'], target)
+        checked = self.installed_client(self.contract['metadata'])
+        require(checked['uid'] == target['uid'], 'Business SQL client changed during readback')
+        for proof in probes.values():
+            proof['client'] = {k: target[k] for k in ('namespace', 'pod', 'uid')}
+        return probes
+
     def metadata_read(self):
         m = self.contract['metadata']
         query = b"""BEGIN READ ONLY;
@@ -570,50 +698,17 @@ COMMIT;
         if m['mode'] == 'verify-full':
             output = run(['psql', '-XqAtw', '--set=ON_ERROR_STOP=1', '-f', '-'], query, sql_env(m))
         else:
-            require(m['mode'] == 'installed-postgres', 'Unknown metadata readback mode')
-            metadata = self.config['releases']['metadata']
-            ns = metadata['namespace']
-
-            def metadata_get(kind, *extra):
-                return json.loads(
-                    run(
-                        ['kubectl', '--request-timeout=12s', '-n', ns, 'get', kind, *extra, '-o', 'json'],
-                        env=self.env,
-                    )
-                )
-
-            rows = metadata_get('deployment,replicaset,pod')['items']
-            (dep,) = [
-                r
-                for r in rows
-                if r['kind'] == 'Deployment'
-                and r['metadata']['name'] == m['workload']
-                and obj_uid(r) == m['workloadUID']
-            ]
-            require(
-                dep['metadata']['annotations'].get('meta.helm.sh/release-name')
-                == self.config['releases']['metadata']['release'],
-                'Metadata Deployment does not belong to the installed metadata release',
-            )
-            (pod,) = ready_pods(dep, rows)
-            require(
-                any(
-                    v.get('persistentVolumeClaim', {}).get('claimName') == m['pvc']
-                    for v in pod['spec']['volumes']
-                )
-                and obj_uid(metadata_get('pvc', m['pvc'])) == m['pvcUID'],
-                'Metadata PVC provenance changed',
-            )
+            target = self.installed_client(m)
             client = 'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -XqAtw --set=ON_ERROR_STOP=1 -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -'
             output = run(
                 [
                     'kubectl',
                     '--request-timeout=10s',
                     '-n',
-                    ns,
+                    target['namespace'],
                     'exec',
                     '-i',
-                    pod['metadata']['name'],
+                    target['pod'],
                     '-c',
                     'postgres',
                     '--',
@@ -795,7 +890,7 @@ COMMIT;
         )
         migrations = self.metadata_read()
         migration_check(state['originalMigrations'], migrations, self.contract['forwardMigrations'])
-        probes = state['verified']['sql'] if sealed else original_sql(self.contract['businessSQL'])
+        probes = state['verified']['sql'] if sealed else self.business_read()
         require(probes == state['originalSQL'], 'Original endpoint identity or business data changed')
         # SQL may outlast a rollout sample. Close the receipt on the same deployed revision.
         ending, _, _ = self.snap()
@@ -862,7 +957,7 @@ COMMIT;
             before = self.metadata_read()
             additions = self.contract['forwardMigrations']
             migration_check(before, sorted(set(before).union(additions)), additions)
-            probes = original_sql(self.contract['businessSQL'])
+            probes = self.business_read()
             state = {
                 'apiVersion': 'neon-control-upgrade/v1',
                 'scope': self.preview.get('scope', 'control-release'),
@@ -922,7 +1017,7 @@ COMMIT;
             require(state['stage'] == 'prepared', 'Unexpected phase for unchanged Catalog')
         self.original_checks(catalog_file)
         require(
-            original_sql(self.contract['businessSQL']) == state['originalSQL'],
+            self.business_read() == state['originalSQL'],
             'Original business data changed before Helm',
         )
         require(

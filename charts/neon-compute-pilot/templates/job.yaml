@@ -2,7 +2,8 @@
 {{- if or (ne .Release.Namespace $p.namespace) (not (regexMatch "^pilot-[a-f0-9]{32}$" $p.requestKey)) (not (regexMatch "^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$" .Values.image)) (ne (sha256sum .Values.candidateJSON) $p.candidateSHA256) -}}
 {{- fail "Expected a private candidate digest, target namespace, immutable pilot carrier and original request key" -}}
 {{- end -}}
-{{- $name := printf "neon-pilot-%s" (trimPrefix "pilot-" $p.requestKey) -}}
+{{- $command := trimPrefix "sha256:" (last (splitList "@" .Values.image)) -}}
+{{- $name := printf "neon-pilot-%s-%s" (trimPrefix "pilot-" $p.requestKey) (trunc 12 $command) -}}
 apiVersion: v1
 kind: ConfigMap
 metadata: {name: {{ $name }}, namespace: {{ .Release.Namespace }}}

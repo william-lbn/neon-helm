@@ -30,7 +30,7 @@
     "existingSecret": "neon-control-plane-credentials",
     "image": {
       "pullPolicy": "IfNotPresent",
-      "reference": "registry.invalid/neon/dsga403-control-api@sha256:3ed8e0de8d61d6a397c759308d3c21cf87f813059c33b10bfd30055a1e37ec0a"
+      "reference": "registry.invalid/neon/dsga403-control-api@sha256:ef4eeb9d638fd3c1aa67090b4260f1df326b28309427ce55f2d0b06d6aa946a5"
     },
     "nodeSelector": {},
     "pgCASecret": "neon-control-proxy-public-ca",
@@ -68,9 +68,9 @@
   },
   "dataAPI": {
     "enabled": false,
-    "gatewayImage": "",
+    "gatewayImage": "registry.invalid/neon/dsga403-data-gateway@sha256:46870bfb4e37502b77bf7ec9e39d80dc92fb5927faa311ef8235224703065956",
     "labHTTP": false,
-    "postgrestImage": "",
+    "postgrestImage": "registry.invalid/neon/dsga403-postgrest@sha256:c870421b4eb0d7b38ed3f2768d0d88bbb491128665240d31f1c8804bd29143e4",
     "runtimeHostnames": []
   },
   "dsga": {
@@ -162,7 +162,7 @@
     "pgServerName": "",
     "publicOrigin": "",
     "runtimeHostnames": [],
-    "runtimeImage": ""
+    "runtimeImage": "registry.invalid/neon/dsga403-managed-auth@sha256:2a6f7c1f6d4f45dd4da3c946dcc7f3ed91834b69d2bef79bbb88da10e457f2a7"
   },
   "nodeSelector": {},
   "objectStorage": {
@@ -208,7 +208,7 @@
     "enabled": true,
     "image": {
       "pullPolicy": "IfNotPresent",
-      "reference": "registry.invalid/neon/dsga403-control-web@sha256:a2702a61877799aa6ce0c8cb489656b825c94f8e1f5a7f3446f092d1110d0630"
+      "reference": "registry.invalid/neon/dsga403-control-web@sha256:dcff4a0ad8c4a6953c6393d196fd553a87e0a60217aa3a8de9668d70ba9c60c8"
     },
     "replicaCount": 1,
     "resources": {

@@ -15,7 +15,7 @@
         "postgres_version": 17,
         "native_bootstrap_version": 3,
         "namespace": "neon",
-        "image": "registry.invalid/neon/neon-candidate-pg17-guest@sha256:369f8d000d78bae192d7be0b2d69d8599d610d1f307d66740d15c4a419ea8fec",
+        "image": "registry.invalid/neon/vm-compute-node-v17@sha256:f97af03f4b62d7390404767ef676c7e39b879dc7e7b39ce3f7b1e46128bf5fdd",
         "memory_slot_bytes": 1073741824,
         "budget": {
           "bootstrap_buffer_bytes": 2097152,
@@ -26,8 +26,8 @@
         "vm": {
           "protocol_version": 5,
           "architecture": "amd64",
-          "runner_image": "registry.invalid/neon/neon-candidate-neonvm-runner@sha256:b9b55a70cf2568cb0d6860dc8181ca92baa501060746ce2b163c393b6b109253",
-          "kernel_image": "registry.invalid/neon/neon-candidate-vm-kernel@sha256:d219ea75c95bdd348b6c6b2e8979866aab4292087c80dd0e6291be886fbcb1f6",
+          "runner_image": "registry.invalid/neon/neonvm-runner@sha256:5ed77bef6093b54cad04c097d7c5087c15b9aa188c031944dd3c2a372bc91c7f",
+          "kernel_image": "registry.invalid/neon/vm-kernel-normal@sha256:0ae7b0847b376bd7b25210db6e417b2837e0849df823acfb38ead60d8f63220d",
           "root_disk_bytes": 8589934592,
           "scheduler_name": "autoscale-scheduler",
           "service_account": "neon-dsga-runner-base",
@@ -129,7 +129,7 @@
                     "array_helper_path": "/neonvm/bin/neon-dsga-array-populate",
                     "array_helper_protocol_version": 1,
                     "array_helper_reserve_bytes": "68157440",
-                    "build_manifest_sha256": "50ee65c3c198bd58644f44ffd79023e78eb1ff0e51f2647930ee5e0c10a62a4e",
+                    "build_manifest_sha256": "3ec1b11c3a2ca97403ff38760d72c2def8804a4da32e399166f368dac06d0f4d",
                     "element_bytes": [
                       64,
                       8192,
@@ -153,7 +153,7 @@
               "agent_daemon_set": "autoscaler-agent",
               "agent_dump_port": 10300,
               "platform_namespace": "neon-control-runtime",
-              "qualifier_image": "registry.invalid/neon/neon-platform-qualifier@sha256:f8bbfbac40ae9dc10f3d131e66270ab1d9c571ba61aadca523ca6d702d3772df",
+              "qualifier_image": "registry.invalid/neon/dsga-platform-qualifier@sha256:6f21bec144a9b140e5a56ff11ac3eaf095db6ce6ba1690fbd223acad2aaa9ab1",
               "qualifier_service_account": "qualification-issuer",
               "adapter_service_account": "neon-control-adapter",
               "node_read_cluster_role": "neon-control-runtime-worker-nodes",
@@ -190,7 +190,8 @@
                     "vmMemoryBytes": "8589934592"
                   }
                 ]
-              }
+              },
+              "qualified_birth_version": 1
             }
           }
         },
@@ -222,7 +223,7 @@
         "postgres_version": 18,
         "native_bootstrap_version": 3,
         "namespace": "neon",
-        "image": "registry.invalid/neon/neon-candidate-pg18-guest@sha256:1ca04bcef85ea7917c092e266c5c7b0f56350deb7b188712e4ba61d6b87513c5",
+        "image": "registry.invalid/neon/vm-compute-node-v18@sha256:407d1d3ebdc78a6456eaa04e2b7253b0dd3d3685e5d14090506c2b5355932d02",
         "memory_slot_bytes": 1073741824,
         "budget": {
           "bootstrap_buffer_bytes": 2097152,
@@ -233,8 +234,8 @@
         "vm": {
           "protocol_version": 5,
           "architecture": "amd64",
-          "runner_image": "registry.invalid/neon/neon-candidate-neonvm-runner@sha256:b9b55a70cf2568cb0d6860dc8181ca92baa501060746ce2b163c393b6b109253",
-          "kernel_image": "registry.invalid/neon/neon-candidate-vm-kernel@sha256:d219ea75c95bdd348b6c6b2e8979866aab4292087c80dd0e6291be886fbcb1f6",
+          "runner_image": "registry.invalid/neon/neonvm-runner@sha256:5ed77bef6093b54cad04c097d7c5087c15b9aa188c031944dd3c2a372bc91c7f",
+          "kernel_image": "registry.invalid/neon/vm-kernel-normal@sha256:0ae7b0847b376bd7b25210db6e417b2837e0849df823acfb38ead60d8f63220d",
           "root_disk_bytes": 8589934592,
           "scheduler_name": "autoscale-scheduler",
           "service_account": "neon-dsga-runner-base",
@@ -336,7 +337,7 @@
                     "array_helper_path": "/neonvm/bin/neon-dsga-array-populate",
                     "array_helper_protocol_version": 1,
                     "array_helper_reserve_bytes": "68157440",
-                    "build_manifest_sha256": "8a95b0ded8a199426591d82088e3699a3851c5ab33cda5c1dfcab8993bc824fb",
+                    "build_manifest_sha256": "fa69118c44e29972a7ed4916dc209485a24f3bb8e8282bb9ce64f2c6c5d95a7c",
                     "element_bytes": [
                       64,
                       8192,
@@ -360,7 +361,7 @@
               "agent_daemon_set": "autoscaler-agent",
               "agent_dump_port": 10300,
               "platform_namespace": "neon-control-runtime",
-              "qualifier_image": "registry.invalid/neon/neon-platform-qualifier@sha256:f8bbfbac40ae9dc10f3d131e66270ab1d9c571ba61aadca523ca6d702d3772df",
+              "qualifier_image": "registry.invalid/neon/dsga-platform-qualifier@sha256:6f21bec144a9b140e5a56ff11ac3eaf095db6ce6ba1690fbd223acad2aaa9ab1",
               "qualifier_service_account": "qualification-issuer",
               "adapter_service_account": "neon-control-adapter",
               "node_read_cluster_role": "neon-control-runtime-worker-nodes",
@@ -397,7 +398,8 @@
                     "vmMemoryBytes": "8589934592"
                   }
                 ]
-              }
+              },
+              "qualified_birth_version": 1
             }
           }
         },
@@ -414,6 +416,504 @@
         "retained_catalog": true,
         "logical_buffer_demand": false
       }
+    },
+    {
+      "bounds": {
+        "max_cpu_milli": 2000,
+        "max_memory_mib": 8192,
+        "min_cpu_milli": 2000,
+        "min_memory_mib": 7168
+      },
+      "creation": {
+        "budget": {
+          "bootstrap_buffer_bytes": 2097152,
+          "maximum_buffer_bytes": 67108864,
+          "minimum_guest_memory_bytes": 7516192768,
+          "non_buffer_reserve_bytes": 6442450944
+        },
+        "flavor_id": "guest-hugetlb",
+        "image": "registry.invalid/neon/vm-compute-node-v17@sha256:4fa574615eb294a49cb72614c697c8460aa6c0252b2dd83644dbd23df470f53f",
+        "logical_buffer_demand": false,
+        "memory_slot_bytes": 1073741824,
+        "namespace": "neon",
+        "native_bootstrap_version": 3,
+        "postgres_version": 17,
+        "retained_catalog": true,
+        "storage": {
+          "credential_namespace": "neon",
+          "credential_secret_name": "neon-storage-management-client",
+          "credential_secret_uid": "",
+          "port": 1235,
+          "protocol_version": 1,
+          "service_name": "storage-controller-management",
+          "service_uid": ""
+        },
+        "vm": {
+          "architecture": "amd64",
+          "generic_guest": {
+            "policy_templates": {
+              "guest_page_pool": {
+                "early_pool": "zero",
+                "final_pool": "original-source-limits",
+                "kind": "hugetlb",
+                "normal_memory_excludes_hugetlb": true,
+                "phase": "root-bootstrap-before-pg",
+                "protocol_version": 1,
+                "scope": "guest-dynamic-array-pool-stage-v1"
+              },
+              "protocol_version": 2,
+              "scope": "neon-dsga-policy-templates-v2",
+              "templates": [
+                {
+                  "asset": "dsga-physical-kernel.json",
+                  "policy": {
+                    "kernel_artifact_sha256": "2a4667d7c89f56d2857ee3c171484f48a677ea4ec6c4bfc335e726bfef1176a2",
+                    "kernel_config_sha256": "03e1e2372c308b079e5e3fc680f75652a2076401f5ac8f3cd5dc48de0dda4650",
+                    "kernel_notes_sha256": "384450c84855886d7b6b5c360843438b3e29c4188cfd03a568df53f8ba9a8ff1",
+                    "kernel_release": "6.12.26-william-b3-huge-pool-v1-66b73a08",
+                    "profile_id": "neon-linux-6.12.26-dsga-hugetlb-migration-pool-v1",
+                    "protocol_version": 1
+                  }
+                },
+                {
+                  "asset": "dsga-kernel-bootstrap.json",
+                  "policy": {
+                    "controls": {
+                      "compaction_proactiveness": 0,
+                      "min_free_kbytes": "4096",
+                      "percpu_pagelist_high_fraction": 1024,
+                      "pid_max": 512,
+                      "watermark_boost_factor": 0,
+                      "watermark_scale_factor": 10
+                    },
+                    "demotion_enabled": false,
+                    "max_user_namespaces": "0",
+                    "modules_disabled": 1,
+                    "numa_balancing": 0,
+                    "profile_id": "neon-linux-6.12.26-dsga-hugetlb-migration-pool-v1",
+                    "protocol_version": 2
+                  }
+                },
+                {
+                  "asset": "dsga-prebootstrap-system.json",
+                  "policy": {
+                    "boot_memory_upper_bytes": "536870912",
+                    "filesystem_profile_sha256": "e135e41aac44902bd6d07a93d338a3f1d3de1252369159c6d794fe6f4d58f5b6",
+                    "physical_profile_id": "neon-linux-6.12.26-dsga-hugetlb-migration-pool-v1",
+                    "protocol_version": 3,
+                    "scope": "pre-bootstrap-system-placement-only"
+                  }
+                },
+                {
+                  "asset": "dsga-normal-split.json",
+                  "policy": {
+                    "initial_arrays_memory_max_bytes": "268435456",
+                    "memory_origin_protocol_version": 2,
+                    "physical_profile_id": "neon-linux-6.12.26-dsga-hugetlb-migration-pool-v1",
+                    "private_memory_max_bytes": "268435456",
+                    "private_pids_max_tasks": "64",
+                    "protocol_version": 4,
+                    "scope": "normal-split-topology-preparation-only"
+                  }
+                },
+                {
+                  "asset": "dsga-native-birth.json",
+                  "policy": {
+                    "array_helper_address_space_max_bytes": "67108864",
+                    "array_helper_elf_sha256": "3d9d9be6fa3f5a46581eb6de4f5156ee4b1444f407466553172c33b01bd8a78e",
+                    "array_helper_memlock_upper_bytes": "1048576",
+                    "array_helper_path": "/neonvm/bin/neon-dsga-array-populate",
+                    "array_helper_protocol_version": 2,
+                    "array_helper_reserve_bytes": "68157440",
+                    "array_provider": {
+                      "hugetlb_shm_group_gid": 1000,
+                      "kind": "hugetlb",
+                      "main_shared_provider": "normal",
+                      "page_bytes": [
+                        2097152,
+                        2097152,
+                        2097152,
+                        2097152
+                      ],
+                      "protocol_version": 1
+                    },
+                    "build_manifest_sha256": "7c2e3fb4d2956736ae2da85b941b1db73148f0ebdaba629012bf83bf9f2e0216",
+                    "element_bytes": [
+                      64,
+                      8192,
+                      16,
+                      20
+                    ],
+                    "max_buffers": 8192,
+                    "page_bytes": 4096,
+                    "pg_major": 17,
+                    "protocol_version": 2,
+                    "scope": "neon-native-birth-policy-v2",
+                    "startup_buffers": 256
+                  }
+                }
+              ]
+            },
+            "protocol_version": 2,
+            "supply": {
+              "adapter_service_account": "neon-control-adapter",
+              "agent_daemon_set": "autoscaler-agent",
+              "agent_dump_port": 10300,
+              "agent_namespace": "kube-system",
+              "agent_service_account": "autoscaler-agent",
+              "automatic": {
+                "cooldownSeconds": 20,
+                "emergencyThresholdPermille": 800,
+                "growThresholdPermille": 150,
+                "growWindowSeconds": 15,
+                "maximumSampleGapSeconds": 90,
+                "requestDeadlineSeconds": 600,
+                "sampleIntervalSeconds": 5,
+                "shrinkThresholdPermille": 120,
+                "shrinkWindowSeconds": 45,
+                "targets": [
+                  {
+                    "buffers": 256,
+                    "vmMemoryBytes": "7516192768"
+                  },
+                  {
+                    "buffers": 2048,
+                    "vmMemoryBytes": "8589934592"
+                  }
+                ]
+              },
+              "host_leases": [],
+              "node_read_cluster_role": "neon-control-runtime-worker-nodes",
+              "platform_namespace": "neon-control-runtime",
+              "protocol_version": 2,
+              "qualifier_image": "registry.invalid/neon/dsga-platform-qualifier@sha256:065d1ce09278330f76f66a975e218cc521a2eea2707beac8ea2abc6673f1f9ba",
+              "qualifier_service_account": "qualification-issuer",
+              "resource_read_host_directory": "/run/neon-dsga-pg17-resource",
+              "resource_read_socket_name": "resource.sock",
+              "targets": [
+                {
+                  "huge_pools": [
+                    {
+                      "page_size_kb": "2048",
+                      "pages": "4"
+                    },
+                    {
+                      "page_size_kb": "1048576",
+                      "pages": "0"
+                    }
+                  ],
+                  "normal_memory_max_bytes": "1077411840",
+                  "vm_memory_bytes": "7516192768"
+                },
+                {
+                  "huge_pools": [
+                    {
+                      "page_size_kb": "2048",
+                      "pages": "35"
+                    },
+                    {
+                      "page_size_kb": "1048576",
+                      "pages": "0"
+                    }
+                  ],
+                  "normal_memory_max_bytes": "1127743488",
+                  "vm_memory_bytes": "8589934592"
+                }
+              ],
+              "qualified_birth_version": 1
+            }
+          },
+          "kernel_image": "registry.invalid/neon/vm-kernel-normal@sha256:4dd029e4fba607b281810d33da256e51bd14ef6a88618a5d7dd783831c39439f",
+          "placement": {
+            "allowed_node_names": [],
+            "node_selector": {
+              "kubernetes.io/arch": "amd64",
+              "kubernetes.io/os": "linux"
+            }
+          },
+          "protocol_version": 5,
+          "resource_limits": {
+            "address_space_max_bytes": "4294967296",
+            "huge_pools": [
+              {
+                "page_size_kb": "2048",
+                "pages": "35"
+              },
+              {
+                "page_size_kb": "1048576",
+                "pages": "0"
+              }
+            ],
+            "memory_max_bytes": "1077411840",
+            "outside_upper_bytes": "6278873088",
+            "pids_max_tasks": "128",
+            "system_memory_max_bytes": "536870912"
+          },
+          "root_disk_bytes": 8589934592,
+          "runner_image": "registry.invalid/neon/neonvm-runner@sha256:27332b25bd5e52f168417ba8829fddf457530a53d2c18f6e424c376744f1835c",
+          "runner_pod_resources": {
+            "cpu_limit_milli": 4000,
+            "cpu_request_milli": 2000,
+            "memory_limit_bytes": 11811160064,
+            "memory_request_bytes": 11811160064
+          },
+          "scheduler_name": "autoscale-scheduler",
+          "service_account": "neon-dsga-runner-base",
+          "tls_cluster_issuer": ""
+        }
+      },
+      "default_flavor": false,
+      "protocol_version": 1,
+      "region": "configure-region"
+    },
+    {
+      "bounds": {
+        "max_cpu_milli": 2000,
+        "max_memory_mib": 8192,
+        "min_cpu_milli": 2000,
+        "min_memory_mib": 7168
+      },
+      "creation": {
+        "budget": {
+          "bootstrap_buffer_bytes": 2097152,
+          "maximum_buffer_bytes": 67108864,
+          "minimum_guest_memory_bytes": 7516192768,
+          "non_buffer_reserve_bytes": 6442450944
+        },
+        "flavor_id": "guest-hugetlb",
+        "image": "registry.invalid/neon/vm-compute-node-v18@sha256:3d76d0d42f6f729dde306e5aee503e487d180165d72e0c19743fc5d82f69b5aa",
+        "logical_buffer_demand": false,
+        "memory_slot_bytes": 1073741824,
+        "namespace": "neon",
+        "native_bootstrap_version": 3,
+        "postgres_version": 18,
+        "retained_catalog": true,
+        "storage": {
+          "credential_namespace": "neon",
+          "credential_secret_name": "neon-storage-management-client",
+          "credential_secret_uid": "",
+          "port": 1235,
+          "protocol_version": 1,
+          "service_name": "storage-controller-management",
+          "service_uid": ""
+        },
+        "vm": {
+          "architecture": "amd64",
+          "generic_guest": {
+            "policy_templates": {
+              "guest_page_pool": {
+                "early_pool": "zero",
+                "final_pool": "original-source-limits",
+                "kind": "hugetlb",
+                "normal_memory_excludes_hugetlb": true,
+                "phase": "root-bootstrap-before-pg",
+                "protocol_version": 1,
+                "scope": "guest-dynamic-array-pool-stage-v1"
+              },
+              "protocol_version": 2,
+              "scope": "neon-dsga-policy-templates-v2",
+              "templates": [
+                {
+                  "asset": "dsga-physical-kernel.json",
+                  "policy": {
+                    "kernel_artifact_sha256": "2a4667d7c89f56d2857ee3c171484f48a677ea4ec6c4bfc335e726bfef1176a2",
+                    "kernel_config_sha256": "03e1e2372c308b079e5e3fc680f75652a2076401f5ac8f3cd5dc48de0dda4650",
+                    "kernel_notes_sha256": "384450c84855886d7b6b5c360843438b3e29c4188cfd03a568df53f8ba9a8ff1",
+                    "kernel_release": "6.12.26-william-b3-huge-pool-v1-66b73a08",
+                    "profile_id": "neon-linux-6.12.26-dsga-hugetlb-migration-pool-v1",
+                    "protocol_version": 1
+                  }
+                },
+                {
+                  "asset": "dsga-kernel-bootstrap.json",
+                  "policy": {
+                    "controls": {
+                      "compaction_proactiveness": 0,
+                      "min_free_kbytes": "4096",
+                      "percpu_pagelist_high_fraction": 1024,
+                      "pid_max": 512,
+                      "watermark_boost_factor": 0,
+                      "watermark_scale_factor": 10
+                    },
+                    "demotion_enabled": false,
+                    "max_user_namespaces": "0",
+                    "modules_disabled": 1,
+                    "numa_balancing": 0,
+                    "profile_id": "neon-linux-6.12.26-dsga-hugetlb-migration-pool-v1",
+                    "protocol_version": 2
+                  }
+                },
+                {
+                  "asset": "dsga-prebootstrap-system.json",
+                  "policy": {
+                    "boot_memory_upper_bytes": "536870912",
+                    "filesystem_profile_sha256": "e135e41aac44902bd6d07a93d338a3f1d3de1252369159c6d794fe6f4d58f5b6",
+                    "physical_profile_id": "neon-linux-6.12.26-dsga-hugetlb-migration-pool-v1",
+                    "protocol_version": 3,
+                    "scope": "pre-bootstrap-system-placement-only"
+                  }
+                },
+                {
+                  "asset": "dsga-normal-split.json",
+                  "policy": {
+                    "initial_arrays_memory_max_bytes": "268435456",
+                    "memory_origin_protocol_version": 2,
+                    "physical_profile_id": "neon-linux-6.12.26-dsga-hugetlb-migration-pool-v1",
+                    "private_memory_max_bytes": "268435456",
+                    "private_pids_max_tasks": "64",
+                    "protocol_version": 4,
+                    "scope": "normal-split-topology-preparation-only"
+                  }
+                },
+                {
+                  "asset": "dsga-native-birth.json",
+                  "policy": {
+                    "array_helper_address_space_max_bytes": "67108864",
+                    "array_helper_elf_sha256": "3d9d9be6fa3f5a46581eb6de4f5156ee4b1444f407466553172c33b01bd8a78e",
+                    "array_helper_memlock_upper_bytes": "1048576",
+                    "array_helper_path": "/neonvm/bin/neon-dsga-array-populate",
+                    "array_helper_protocol_version": 2,
+                    "array_helper_reserve_bytes": "68157440",
+                    "array_provider": {
+                      "hugetlb_shm_group_gid": 1000,
+                      "kind": "hugetlb",
+                      "main_shared_provider": "normal",
+                      "page_bytes": [
+                        2097152,
+                        2097152,
+                        2097152,
+                        2097152
+                      ],
+                      "protocol_version": 1
+                    },
+                    "build_manifest_sha256": "6608b6183fcecd16dfe83eb1241fef05f80e5dd8d38d2647af15cfb6bfb5d3dd",
+                    "element_bytes": [
+                      64,
+                      8192,
+                      16,
+                      20
+                    ],
+                    "max_buffers": 8192,
+                    "page_bytes": 4096,
+                    "pg_major": 18,
+                    "protocol_version": 2,
+                    "scope": "neon-native-birth-policy-v2",
+                    "startup_buffers": 256
+                  }
+                }
+              ]
+            },
+            "protocol_version": 2,
+            "supply": {
+              "adapter_service_account": "neon-control-adapter",
+              "agent_daemon_set": "autoscaler-agent",
+              "agent_dump_port": 10300,
+              "agent_namespace": "kube-system",
+              "agent_service_account": "autoscaler-agent",
+              "automatic": {
+                "cooldownSeconds": 20,
+                "emergencyThresholdPermille": 800,
+                "growThresholdPermille": 150,
+                "growWindowSeconds": 15,
+                "maximumSampleGapSeconds": 90,
+                "requestDeadlineSeconds": 600,
+                "sampleIntervalSeconds": 5,
+                "shrinkThresholdPermille": 120,
+                "shrinkWindowSeconds": 45,
+                "targets": [
+                  {
+                    "buffers": 256,
+                    "vmMemoryBytes": "7516192768"
+                  },
+                  {
+                    "buffers": 2048,
+                    "vmMemoryBytes": "8589934592"
+                  }
+                ]
+              },
+              "host_leases": [],
+              "node_read_cluster_role": "neon-control-runtime-worker-nodes",
+              "platform_namespace": "neon-control-runtime",
+              "protocol_version": 2,
+              "qualifier_image": "registry.invalid/neon/dsga-platform-qualifier@sha256:065d1ce09278330f76f66a975e218cc521a2eea2707beac8ea2abc6673f1f9ba",
+              "qualifier_service_account": "qualification-issuer",
+              "resource_read_host_directory": "/run/neon-dsga-pg17-resource",
+              "resource_read_socket_name": "resource.sock",
+              "targets": [
+                {
+                  "huge_pools": [
+                    {
+                      "page_size_kb": "2048",
+                      "pages": "4"
+                    },
+                    {
+                      "page_size_kb": "1048576",
+                      "pages": "0"
+                    }
+                  ],
+                  "normal_memory_max_bytes": "1077411840",
+                  "vm_memory_bytes": "7516192768"
+                },
+                {
+                  "huge_pools": [
+                    {
+                      "page_size_kb": "2048",
+                      "pages": "35"
+                    },
+                    {
+                      "page_size_kb": "1048576",
+                      "pages": "0"
+                    }
+                  ],
+                  "normal_memory_max_bytes": "1127743488",
+                  "vm_memory_bytes": "8589934592"
+                }
+              ],
+              "qualified_birth_version": 1
+            }
+          },
+          "kernel_image": "registry.invalid/neon/vm-kernel-normal@sha256:4dd029e4fba607b281810d33da256e51bd14ef6a88618a5d7dd783831c39439f",
+          "placement": {
+            "allowed_node_names": [],
+            "node_selector": {
+              "kubernetes.io/arch": "amd64",
+              "kubernetes.io/os": "linux"
+            }
+          },
+          "protocol_version": 5,
+          "resource_limits": {
+            "address_space_max_bytes": "4294967296",
+            "huge_pools": [
+              {
+                "page_size_kb": "2048",
+                "pages": "35"
+              },
+              {
+                "page_size_kb": "1048576",
+                "pages": "0"
+              }
+            ],
+            "memory_max_bytes": "1077411840",
+            "outside_upper_bytes": "6278873088",
+            "pids_max_tasks": "128",
+            "system_memory_max_bytes": "536870912"
+          },
+          "root_disk_bytes": 8589934592,
+          "runner_image": "registry.invalid/neon/neonvm-runner@sha256:27332b25bd5e52f168417ba8829fddf457530a53d2c18f6e424c376744f1835c",
+          "runner_pod_resources": {
+            "cpu_limit_milli": 4000,
+            "cpu_request_milli": 2000,
+            "memory_limit_bytes": 11811160064,
+            "memory_request_bytes": 11811160064
+          },
+          "scheduler_name": "autoscale-scheduler",
+          "service_account": "neon-dsga-runner-base",
+          "tls_cluster_issuer": ""
+        }
+      },
+      "default_flavor": false,
+      "protocol_version": 1,
+      "region": "configure-region"
     }
   ]
 }

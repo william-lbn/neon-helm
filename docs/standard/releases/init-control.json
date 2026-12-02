@@ -1,0 +1,13 @@
+{
+  "apiVersion": "neon-init-control-release-source/v1",
+  "parentHelm": "22f6561a503bd64d12bc658701167a160916c4ff",
+  "parentArchiveSHA256": "88f4aa47d5e33228c0ddea4cba9e108d227c17739974e5e3370a4f0d78fa69f4",
+  "control": "2e744747f475b802c6e316d4f94f2e8940a068d8",
+  "pilot": "c1cc49a995a6c87093e11dcd42bf1e46eed015d9",
+  "carrierSource": "8ddee0a1b039ce3925e6ececdeff7f1447e9de33",
+  "materialSHA256": "6d532b1fe8e7b166ec5c0ad88399faa2503029b555b51c3bd24acb5960d527c8",
+  "apiWebHarborSHA256": "42a45a6843f78bd28397505ca27f6feaf3891e170d89b1f5ddae6a2f5dee2b87",
+  "pilotHarborSHA256": "02bc23f86d0c54a13f28fef7321f813eba31963ad802da3bcfa0cd902493240b",
+  "catalogTemplateSHA256": "e7e25614bb9f7621abd19a3496038208846d680c3b81f12c2b20db9128213408",
+  "controller": "registry.invalid/neon/dsga403-controller@sha256:5c7d3c8779295cc6a88b270cfafcfcbf02fa26119107f399a6ff36475eff3a40"
+}

@@ -54,7 +54,7 @@ def portable_material_hash(row):
     return sha256(data).hexdigest()
 
 
-def project(catalog, binding):
+def project(catalog, binding, *, carriers_only=False):
     require(binding.get("apiVersion")=="neon-standard-guest-successor/v1", "Missing original Guest release binding")
     require(catalog.get("protocol_version")==3 and len(catalog["releases"])==4
             and {identity(row) for row in catalog["releases"]}==FLAVORS,
@@ -64,8 +64,10 @@ def project(catalog, binding):
     for row in result["releases"]:
         material = binding["rows"][key(row)]
         birth = native(row)
-        require(portable_material_hash(row)==material["originalMaterialSHA256"]
-                and row["creation"]["image"].endswith("@"+material["originalManifest"])
+        current = portable_material_hash(row)
+        middle = "carrierMaterialSHA256" in material and current == material["carrierMaterialSHA256"]
+        require((middle or current==material["originalMaterialSHA256"])
+                and row["creation"]["image"].endswith("@"+material["manifest" if middle else "originalManifest"])
                 and birth["build_manifest_sha256"]==material["originalNativeSHA256"],
                 "Installed Guest or native policy differs from the release predecessor")
         pg, flavor = identity(row)
@@ -75,6 +77,22 @@ def project(catalog, binding):
                 and re.fullmatch("[0-9a-f]{64}",material["nativeSHA256"]), "Guest ABI or immutable material differs")
         row["creation"]["image"] = row["creation"]["image"].split("@")[0]+"@"+material["manifest"]
         birth["build_manifest_sha256"] = material["nativeSHA256"]
+        if "kernelManifest" in material:
+            vm = row["creation"]["vm"]
+            kernel = vm["kernel_image"]
+            require(kernel.endswith("@"+material["kernelManifest" if middle else "originalKernelManifest"])
+                    and re.fullmatch("sha256:[0-9a-f]{64}",material["kernelManifest"]),
+                    "Installed kernel or its successor differs")
+            vm["kernel_image"]=kernel.split("@")[0]+"@"+material["kernelManifest"]
+            require(portable_material_hash(row)==material["carrierMaterialSHA256"],"Carrier transition changed another field")
+            supply=vm["generic_guest"]["supply"]
+            require(supply.get("qualified_birth_version",0)==0 and material["qualifiedBirthVersion"]==1,
+                    "Original or candidate qualification version differs")
+            if carriers_only:
+                continue
+            supply["qualified_birth_version"]=material["qualifiedBirthVersion"]
+        elif carriers_only:
+            raise ValueError("A release with an explicit executable-carrier contract is required")
         require(portable_material_hash(row)==material["materialSHA256"], "Selected Guest policy differs from its release")
     return result
 
@@ -86,10 +104,15 @@ def validate(lock, original, candidate, transition, original_raw):
         require(len(original["releases"])==4 and {identity(row) for row in original["releases"]}==FLAVORS,
                 "Expected four original Guest rows")
         material = {key(r):portable_material_hash(r) for r in original["releases"]}
-        require(any(material=={name:v[field] for name,v in binding["rows"].items()}
-                    for field in ("originalMaterialSHA256","materialSHA256")), "Unrecognized retained Guest material")
+        require(any(all(field in v for v in binding["rows"].values())
+                    and material=={name:v[field] for name,v in binding["rows"].items()}
+                    for field in ("originalMaterialSHA256","carrierMaterialSHA256","materialSHA256")), "Unrecognized retained Guest material")
     else:
-        require(project(original,binding)==candidate,"Guest successor changes site wiring, order, budget or another material")
+        full=project(original,binding)
+        if full!=candidate:
+            require(all("carrierMaterialSHA256" in item for item in binding["rows"].values())
+                    and project(original,binding,carriers_only=True)==candidate,
+                    "Guest successor changes site wiring, order, budget or another material")
     if transition is not None:
         raw=(json.dumps(original,sort_keys=True,separators=(",",":"),allow_nan=False)+"\n").encode()
         require(transition["count"]==4 and transition["bytesSHA256"]==sha256(original_raw).hexdigest()

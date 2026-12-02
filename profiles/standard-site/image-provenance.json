@@ -2,24 +2,135 @@
   "apiVersion": "neon-standard-image-provenance/v1",
   "images": {
     "autoscale-scheduler": {
-      "reference": "registry.invalid/neon/dsga403-scheduler@sha256:ecb4dcaaff6d6b42cf8de803b1f8dcf63ca49a2f71de9f90087b36a2b684256e",
-      "repository": "william-lbn/autoscaling",
-      "branch": "codex/dsga-autoscaling-20261019",
-      "sourceCommit": "1a000066f5681e46d2103448175aec4d21e34b80",
-      "tests": {
-        "pass": 500,
-        "fail": 0,
-        "skip": 0
-      },
-      "runtimeBaseDigest": "sha256:d112dd1453912548078ab076bc45a32e67949e728738f59741366ff494d1bbc2",
-      "ledgerWireProtocolChanged": false
+      "reference": "registry.invalid/neon/dsga403-scheduler@sha256:4eddae804dc5227a37d552318f4d9129fcdd6bffedf495dfb390de564c475e91",
+      "sourceCommit": "38c0139d0f5cc8e1822a81095e6e3de12c4120b8",
+      "config": "sha256:d60333eb24225e41746d5455367d7a2711a3d563092f5d923d45e507933da75d",
+      "baseManifest": "sha256:ecb4dcaaff6d6b42cf8de803b1f8dcf63ca49a2f71de9f90087b36a2b684256e"
+    },
+    "autoscaler-agent": {
+      "reference": "registry.invalid/neon/autoscaler-agent@sha256:f592d92d904e6ac7a2e7a9b7a9cb581340a7e415095b12438068c0916bef7f4e",
+      "sourceCommit": "aed9ca58780c7aa06d88e82c7147369e20d02b2b",
+      "sourceParent": "12641dc7865bfb18eb407b29f41c55e0c3cfd4d5",
+      "originalRotationReference": "registry.invalid/neon/autoscaler-agent@sha256:fd04bb1a6fef63f4c17b6e7838be49c1236da6da257a9cd51528975207c3287e",
+      "elfSHA256": "205e0936c9f96687ac09b780f21ad4b43648dde5eeea1179d3b877957a2269e8",
+      "config": "sha256:c55625f423c4b1b15515deeddbcbc694d8ed3d2130ae90e6b840173ad7f9495e",
+      "baseManifest": "sha256:8341b9d882ec681a6db66573ad80d15b32b31c82454a1241054652700e57c5cb"
+    },
+    "dsga-platform-qualifier": {
+      "reference": "registry.invalid/neon/dsga-platform-qualifier@sha256:065d1ce09278330f76f66a975e218cc521a2eea2707beac8ea2abc6673f1f9ba",
+      "sourceCommit": "38c0139d0f5cc8e1822a81095e6e3de12c4120b8",
+      "config": "sha256:f56611c3cf36fa1fe128a565d626a24e873e81667ef567a61ff53ffebbba4e82",
+      "baseManifest": "sha256:6f21bec144a9b140e5a56ff11ac3eaf095db6ce6ba1690fbd223acad2aaa9ab1"
+    },
+    "neonvm-daemon": {
+      "reference": "registry.invalid/neon/neonvm-daemon@sha256:14ec976d5ef6a0540eecf3e52b8525dfd0099543f297bd378f5f2ed018784fa6",
+      "sourceCommit": "38c0139d0f5cc8e1822a81095e6e3de12c4120b8",
+      "config": "sha256:3495023b4fd634c25ab5121a85f56d267915f758fb83536e2b6376730da11400",
+      "baseManifest": "sha256:2fff78c54f0fb4afcf547d9a40590d17a4b8674f7a5835154d751d80a1f02c7e"
+    },
+    "neonvm-runner": {
+      "reference": "registry.invalid/neon/neonvm-runner@sha256:27332b25bd5e52f168417ba8829fddf457530a53d2c18f6e424c376744f1835c",
+      "sourceCommit": "38c0139d0f5cc8e1822a81095e6e3de12c4120b8",
+      "config": "sha256:de119d55f74d4162d061a02045e31e37fddb96c00c44f4c36574cc1635aedb51",
+      "baseManifest": "sha256:5ed77bef6093b54cad04c097d7c5087c15b9aa188c031944dd3c2a372bc91c7f"
     },
     "dsga403-controller": {
       "reference": "registry.invalid/neon/dsga403-controller@sha256:5c7d3c8779295cc6a88b270cfafcfcbf02fa26119107f399a6ff36475eff3a40",
       "sourceCommit": "7575357cc3f10bd436b04ee79570232cda4cca5b",
       "baseManifest": "sha256:052b0ecfedf6e153b79dfcf31351f4713ea2453de0ae58630b2538c96651bc4d",
       "config": "sha256:67cd6698a4c7282e30bc04067c238723532a25f3b8cfab5bf667c957838a55e9"
+    },
+    "dsga403-scheduler": {
+      "reference": "registry.invalid/neon/dsga403-scheduler@sha256:4eddae804dc5227a37d552318f4d9129fcdd6bffedf495dfb390de564c475e91",
+      "sourceCommit": "38c0139d0f5cc8e1822a81095e6e3de12c4120b8",
+      "config": "sha256:d60333eb24225e41746d5455367d7a2711a3d563092f5d923d45e507933da75d",
+      "baseManifest": "sha256:ecb4dcaaff6d6b42cf8de803b1f8dcf63ca49a2f71de9f90087b36a2b684256e"
+    },
+    "vm-kernel-normal": {
+      "reference": "registry.invalid/neon/vm-kernel-normal@sha256:4dd029e4fba607b281810d33da256e51bd14ef6a88618a5d7dd783831c39439f",
+      "config": "sha256:f142deb9ab0571aba3b3dddf0ed5575771de8f93e3213c6b5ad64a94013e0210",
+      "vmlinuzSHA256": "2a4667d7c89f56d2857ee3c171484f48a677ea4ec6c4bfc335e726bfef1176a2",
+      "carrierSource": "8ddee0a1b039ce3925e6ececdeff7f1447e9de33",
+      "baseManifest": "sha256:963896f5b8bfee4171ae85e9df03889bf9599e318cce1c766215d13704c27d70"
+    },
+    "vm-compute-node-v17": {
+      "reference": "registry.invalid/neon/vm-compute-node-v17@sha256:4fa574615eb294a49cb72614c697c8460aa6c0252b2dd83644dbd23df470f53f",
+      "config": "sha256:16a8661980aeedee415b1f4804fc5fc17db5c2dc6aa8f4fdb406ccd00ca2943c",
+      "diskSHA256": "224a239226a91a2a03f70017af69efd223715bccadc8e8a4e723c724b64a46af",
+      "computeCommit": "f8b7a220493f9ba5b50b8322a7ad3850a395529e",
+      "postgresCommit": "98a968900c7b81c9b738544dd57b8d791fdeb7df",
+      "packagingCommit": "9879453d45023709313496f98a82ea7e59794b25",
+      "carrierSource": "8ddee0a1b039ce3925e6ececdeff7f1447e9de33",
+      "baseManifest": "sha256:625d62f81e341fedee52d7265058c486a45372d24a4b3aa09b98fcf4fe03360e"
+    },
+    "vm-compute-node-v18": {
+      "reference": "registry.invalid/neon/vm-compute-node-v18@sha256:3d76d0d42f6f729dde306e5aee503e487d180165d72e0c19743fc5d82f69b5aa",
+      "config": "sha256:f811c9e94853d0183cc42545b83668b1c42ff3db586dcf18c8985b0303730c3c",
+      "diskSHA256": "9cf8364c76c93e1ebb520260fd0fb0f2bb390e11ac80f85f536defb14e65d5b6",
+      "computeCommit": "f8b7a220493f9ba5b50b8322a7ad3850a395529e",
+      "postgresCommit": "5e9aab708325dc5d30f93836ac3f45be55af8da7",
+      "packagingCommit": "b8d44fa759e443cacf2bf7157cb52e3c751c31e7",
+      "carrierSource": "8ddee0a1b039ce3925e6ececdeff7f1447e9de33",
+      "baseManifest": "sha256:1f3bf3e3d1963236d195574115090eba5484487aea685245ffb691945f2881c6"
     }
   },
-  "description": "镜像记录实际编译源码；之后纯测试或文档提交不冒充重新构建。站点仓库由显式输入替换占位主机。"
+  "description": "镜像记录实际编译源码；之后纯测试或文档提交不冒充重新构建。站点仓库由显式输入替换占位主机。",
+  "guestFlavors": {
+    "17/standard": {
+      "reference": "registry.invalid/neon/vm-compute-node-v17@sha256:f97af03f4b62d7390404767ef676c7e39b879dc7e7b39ce3f7b1e46128bf5fdd",
+      "config": "sha256:92ffd6ca4ba1e801b4cc3bc2f7e096a4654af74f57930b78b9cc95cbe0038509",
+      "diskSHA256": "1cde907c864a1f613dd0c904bd9a484c3e55608ab7376aae2a42fb93da936faf",
+      "computeCommit": "f8b7a220493f9ba5b50b8322a7ad3850a395529e",
+      "postgresCommit": "98a968900c7b81c9b738544dd57b8d791fdeb7df",
+      "packagingCommit": "3b86aefb68eb28930c450a8c94b50a8c959acbbd",
+      "carrierSource": "8ddee0a1b039ce3925e6ececdeff7f1447e9de33",
+      "baseManifest": "sha256:d6c368138c2820db4486afea9ffe06ca4efa76bce8da539f82dbf00bc5f357b5"
+    },
+    "18/standard": {
+      "reference": "registry.invalid/neon/vm-compute-node-v18@sha256:407d1d3ebdc78a6456eaa04e2b7253b0dd3d3685e5d14090506c2b5355932d02",
+      "config": "sha256:1c7628f9b1ad070fa4cb603c3ec161df51c84ade766bbc262059b46156808d81",
+      "diskSHA256": "ef2758a71af3dc21696330b0b11e1051e29131a00d071693fea9f2b8c717d155",
+      "computeCommit": "f8b7a220493f9ba5b50b8322a7ad3850a395529e",
+      "postgresCommit": "5e9aab708325dc5d30f93836ac3f45be55af8da7",
+      "packagingCommit": "98566115adf88f94da983d2870650f3de281f8ee",
+      "carrierSource": "8ddee0a1b039ce3925e6ececdeff7f1447e9de33",
+      "baseManifest": "sha256:5c4caba609a0d874921b62cab3a91e91293b50e95a32fda00b7bf792ea8c6a74"
+    },
+    "17/guest-hugetlb": {
+      "reference": "registry.invalid/neon/vm-compute-node-v17@sha256:4fa574615eb294a49cb72614c697c8460aa6c0252b2dd83644dbd23df470f53f",
+      "config": "sha256:16a8661980aeedee415b1f4804fc5fc17db5c2dc6aa8f4fdb406ccd00ca2943c",
+      "diskSHA256": "224a239226a91a2a03f70017af69efd223715bccadc8e8a4e723c724b64a46af",
+      "computeCommit": "f8b7a220493f9ba5b50b8322a7ad3850a395529e",
+      "postgresCommit": "98a968900c7b81c9b738544dd57b8d791fdeb7df",
+      "packagingCommit": "9879453d45023709313496f98a82ea7e59794b25",
+      "carrierSource": "8ddee0a1b039ce3925e6ececdeff7f1447e9de33",
+      "baseManifest": "sha256:625d62f81e341fedee52d7265058c486a45372d24a4b3aa09b98fcf4fe03360e"
+    },
+    "18/guest-hugetlb": {
+      "reference": "registry.invalid/neon/vm-compute-node-v18@sha256:3d76d0d42f6f729dde306e5aee503e487d180165d72e0c19743fc5d82f69b5aa",
+      "config": "sha256:f811c9e94853d0183cc42545b83668b1c42ff3db586dcf18c8985b0303730c3c",
+      "diskSHA256": "9cf8364c76c93e1ebb520260fd0fb0f2bb390e11ac80f85f536defb14e65d5b6",
+      "computeCommit": "f8b7a220493f9ba5b50b8322a7ad3850a395529e",
+      "postgresCommit": "5e9aab708325dc5d30f93836ac3f45be55af8da7",
+      "packagingCommit": "b8d44fa759e443cacf2bf7157cb52e3c751c31e7",
+      "carrierSource": "8ddee0a1b039ce3925e6ececdeff7f1447e9de33",
+      "baseManifest": "sha256:1f3bf3e3d1963236d195574115090eba5484487aea685245ffb691945f2881c6"
+    }
+  },
+  "guestKernels": {
+    "ordinary": {
+      "reference": "registry.invalid/neon/vm-kernel-normal@sha256:0ae7b0847b376bd7b25210db6e417b2837e0849df823acfb38ead60d8f63220d",
+      "config": "sha256:bcdb59eeddcb66df6c93302f714c12d996ebce16595305e9ab19c181a1c3cbbb",
+      "vmlinuzSHA256": "18c9fd3a38bbe5a087b98998c856898e97ee3f0bc68681b13f0287912849e1ad",
+      "carrierSource": "8ddee0a1b039ce3925e6ececdeff7f1447e9de33",
+      "baseManifest": "sha256:348457a2bb11350f2e58d94fbf344e8a11d14bc94994da1d6198dae5edd4dd92"
+    },
+    "b3": {
+      "reference": "registry.invalid/neon/vm-kernel-normal@sha256:4dd029e4fba607b281810d33da256e51bd14ef6a88618a5d7dd783831c39439f",
+      "config": "sha256:f142deb9ab0571aba3b3dddf0ed5575771de8f93e3213c6b5ad64a94013e0210",
+      "vmlinuzSHA256": "2a4667d7c89f56d2857ee3c171484f48a677ea4ec6c4bfc335e726bfef1176a2",
+      "carrierSource": "8ddee0a1b039ce3925e6ececdeff7f1447e9de33",
+      "baseManifest": "sha256:963896f5b8bfee4171ae85e9df03889bf9599e318cce1c766215d13704c27d70"
+    }
+  }
 }

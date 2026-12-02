@@ -15,11 +15,11 @@ import time
 import yaml
 
 from standard_contract import atomic_json, lock_state, private_state, safe_path, verify_images
+from standard_console_activation import activation_values, certificate_binding, checked_changes, login_binding, verify_session
 from standard_control_upgrade import (
     candidate_values,
     catalog_ref,
     container_for,
-    control_changes,
     foundation_bindings,
     installed_images,
     manifest_digest,
@@ -350,6 +350,8 @@ COMMIT;
 
 
 class Site:
+    console = None
+
     def __init__(self, package, site, preview_dir, contract_file):
         self.package = safe_path(package)
         self.site = private_state(site, readonly=True)
@@ -410,6 +412,10 @@ class Site:
         self.source = source
         self.images = site_images(source, self.config['registry'], self.config['toolsImage'])
         self.scope = p.get('scope', 'control-release')
+        self.console = p.get('consoleActivation')
+        require(bool(self.console) == bool(self.contract.get('consoleCertificateState'))
+                and (not self.console or (self.scope == 'control-release' and not self.catalog['changed'])),
+                'Console activation contract or proposed Catalog scope differs')
         require(self.scope in ('catalog-only', 'control-release'), 'Unknown preview scope')
         if self.scope == 'catalog-only':
             installed = safe_path(self.contract['originalPackage'])
@@ -747,10 +753,12 @@ COMMIT;
         )
         old = values['dsga']['runtimeCatalogSecret']
         require(
-            candidate_values(values, self.images, self.catalog['name']) == self.values,
+            activation_values(candidate_values(values, self.images, self.catalog['name']), self.console) == self.values,
             'Installed values changed since preview',
         )
         held = self.verify_original_catalog({'originalCatalog': old})
+        if self.console:
+            self.console_binding(values)
         candidate = safe_path(catalog_file).read_bytes() if catalog_file is not None else held
         require(digest(candidate) == self.catalog['sha256'], 'Reviewed private Catalog input differs')
         validate_catalog(self.source, held, candidate, self.uid_for, self.foundations(old))
@@ -778,7 +786,7 @@ COMMIT;
             and manifest_digest(fresh['manifest'], self.ns) == p['candidateManifestDigest'],
             'Server dry-run no longer matches',
         )
-        changes = control_changes(
+        changes = checked_changes(
             manifest,
             fresh['manifest'],
             self.ns,
@@ -788,6 +796,7 @@ COMMIT;
             self.images,
             old,
             self.catalog['name'],
+            self.console,
         )
         require(changes == p['changes'], 'Reviewed workload changes differ')
         if self.preview.get('scope') == 'catalog-only':
@@ -876,6 +885,8 @@ COMMIT;
             'Deployed manifest or complete Helm values differ',
         )
         self.verify_original_catalog(state)
+        if self.console:
+            self.console_binding(values)
         self.foundations(state['originalCatalog'], live_name=self.catalog['name'])
         if self.catalog['changed']:
             self.next_catalog(state, self.get_catalog(self.catalog['name']))
@@ -918,12 +929,22 @@ COMMIT;
         }
         if state['stage'] == 'maintenance-exit-recorded':
             report.update(verified=state['verified'], maintenanceExit=state['exit'])
+            if self.console:
+                receipt = safe_path(self.op / 'console' / 'receipt.json')
+                report['consoleReceipt'] = str(receipt) if receipt.is_file() else None
+                report['consoleReceiptPending'] = not receipt.is_file()
         elif (
             int(hist['revision']) == self.preview['targetRevision']
             and hist['status'] == 'deployed'
             and state['stage'] in ('helm-submitted', 'helm-returned', 'verified-ready-to-exit')
         ):
-            report.update(maintenanceExitReady=True, verified=self.verify_candidate(state))
+            sealed = bool(self.console and state['stage'] == 'verified-ready-to-exit')
+            report.update(maintenanceExitReady=not self.console or bool(state.get('consoleVerified')),
+                          verified=self.verify_candidate(state, sealed=sealed))
+            if self.console:
+                report['consoleVerificationRequired'] = not bool(state.get('consoleVerified'))
+                if state.get('consoleAttempts') and not state.get('consoleVerified'):
+                    report['lastConsoleAttempt'] = state['consoleAttempts'][-1]['id']
         else:
             self.verify_original_catalog(state)
         return report
@@ -940,7 +961,7 @@ COMMIT;
                 'maintenance-exit-recorded',
             ):
                 report = self.inspect(state)
-                if report['maintenanceExitReady'] and state['stage'] != 'verified-ready-to-exit':
+                if 'verified' in report and state['stage'] in ('helm-submitted', 'helm-returned'):
                     self.persist(state, 'verified-ready-to-exit', verified=report['verified'])
                     report['stage'] = state['stage']
                 return report
@@ -1053,10 +1074,79 @@ COMMIT;
             ).returncode
         self.persist(state, 'helm-returned', helmExit=rc)
         report = self.inspect(state)
-        if report['maintenanceExitReady']:
+        if 'verified' in report:
             self.persist(state, 'verified-ready-to-exit', verified=report['verified'])
             report['stage'] = state['stage']
         return report
+
+    def console_get(self, args):
+        return run(['kubectl', '--request-timeout=12s', '-n', self.ns, *args], env=self.env)
+
+    def console_binding(self, values):
+        binding, ca = certificate_binding(safe_path(self.contract['consoleCertificateState']), self.config['name'],
+                                          self.original, values, self.console_get)
+        binding['login'] = login_binding(values, self.ns, self.install_receipt, self.console_get)
+        require(binding == self.console, 'Prepared Console identity or original credential source changed')
+        return ca
+
+    def verify_console(self, state, retry_id=None, mfa_file=None):
+        require(self.console and state['stage'] == 'verified-ready-to-exit', 'Verify the deployed candidate and original SQL first')
+        self.verify_candidate(state, sealed=True)
+        ca = self.console_binding(self.values)
+        if state.get('consoleVerified'):
+            return self.inspect(state)
+        attempts = state.setdefault('consoleAttempts', [])
+        require((not attempts and retry_id is None) or (attempts and retry_id == attempts[-1]['id']),
+                'Inspect the original Console attempt before explicitly starting a new login session')
+        login = self.console['login']
+        projection = 'jsonpath={.metadata.uid}{"\\n"}{.data.admin-password}'
+        uid, encoded = self.console_get(['get', 'secret', login['secret'], '-o', projection]).decode().split('\n')
+        require(uid == login['uid'], 'Original Console credential identity changed')
+        body = {'username':login['username'], 'password':base64.b64decode(encoded, validate=True).decode().strip()}
+        require(body['password'], 'Missing original Console credential')
+        if mfa_file:
+            f = safe_path(mfa_file)
+            require(f.is_file() and f.stat().st_uid == os.getuid() and not f.stat().st_mode & 0o077,
+                    'MFA proof must come from the current operator private file')
+            body['mfa_code'] = f.read_text().strip()
+            require(re.fullmatch(r'[0-9]{6}', body['mfa_code']), 'Invalid current authenticator code')
+        attempt = {'id':secrets.token_hex(16), 'startedUnix':time.time()}
+        attempts.append(attempt)
+        self.persist(state, state['stage'])
+        proof = verify_session(self.console, ca, body)
+        proof.update(attempt=attempt['id'], observedUnix=time.time(), credentialUID=uid)
+        self.verify_candidate(state, sealed=True)
+        self.persist(state, state['stage'], consoleVerified=proof)
+        return self.inspect(state)
+
+    def publish_console(self, state):
+        if not self.console:
+            return
+        require(state['stage'] == 'maintenance-exit-recorded' and state['consoleVerified'],
+                'Console migration is not settled')
+        directory = private_state(self.op / 'console')
+        ca = self.console_binding(self.values)
+        dest = safe_path(private_state(directory / 'pki') / 'console-root.crt')
+        if not dest.exists():
+            with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
+                tmp.write(ca)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp.name, dest)
+        require(dest.read_bytes() == ca, 'Settled public Console CA differs')
+        output = {'apiVersion':'neon-console-migration/v1', 'status':'activated', 'site':self.config['name'],
+                  'clusterUID':self.original['clusterUID'], 'namespaceUID':self.original['namespaceUID'],
+                  'release':self.name, 'revision':state['targetRevision'], 'operation':state['id'],
+                  'previousRevision':state['previousRevision'], 'certificateOperation':self.console['certificateOperation'],
+                  'certificateReceiptSHA256':self.console['certificateReceiptSHA256'], 'service':self.console['service'],
+                  'consoleAccess':self.console['consoleAccess'], 'createdResources':self.console['createdResources'],
+                  'verifiedLogin':state['consoleVerified'], 'manifestDigest':state['verified']['manifestDigest'],
+                  'packages':state['packages'], 'maintenanceExit':state['exit']}
+        path = safe_path(directory / 'receipt.json')
+        if path.exists():
+            require(read(path) == output, 'Previously published Console migration receipt differs')
+        else:
+            atomic_json(path, output)
 
     def finish(self, state, path):
         if state['stage'] == 'maintenance-exit-recorded':
@@ -1064,12 +1154,14 @@ COMMIT;
                 state['exit']['sha256'] == digest(safe_path(path).read_bytes()),
                 'Maintenance exit evidence changed',
             )
+            self.publish_console(state)
             return self.inspect(state)
         require(
             state['stage'] == 'verified-ready-to-exit',
             'The deployed revision and original business data are not verified',
         )
         self.verify_candidate(state, sealed=True)
+        require(not self.console or state.get('consoleVerified'), 'Console login and CSRF settlement must complete first')
         witness = read(path)
         for k, v in {
             'operation': state['id'],
@@ -1096,18 +1188,21 @@ COMMIT;
                 'observedUnix': witness['observedUnix'],
             },
         )
+        self.publish_console(state)
         return self.inspect(state)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('apply', 'inspect', 'finish'))
+    parser.add_argument('action', choices=('apply', 'inspect', 'verify-console', 'finish'))
     parser.add_argument('--site-operation', required=True, type=Path)
     parser.add_argument('--package', type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument('--preview', required=True, type=Path)
     parser.add_argument('--contract', required=True, type=Path)
     parser.add_argument('--catalog-file', type=Path)
     parser.add_argument('--exit-receipt', type=Path)
+    parser.add_argument('--retry-console-attempt', help='仅在上一登录回执未知时，引用该次原操作的 ID')
+    parser.add_argument('--mfa-code-file', type=Path, help='已启用 MFA 的原账号本期验证码私有文件')
     args = parser.parse_args()
     os.umask(0o077)
     site = Site(args.package, args.site_operation, args.preview, args.contract)
@@ -1119,10 +1214,12 @@ def main():
             require(state['binding'] == site.binding, 'Operation input identity changed')
             if args.action == 'inspect':
                 result = site.inspect(state)
+            elif args.action == 'verify-console':
+                result = site.verify_console(state, args.retry_console_attempt, args.mfa_code_file)
             else:
                 result = site.finish(state, args.exit_receipt)
     print(json.dumps(result, ensure_ascii=False))
-    if args.action == 'apply' and not (result['maintenanceExitReady'] or result.get('maintenanceExit')):
+    if args.action == 'apply' and not (result['maintenanceExitReady'] or result.get('maintenanceExit') or result.get('consoleVerificationRequired')):
         raise SystemExit(2)
 
 

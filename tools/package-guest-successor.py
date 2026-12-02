@@ -9,7 +9,6 @@ import json
 from pathlib import Path
 import subprocess
 import tarfile
-from standard_b3_release import rows
 from standard_guest_successor import key, native, portable_material_hash, project
 from standard_release_profile import document, encode, published_reference, require
 
@@ -54,12 +53,31 @@ def attach_control(args, root, lock, evidence, files):
     base.chart(cp,"charts/neon-control-plane",root/"control-plane-chart/neon-control-plane")
     values_path=root/"profiles/standard-site/values/control.json"
     values,_=document(values_path,release["profileSHA256"]["profiles/standard-site/values/control.json"])
+    chosen={role:(published["images"][role],build["images"][role],commit,args.control_images) for role in ("api","web")}
+    components={"apiWorker":commit,"web":commit}
+    if args.web_successor:
+        web_dir=args.web_successor.resolve()
+        web_cp=web_dir/"control"
+        web_commit=base.text(web_cp,"rev-parse","HEAD")
+        web_tree=base.text(web_cp,"rev-parse","HEAD:web")
+        w_build=get(args,files,evidence,"web-successor/build.json",web_dir/"web-image/build/result.json")
+        w_harbor=get(args,files,evidence,"web-successor/harbor.json",web_dir/"web-image/harbor/result.json")
+        get(args,files,evidence,"web-successor/tests.json",web_dir/"result.json")
+        require(base.text(web_cp,"rev-parse","HEAD^")==commit and base.text(web_cp,"rev-parse","HEAD:api")==w_harbor["apiTree"]==build["source"]["api_tree"]
+                and base.text(web_cp,"rev-parse","HEAD:charts/neon-control-plane")==control_tree==w_harbor["chartTree"]
+                and w_build["commit"]==w_harbor["source"]==web_commit and w_build["webTree"]==w_harbor["webTree"]==web_tree
+                and w_harbor["status"]=="PUBLISHED_VERIFIED" and w_harbor["api"]==published["images"]["api"]
+                and w_harbor["testedCases"]>0,"Web successor differs from the published API or audited chart")
+        changed=base.text(web_cp,"diff","--name-only",commit,web_commit).splitlines()
+        require(changed and all(p.startswith("web/") for p in changed),"Web successor changed another component")
+        chosen["web"]=(w_harbor["web"],w_build["web"],web_commit,web_dir/"web-image")
+        components["web"]=web_commit
     for role,field in (("api","apiWorker"),("web","web")):
-        row=published["images"][role]
-        manifest=get(args,files,evidence,f"control/{role}-manifest.json",args.control_images/f"harbor/{role}-manifest.json")
+        row,built,source,address=chosen[role]
+        manifest=get(args,files,evidence,f"control/{role}-manifest.json",address/f"harbor/{role}-manifest.json")
         digest="sha256:"+files[f"control/{role}-manifest.json"]
-        require(row["source_commit"]==commit and row["staging_and_harbor_identical"] and row["digest"]==digest
-                and row["config"]==manifest["config"]["digest"]==build["images"][role]["config_id"]
+        require(row["source_commit"]==source and row["staging_and_harbor_identical"] and row["digest"]==digest
+                and row["config"]==manifest["config"]["digest"]==built["config_id"]
                 and row["blobs_verified"]==len({d["digest"] for d in [manifest["config"],*manifest["layers"]]})
                 and values[role]["image"]["reference"]==release["workloadImages"][field], "Published API/Web readback differs")
         pin=published_reference(row["reference"],row["reference"].split("/",1)[0],"dsga403-control-"+role)
@@ -68,7 +86,8 @@ def attach_control(args, root, lock, evidence, files):
     release["profileSHA256"]["profiles/standard-site/values/control.json"]=hexsha(values_path.read_bytes())
     lock["controlPlaneCommit"]=release["source"]["controlPlaneCommit"]=commit
     release["source"]["controlPlaneTree"]=tree
-    return {"commit":commit,"tree":tree,"chartTree":control_tree}
+    release["source"]["workloadCommits"]=components
+    return {"commit":commit,"tree":tree,"chartTree":control_tree,"workloadCommits":components}
 
 
 def guest(args, row, current, prior, evidence, files, joint):
@@ -138,6 +157,16 @@ def package(args):
     files={}
     previous_release=release["manifestSHA256"]
     control=attach_control(args,root,lock,evidence,files)
+    if args.pilot_harbor:
+        pilot=get(args,files,evidence,"qualification/pilot-harbor.json",args.pilot_harbor)
+        path="/opt/neon-control/control-compute-pilot"
+        require(pilot["status"]=="PUBLISHED_VERIFIED" and pilot["source_tree"]==control["tree"] and pilot["entrypoint"]==[path]
+                and pilot["cmd"]==[] and set(pilot["elf"])=={path} and pilot["verified_descriptors"]>1,
+                "Qualification pilot source tree, binary or carrier differs")
+        lock["qualifiedComputePilot"]={"source":pilot["source_commit"],"sourceTree":pilot["source_tree"],
+            "image":published_reference(pilot["image"],pilot["image"].split("/",1)[0],"dsga403-control-compute-pilot"),
+            "harborReceipt":"docs/standard/evidence/guest-successor/qualification/pilot-harbor.json",
+            "harborReceiptSHA256":files["qualification/pilot-harbor.json"]}
     joint=get(args,files,evidence,"compute.json",args.compute_release)
     ordinary=get(args,files,evidence,"ordinary.json",args.ordinary/"result.json")
     huge=get(args,files,evidence,"huge.json",args.huge/"result.json")
@@ -212,4 +241,6 @@ if __name__=="__main__":
     for field in ("base","out","control","control-images","ordinary","huge","huge-prior","compute-release","site-original"):
         parser.add_argument("--"+field,required=True,type=Path)
     parser.add_argument("--base-sha256",required=True)
+    parser.add_argument("--web-successor",type=Path)
+    parser.add_argument("--pilot-harbor",type=Path)
     package(parser.parse_args())

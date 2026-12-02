@@ -22,12 +22,15 @@ CLUSTER_IMAGES = {
     "neonvm": {"controller": "dsga403-controller", "runner": "neonvm-runner"},
     "autoscaler": {"agent": "autoscaler-agent", "scheduler": "dsga403-scheduler"},
 }
+RELAY_PROOFS = {"auth_manifest","gateway_manifest","control_sdk","postgrest","postgrest_manifest"}
+AGENT_SUCCESSOR_PROOFS = {"agentSuccessor","agentSuccessorBuild"}
 
 
 def inputs(path):
     manifest, raw = document(path)
     require(manifest.get("apiVersion") == "neon-standard-dual-flavor-release/v1"
-            and set(manifest.get("proofs", {})) == ROLES, "Incomplete dual-flavor evidence manifest")
+            and set(manifest.get("proofs", {})) in (ROLES, ROLES | RELAY_PROOFS, ROLES | RELAY_PROOFS | AGENT_SUCCESSOR_PROOFS),
+            "Incomplete dual-flavor evidence manifest")
     proofs, originals, sums = {}, {}, {}
     for role, item in manifest["proofs"].items():
         require(set(item) == {"path", "sha256"} and pinned(item["sha256"]), "Unpinned release evidence")
@@ -115,6 +118,17 @@ def image_contract(proofs, sums, catalog, registry):
             "Owner credential rotation build or original B3 carrier differs")
     artifacts["autoscaler-agent"] = {"reference": published_reference(agent["image"], registry, "autoscaler-agent"),
                                      "sourceCommit": agent["source_commit"], "config": agent["config"], "baseManifest": agent["base_manifest"]}
+    if "agentSuccessor" in proofs:
+        later=proofs["agentSuccessor"]["autoscaler-agent"]
+        built=proofs["agentSuccessorBuild"]
+        require(later["status"]=="PUBLISHED_VERIFIED" and later["verified_descriptors"]>1 and digest(later["config"])
+                and later["base_manifest"]==agent["image"].split("@")[1] and built["source_parent"]==agent["source_commit"]
+                and later["source_receipt_sha256"]==sums["agentSuccessorBuild"] and later["source_commit"]==built["source_commit"]
+                and later["elf"]["usr/bin/autoscaler-agent"]==built["elf"]["autoscaler-agent"]["sha256"],
+                "Agent successor does not preserve the original credential-rotation source and published carrier")
+        artifacts["autoscaler-agent"]={"reference":published_reference(later["image"],registry,"autoscaler-agent"),
+            "sourceCommit":later["source_commit"],"sourceParent":agent["source_commit"],"originalRotationReference":artifacts["autoscaler-agent"]["reference"],
+            "elfSHA256":later["elf"]["usr/bin/autoscaler-agent"],"config":later["config"],"baseManifest":later["base_manifest"]}
     require(kernel["status"] == "PASS_B3_KERNEL_OCI_HARBOR_BYTES" and guests["kernel"] == kernel["image"]
             and guests["builder"]["daemon_image"] == runtime["neonvm-daemon"]["image"], "Guest Builder or kernel differs")
     artifacts["vm-kernel-normal"] = {"reference": published_reference(kernel["image"], registry, "vm-kernel-normal"),
@@ -157,12 +171,21 @@ def apply_dual_release(bundle, helm, control, git, input_manifest):
             and render["control_chart_schema_sha256"] == sha256((bundle/"control-plane-chart/neon-control-plane/values.schema.json").read_bytes()).hexdigest(),
             "Exact packaged Charts differ from the audited render")
     source = {"controlPlaneCommit": git(control, "rev-parse", "HEAD").decode().strip(), "auditedControlChartTree": render["control_chart_tree"]}
-    dep = proofs["control_build"]["qualified_dependency"]
-    require(dep["git_commit"] == proofs["materialBinding"]["as_commit"] and dep["version"].endswith("-"+dep["git_commit"][:12])
-            and dep["sum"].startswith("h1:") and not any(dep["program_links_grant_client"].values()),
-            "Actual control-plane module differs from the qualified Guest SDK")
-    source["controlPlaneSDK"] = {k: dep[k] for k in ("module", "version", "sum", "git_commit")}
-    api, web = integrated_image_references(git, control, source, {**proofs, "binder": {"registry": registry}}, originals)
+    if "control_sdk" in proofs:
+        from standard_control_relay_release import relay_images
+        require(git(helm,"rev-parse","HEAD:charts/neon-control-plane").decode().strip()==source["auditedControlChartTree"]
+                and render["control_commit"]==source["controlPlaneCommit"]
+                and {r["mode"]:r.get("console_tls") for r in render["rendered_modes"]}=={"default":False,"nodeport":True},
+                "Control Chart mirror or audited original render differs")
+        public_cp,source["controlPlaneSDK"]=relay_images(git,control,source,proofs,originals,registry)
+    else:
+        dep = proofs["control_build"]["qualified_dependency"]
+        require(dep["git_commit"] == proofs["materialBinding"]["as_commit"] and dep["version"].endswith("-"+dep["git_commit"][:12])
+                and dep["sum"].startswith("h1:") and not any(dep["program_links_grant_client"].values()),
+                "Actual control-plane module differs from the qualified Guest SDK")
+        source["controlPlaneSDK"] = {k: dep[k] for k in ("module", "version", "sum", "git_commit")}
+        api, web = integrated_image_references(git, control, source, {**proofs, "binder": {"registry": registry}}, originals)
+        public_cp = {"apiWorker": published_reference(api, registry, "dsga403-control-api"), "web": published_reference(web, registry, "dsga403-control-web")}
     changes = {"runtime-catalog-template.json": catalog}
     for chart, fields in CLUSTER_IMAGES.items():
         name = f"values/{chart}.json"
@@ -172,9 +195,12 @@ def apply_dual_release(bundle, helm, control, git, input_manifest):
             values["images"][field] = assets[role]["reference"]
         changes[name] = values
     control_values, _ = document(profile/"values/control.json")
-    public_cp = {"apiWorker": published_reference(api, registry, "dsga403-control-api"), "web": published_reference(web, registry, "dsga403-control-web")}
     control_values["api"]["image"]["reference"] = public_cp["apiWorker"]
     control_values["web"]["image"]["reference"] = public_cp["web"]
+    if "managedAuth" in public_cp:
+        control_values["managedAuth"]["runtimeImage"] = public_cp["managedAuth"]
+        control_values["dataAPI"]["gatewayImage"] = public_cp["dataGateway"]
+        control_values["dataAPI"]["postgrestImage"] = public_cp["postgrest"]
     changes["values/control.json"] = control_values
     provenance, _ = document(profile/"image-provenance.json")
     provenance["images"].update(assets)
@@ -187,4 +213,5 @@ def apply_dual_release(bundle, helm, control, git, input_manifest):
         hashes["profiles/standard-site/"+name] = sha256(raw).hexdigest()
     return {"manifestSHA256": manifest_sha, "evidenceSHA256": sums, "source": source, "workloadImages": public_cp,
             "assets": assets, "profileSHA256": hashes, "ordinaryTemplateSHA256": sums["normalTemplate"],
-            "siteCatalogSHA256": sums["site"], "originalOwnerAgentCommit": assets["autoscaler-agent"]["sourceCommit"]}
+            "siteCatalogSHA256": sums["site"], "originalOwnerAgentCommit": proofs["agent"]["autoscaler-agent"]["source_commit"],
+            **({"currentOwnerAgentCommit":assets["autoscaler-agent"]["sourceCommit"]} if "agentSuccessor" in proofs else {})}

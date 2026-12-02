@@ -67,7 +67,7 @@ def foundation_bindings(root, site, release_lock, identity, held_name, helm_read
     scopes = {'neonvm': {'controller': 'dsga403-controller', 'runner': 'neonvm-runner'},
               'autoscaler': {'agent': 'autoscaler-agent', 'scheduler': 'dsga403-scheduler'}}
     _, product = release_scope(release_lock)
-    hashes, held, archive = {}, None, None
+    hashes, archives, held = {}, {}, None
     project = site['toolsImage'].rsplit('/', 1)[0] + '/'
     for role, assets in scopes.items():
         raw = (root / (role + '.private.json')).read_bytes()
@@ -77,9 +77,8 @@ def foundation_bindings(root, site, release_lock, identity, held_name, helm_read
         require(proof['status'] == 'verified' and proof['release'] == cfg['release']
                 and proof['clusterUID'] == identity['clusterUID'] and history['status'] == 'deployed'
                 and proof['from'] + 1 == proof['to'] == int(history['revision']), 'Foundation revision is unconfirmed')
-        require(re.fullmatch('[0-9a-f]{64}', proof['packageSHA256']) and archive in (None, proof['packageSHA256']),
-                'Foundation package identities disagree')
-        archive = proof['packageSHA256']
+        require(re.fullmatch('[0-9a-f]{64}', proof['packageSHA256']), 'Foundation package identity is not pinned')
+        archives[role]=proof['packageSHA256']
         pins = {}
         for field, asset in assets.items():
             ref = product['assets'][asset]['reference']
@@ -108,7 +107,9 @@ def foundation_bindings(root, site, release_lock, identity, held_name, helm_read
                 and not obj['metadata'].get('deletionTimestamp')
                 and refs == ([{'name':'NEON_DSGA_RUNTIME_CATALOG','valueFrom':{'secretKeyRef':current}}] if current else []),
                 'Original API or Worker Catalog consumer changed')
-    return {'files':hashes,'archiveSHA256':archive,'held':held}
+    if len(set(archives.values())) == 1:
+        return {'files':hashes,'archiveSHA256':next(iter(archives.values())),'held':held}
+    return {'files':hashes,'archivesSHA256':archives,'held':held}
 
 
 def installed_images(values):

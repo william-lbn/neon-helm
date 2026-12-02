@@ -294,6 +294,14 @@ class Transaction(unittest.TestCase):
             (self.directory / (r + '.private.json')).write_bytes(raw(proof))
         result = foundation_bindings(self.directory, config, lock, ident, 'old', h, dep)
         self.assertEqual(result['held'], held)
+        proof['packageSHA256'] = 'c'*64
+        (self.directory / 'autoscaler.private.json').write_bytes(raw(proof))
+        mixed = foundation_bindings(self.directory, config, lock, ident, 'old', h, dep)
+        self.assertEqual(mixed['archivesSHA256'],{'neonvm':'f'*64,'autoscaler':'c'*64})
+        bad_lock=copy.deepcopy(lock)
+        bad_lock['dualFlavorRelease']['assets']['autoscaler-agent']['reference']=img('different','registry.invalid/neon/')
+        with self.assertRaisesRegex(ValueError,'image pins'):
+            foundation_bindings(self.directory, config, bad_lock, ident, 'old', h, dep)
         with self.assertRaisesRegex(ValueError, 'consumer'):
             foundation_bindings(self.directory, config, lock, ident, 'old', h, dep, 'new')
         proof['status'] = 'submitted'

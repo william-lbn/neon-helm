@@ -112,7 +112,6 @@ class Site:
    if (public['enabled'],public['type'],public.get('nodePort'),api['publicProxyHost'],api['publicProxyPort'],api['pgTLSMode']) != (external,sql['type'],sql.get('nodePort'),sql.get('host',''),sql.get('nodePort',proxy['port']),'verify-full'):
     raise RuntimeError('SQL Service、控制面连接信息、TLS 模式与原站点输入不一致')
    if external:require_sql_node_port_free(sql['nodePort'],self.kube('get','services','-A')['items'])
-  preflight_entries(self)
   refs=set();storageClasses=set()
   def collect(value):
    if isinstance(value,dict):
@@ -123,6 +122,7 @@ class Site:
     for item in value:collect(item)
    elif isinstance(value,str) and '@sha256:' in value:refs.add(value)
   collect(self.values);catalog=json.loads((self.base/self.config['catalogTemplate']).read_text());collect(catalog);refs,deferred=preflight_image_references(self.config,self.values,catalog);self.report['nonSiteValueReferencesDeferredToRender']=deferred;self.checkImages(refs)
+  preflight_entries(self)
   for storageClass in storageClasses:
    if not self.get('storageclass',storageClass):raise RuntimeError('声明的存储类不存在；尚未创建产品资源')
   existing=json.loads(self.command(self.helm,'list','-A','-o','json'))

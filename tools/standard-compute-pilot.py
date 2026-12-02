@@ -24,6 +24,24 @@ def one(rows, message):
     return rows[0]
 
 
+def fixed_vm_schema(crd):
+    """Read the API server's ability to preserve the fixed-CPU birth contract."""
+    require(crd.get('metadata',{}).get('name')=='virtualmachines.vm.neon.tech' and
+            not crd['metadata'].get('deletionTimestamp') and
+            any(c.get('type')=='Established' and c.get('status')=='True' for c in crd.get('status',{}).get('conditions',[])),
+            'An established VirtualMachine CRD is required')
+    version=one([v for v in crd.get('spec',{}).get('versions',[]) if v.get('name')=='v1' and v.get('served') and v.get('storage')],
+                'The fixed CPU VM API must serve and store v1')
+    root=version.get('schema',{}).get('openAPIV3Schema',{}).get('properties',{}).get('spec',{}).get('properties',{})
+    bootstrap=root.get('dsgaBootstrap',{})
+    field=bootstrap.get('properties',{}).get('runtimeContractVersion',{})
+    require(field.get('type')=='integer' and field.get('minimum',1)<=1<=field.get('maximum',1),
+            'The live VM API would drop or reject runtimeContractVersion=1')
+    frozen='has(self.runtimeContractVersion)==has(oldSelf.runtimeContractVersion)&&(!has(self.runtimeContractVersion)||self.runtimeContractVersion==oldSelf.runtimeContractVersion)'
+    require(any(''.join(v.get('rule','').split())==frozen for v in bootstrap.get('x-kubernetes-validations',[])),
+            'The live VM API must retain the original fixed CPU contract across updates')
+
+
 def snapshot(config,install,kube,helm):
     require(install['status']=='installed' and install['site']==config['name'],'Original installation receipt required')
     ns=config['namespaces']['workload']
@@ -134,6 +152,7 @@ def main():
     state,base=snapshot(config,install,kube,helm)
     artifact=state
     if args.action=='prepare':
+        fixed_vm_schema(kube('get','customresourcedefinition','virtualmachines.vm.neon.tech'))
         require(args.request is not None and args.material is not None and args.package is not None,'Private request, release and pilot material required')
         request,_=document(args.request)
         material,_=document(args.material,request['pilotMaterialSHA256'])

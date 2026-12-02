@@ -1,0 +1,15 @@
+{
+  "apiVersion": "neon-control-release-source/v1",
+  "parentArchiveSHA256": "1086dd6cc914f5b82869d589d5a95681320ac370c9be61b46970306b9788f58d",
+  "parentHelm": "ea7b1d9aa643621c12d2a9606d1943a6dd426ab8",
+  "control": "b55e6fda6a57bd9887ee721a6710ebbe052ccabc",
+  "api": "8c60e695f8b55d57bc755482c8cca1c11b08abe5",
+  "web": "09cdb8bd07f9880c42ced4e0bf3d7f151ebcf38a",
+  "sdk": "60d690928355ffbb2c06629dc73ffe23450bce9e",
+  "pilot": "d7d6ce1b1bbddada03ac0789f701dbe76ea0cfdc",
+  "workloadImages": {
+    "apiWorker": "registry.invalid/neon/dsga403-control-api@sha256:3ed8e0de8d61d6a397c759308d3c21cf87f813059c33b10bfd30055a1e37ec0a",
+    "web": "registry.invalid/neon/dsga403-control-web@sha256:a2702a61877799aa6ce0c8cb489656b825c94f8e1f5a7f3446f092d1110d0630",
+    "pilot": "registry.invalid/neon/dsga403-control-compute-pilot@sha256:a9a3b25a444b2935ec356637813fdebb217f1084830008a87d2ef73a3acdd553"
+  }
+}

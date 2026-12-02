@@ -51,10 +51,13 @@ def unpack(archive,dst):
     return root
 
 
-def export_changes(repo,start,root):
+def export_changes(repo,start,root,managed_profiles=()):
     allowed=('charts/','tools/','docs/standard/')
     paths=git(repo,'diff','--no-renames','--name-status','-z',start,'HEAD','--','charts','tools','docs/standard','profiles/standard-site','locks/pg17-helm-crd-source.json').decode().rstrip('\0').split('\0')
     for status,name in zip(paths[::2],paths[1::2],strict=True):
+        if name in managed_profiles:
+            require(status in ('A','M') and name.startswith('profiles/standard-site/'),'Invalid maintained profile delta')
+            continue
         require(status in ('A','M') and (name.startswith(allowed) or name=='locks/pg17-helm-crd-source.json'),'Successor alters an unrelated or removed material')
         dst=root/name;dst.parent.mkdir(exist_ok=True,parents=True)
         dst.write_bytes(git(repo,'show','HEAD:'+name))

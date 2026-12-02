@@ -22,8 +22,18 @@ def host_bootstrap_row(node,binding,profile,system_bytes):
  # 原身份和预算策略是批准边界；本轮 RV 由实际 Scheduler 在启动时获取并 CAS。
  # 不把 Node 心跳或标签产生的版本推进误当成另一台 Host，也不刷新预算边界。
  if node['metadata']['name']!=binding['node_name'] or node['metadata']['uid']!=binding['node_uid']:raise RuntimeError('原 Host 身份变化')
- profile=copy.deepcopy(profile);profile_hash=digest(json.dumps({k:profile[k] for k in ('id','scheduler_name','vm_overhead_bytes','pod_overhead_bytes')},separators=(',',':')).encode())
- return {'binding':copy.deepcopy(binding),'profile':profile,'system_bytes':system_bytes,'initialize_mode':'kubernetes-current-snapshot-v1','kubernetes_budget':{'protocol_version':1,'scope':'kubernetes-node-memory-budget-v1','node_name':binding['node_name'],'node_uid':binding['node_uid'],'capacity_bytes':str(quantity(node['status']['capacity']['memory'])),'allocatable_bytes':str(quantity(node['status']['allocatable']['memory'])),'system_reservation_bytes':system_bytes,'profile_sha256':profile_hash}}
+ profile=copy.deepcopy(profile)
+ policy={'protocol_version':1,'scope':'kubernetes-node-memory-budget-v1','node_name':binding['node_name'],'node_uid':binding['node_uid'],'capacity_bytes':str(quantity(node['status']['capacity']['memory'])),'allocatable_bytes':str(quantity(node['status']['allocatable']['memory'])),'system_reservation_bytes':system_bytes}
+ fields=('id','scheduler_name','vm_overhead_bytes','pod_overhead_bytes')
+ if 'cpu_accounting_version' in profile or 'system_cpu_millicores' in profile:
+  from standard_compute_candidate import node_millicores
+  if profile.get('cpu_accounting_version')!=1 or not re.fullmatch('[1-9][0-9]*',str(profile.get('system_cpu_millicores',''))):raise ValueError('Explicit Host CPU reserve required')
+  capacity=node_millicores(node['status']['capacity']['cpu']);allocatable=node_millicores(node['status']['allocatable']['cpu'])
+  if not int(profile['system_cpu_millicores'])<allocatable<=capacity:raise ValueError('Original Node cannot cover explicit CPU reserve')
+  fields=('cpu_accounting_version','system_cpu_millicores')+fields
+  policy.update(protocol_version=2,capacity_cpu_millicores=str(capacity),allocatable_cpu_millicores=str(allocatable))
+ policy['profile_sha256']=digest(json.dumps({k:profile[k] for k in fields},separators=(',',':')).encode())
+ return {'binding':copy.deepcopy(binding),'profile':profile,'system_bytes':system_bytes,'initialize_mode':'kubernetes-current-snapshot-v1','kubernetes_budget':policy}
 
 class Site:
  def __init__(self,args):
@@ -45,7 +55,9 @@ class Site:
    if len(ns)>63 or not re.fullmatch('[a-z0-9]([-a-z0-9]*[a-z0-9])?',ns):raise RuntimeError('Explicit DNS namespace required')
   self.object_tls=object_tls_mode(self.config)
   self.values={id:json.loads((self.base/e['values']).read_text()) for id,e in self.entries.items()};self.wireNamespaces();self.checkContract();self.save()
- def checkContract(self):self.contract.check(self.kube('get','namespace','kube-system')['metadata']['uid'])
+ def checkContract(self):
+  uid=self.kube('get','namespace','kube-system')['metadata']['uid'];self.contract.check(uid)
+  if 'computeQualification' in self.config and self.config['computeQualification']['clusterUID']!=uid:raise RuntimeError('Qualification input belongs to another dedicated cluster')
  def wireNamespaces(self):
   # 系统组件的发行命名空间是协议输入；产品/平台命名空间可以按站点改变。
   if self.ns['agent']!='kube-system' or self.ns['vmSystem']!='neonvm-system':raise RuntimeError('This chart release declares kube-system/neonvm-system for system components')
@@ -98,6 +110,11 @@ class Site:
  def preflight(self):
   version=self.kube('version')['serverVersion'];minor=re.sub('[^0-9]','',version['minor'])
   if version['major']!='1' or minor!=self.config['kubernetesMinor']:raise RuntimeError('实际 Kubernetes 版本与显式站点及发行资格不一致，尚未创建产品资源')
+  if 'computeQualification' in self.config:
+   for ns in (self.ns['workload'],self.ns['platform']):
+    existing=self.get('namespace',ns)
+    if existing and not any(r['kind']=='Namespace' and r['name']==ns and r['uid']==existing['metadata']['uid'] for r in self.report['createdResources']):
+     raise RuntimeError('A dedicated qualification site must create its own workload and platform namespaces')
   if 'consolePublicOrigin' in self.config:
    control=self.values['control']
    identity=console_identity(self.config['consolePublicOrigin'],control['service'],self.config['name'])
@@ -273,7 +290,11 @@ class Site:
    for n in self.kube('get','nodes')['items']:
     m=n['metadata'];raw=m.get('annotations',{}).get('internal.autoscaling.neon.tech/dsga-host-ledger-v1')
     if m['name'] in expected and m['uid']==expected[m['name']] and raw:seen[m['name']]=json.loads(raw)
-   if len(seen)==len(expected):self.private('initial-host-ledgers.private.json',seen);return
+   if len(seen)==len(expected):
+    profile=self.config['hostPolicy']['profile']
+    if profile.get('cpu_accounting_version')==1 and any(model.get('protocol_version')!=11 or model.get('profile')!=profile for model in seen.values()):
+     raise RuntimeError('Original Host v11 and its explicit CPU reserve must be established before enabling the Catalog')
+    self.private('initial-host-ledgers.private.json',seen);return
    time.sleep(3)
   raise RuntimeError('原 Host 首次建账未确认；保留原身份、预算策略与操作收据，只读核实后接续')
  def wireStorage(self):

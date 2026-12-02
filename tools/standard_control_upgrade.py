@@ -134,8 +134,21 @@ def validate_catalog(lock, original_raw, candidate_raw, uid_for, transition=None
     require(selected.get('protocol_version') == 3, 'Expected runtime Catalog v3')
     if key == 'c1Release':
         return
-    require(sha256(candidate_raw).hexdigest() == release.get('siteCatalogSHA256'),
-            'Dual release requires the exact site-bound four-flavor Catalog bytes')
+    has_extra = any(r['creation']['flavor_id'] not in ('standard','guest-hugetlb') for r in selected['releases'])
+    if has_extra:
+        from standard_compute_profiles import pool_binding,validate_additions
+        require('qualifiedComputeProfiles' in lock,
+                'Additional compute profiles require a qualified package and an established four-row Catalog')
+        validate_additions(pool_binding(lock),json.loads(original_raw),selected)
+        if transition:
+            previous = json.loads(original_raw)
+            require(transition['bytesSHA256'] == sha256(original_raw).hexdigest()
+                    and transition['canonicalSHA256'] == sha256(canonical(previous)).hexdigest()
+                    and transition['count'] == len(previous['releases']), 'Foundation held another original Catalog')
+    else:
+        require(sha256(candidate_raw).hexdigest() == release.get('siteCatalogSHA256')
+                and all(r['creation']['flavor_id'] in ('standard','guest-hugetlb') for r in json.loads(original_raw)['releases']),
+                'Dual release requires the exact site-bound four-flavor Catalog bytes')
     def rows(catalog):
         result = {}
         for row in catalog['releases']:
@@ -146,12 +159,12 @@ def validate_catalog(lock, original_raw, candidate_raw, uid_for, transition=None
         return result
     original = json.loads(original_raw)
     held, wanted = rows(original), rows(selected)
-    require(set(wanted) == {(major, flavor) for major in (17, 18) for flavor in ('standard', 'guest-hugetlb')},
+    require(has_extra or set(wanted) == {(major, flavor) for major in (17, 18) for flavor in ('standard', 'guest-hugetlb')},
             'Expected four runtime flavors')
     verified = {}
     material_fields = (('image',), ('vm','kernel_image'), ('vm','runner_image'),
                        ('vm','generic_guest','supply','qualifier_image'), ('vm','generic_guest','policy_templates','templates'))
-    if transition:
+    if transition and not has_extra:
         ordinary = dict(selected, releases=[r for r in selected['releases'] if r['creation']['flavor_id']=='standard'])
         require(transition['bytesSHA256'] == sha256(original_raw).hexdigest()
                 and transition['canonicalSHA256'] == sha256(canonical(original)).hexdigest()

@@ -523,6 +523,10 @@
                   "profile": {
                     "type": "object",
                     "additionalProperties": false,
+                    "dependencies": {
+                      "cpu_accounting_version": ["system_cpu_millicores"],
+                      "system_cpu_millicores": ["cpu_accounting_version"]
+                    },
                     "required": [
                       "id",
                       "scheduler_name",
@@ -530,6 +534,8 @@
                       "pod_overhead_bytes"
                     ],
                     "properties": {
+                      "cpu_accounting_version": {"const": 1},
+                      "system_cpu_millicores": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
                       "id": {
                         "type": "string",
                         "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
@@ -573,8 +579,10 @@
                     ],
                     "properties": {
                       "protocol_version": {
-                        "const": 1
+                        "enum": [1, 2]
                       },
+                      "capacity_cpu_millicores": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+                      "allocatable_cpu_millicores": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
                       "scope": {
                         "const": "kubernetes-node-memory-budget-v1"
                       },
@@ -618,6 +626,11 @@
                   }
                 },
                 "allOf": [
+                  {
+                    "if": {"properties": {"profile": {"required": ["cpu_accounting_version"]}}},
+                    "then": {"required": ["kubernetes_budget"], "properties": {"kubernetes_budget": {"required": ["capacity_cpu_millicores", "allocatable_cpu_millicores"], "properties": {"protocol_version": {"const": 2}}}}},
+                    "else": {"properties": {"kubernetes_budget": {"properties": {"protocol_version": {"const": 1}}, "not": {"anyOf": [{"required": ["capacity_cpu_millicores"]}, {"required": ["allocatable_cpu_millicores"]}]}}}}
+                  },
                   {
                     "if": {
                       "required": [

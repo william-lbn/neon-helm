@@ -761,6 +761,9 @@ COMMIT;
             self.console_binding(values)
         candidate = safe_path(catalog_file).read_bytes() if catalog_file is not None else held
         require(digest(candidate) == self.catalog['sha256'], 'Reviewed private Catalog input differs')
+        if self.scope=='catalog-only' and any(r['creation']['flavor_id'] not in ('standard','guest-hugetlb') for r in json.loads(candidate)['releases']):
+            wanted_images=site_images(self.source,self.config['registry'],self.config['toolsImage'])
+            require(all(self.images[k]==wanted_images[k] for k in ('api','worker')), 'Qualified shapes require the verified CP image')
         validate_catalog(self.source, held, candidate, self.uid_for, self.foundations(old))
         args = [
             self.helm,

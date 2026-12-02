@@ -88,6 +88,9 @@ def preview(package, state, out, catalog_file=None, installed_package=None, foun
         current_secret = values['dsga']['runtimeCatalogSecret']
         next_secret, next_hash = current_secret, original['catalogSHA256']
         candidate = safe_path(catalog_file).read_bytes() if catalog_file is not None else held_catalog
+        if kind=='catalog-only' and any(r['creation']['flavor_id'] not in ('standard','guest-hugetlb') for r in json.loads(candidate)['releases']):
+            wanted_images=site_images(source,config['registry'],config['toolsImage'])
+            require(all(images[k]==wanted_images[k] for k in ('api','worker')),'Qualified shapes require the original verified CP image')
         def uid_for(kind, ns, name):
             return run(kube + ['-n', ns, 'get', kind, name, '-o', 'jsonpath={.metadata.uid}']).decode()
         foundation=None

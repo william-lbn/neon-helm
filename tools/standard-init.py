@@ -11,9 +11,10 @@ from standard_console import console_identity
 from standard_branch_relay import configure_branch_services
 from standard_object_tls import bind_values as bind_object_tls,object_tls_mode
 from standard_object_entries import configure_control, entries_for_site
+from standard_compute_profiles import select_profiles
 
 
-def generate(settings, output, profile=None):
+def generate(settings, output, profile=None, qualification=None):
     os.umask(0o077)
     profile = pathlib.Path(profile or pathlib.Path(__file__).resolve().parents[1] / 'profiles/standard-site')
     required = ('name', 'region', 'objectStoreRegion', 'kubernetesMinor', 'kubeconfig', 'registry', 'registryAccess', 'storageClass', 'storageRoots', 'clusterDomain', 'workloadNamespace', 'platformNamespace', 'computeNodeSelector', 'systemBytes', 'allowLabHTTPObjectStorage')
@@ -70,6 +71,11 @@ def generate(settings, output, profile=None):
     config['computeNodeSelector'] = settings['computeNodeSelector']
     config['kubernetesMinor'] = str(settings['kubernetesMinor'])
     config['hostPolicy']['systemBytes'] = str(settings['systemBytes'])
+    if qualification is not None or settings.get('computeProfiles') or 'systemCPUMillicores' in settings:
+        reserve=settings.get('systemCPUMillicores')
+        if type(reserve) is not int or not 0<reserve<2**63:
+            raise ValueError('Explicit in-allocatable system CPU reservation is required for fixed-CPU Hosts')
+        config['hostPolicy']['profile'].update(cpu_accounting_version=1, system_cpu_millicores=str(reserve))
     config['sqlService'] = sql
     if entries:
         config['objectEntrances'] = {role: {k: v for k, v in entry.items() if k != 'tlsSecret'}
@@ -97,10 +103,16 @@ def generate(settings, output, profile=None):
     public.pop('nodePort', None)
     if public['enabled']:
         public['nodePort'] = sql['nodePort']
+    template = json.loads((profile / config['catalogTemplate']).read_bytes())
+    template = select_profiles(profile, template, settings.get('computeProfiles', []))
+    if qualification is not None:
+        from standard_compute_candidate import qualification_catalog
+        template,config['computeQualification']=qualification_catalog(template,settings,qualification)
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     try:
         for file in [profile / config['catalogTemplate']] + [profile / entry['values'] for entry in config['releases'].values()]:
-            prepared = {'core.json':core_values,'control.json':control_values,'pageserver.json':pages_values}
+            prepared = {'core.json':core_values,'control.json':control_values,'pageserver.json':pages_values,
+                        config['catalogTemplate']:rewrite(template)}
             value = prepared[file.name] if file.name in prepared else rewrite(json.loads(file.read_text()))
             if file == profile / config['catalogTemplate']:
                 for release in value['releases']:
@@ -136,5 +148,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True)
     parser.add_argument('--out', required=True)
+    parser.add_argument('--qualification-input', type=pathlib.Path, help='Prepare unpublished candidates for a separate empty qualification cluster')
     args = parser.parse_args()
-    print(json.dumps({'status': 'generated', 'site': str(generate(json.loads(pathlib.Path(args.config).read_text()), args.out)), 'clusterChanged': False}, ensure_ascii=False))
+    qualification=None
+    if args.qualification_input:
+        from standard_release_profile import document
+        qualification,_=document(args.qualification_input)
+    print(json.dumps({'status': 'generated', 'site': str(generate(json.loads(pathlib.Path(args.config).read_text()), args.out, qualification=qualification)), 'clusterChanged': False}, ensure_ascii=False))

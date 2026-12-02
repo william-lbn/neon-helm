@@ -113,7 +113,8 @@
 {{- /* 显式 Host K8s 容量策略不是全 Host 内核物理认证；Guest 资格另行完整核验。 */ -}}
 {{- if hasKey $n "kubernetes_budget" -}}
 {{- $p := $n.kubernetes_budget -}}
-{{- if or (not $p) (ne (int $p.protocol_version) 1) (ne $p.scope "kubernetes-node-memory-budget-v1") (ne $p.node_name $name) (ne $p.node_uid $n.binding.node_uid) (ne $p.system_reservation_bytes $n.system_bytes) -}}
+{{- $cpu := hasKey $n.profile "cpu_accounting_version" -}}
+{{- if or (not $p) (ne (int $p.protocol_version) (ternary 2 1 $cpu)) (ne $p.scope "kubernetes-node-memory-budget-v1") (ne $p.node_name $name) (ne $p.node_uid $n.binding.node_uid) (ne $p.system_reservation_bytes $n.system_bytes) -}}
 {{- fail "DSGA Kubernetes budget must match the explicit original Node and system reservation" -}}
 {{- end -}}
 {{- range $bytes := list $p.capacity_bytes $p.allocatable_bytes $p.system_reservation_bytes -}}
@@ -121,6 +122,13 @@
 {{- end -}}
 {{- /* Profile 为 Go 固定 struct 字段顺序；不可对 map toJson 后改变摘要合同。 */ -}}
 {{- $profileRaw := printf "{\"id\":%s,\"scheduler_name\":%s,\"vm_overhead_bytes\":%s,\"pod_overhead_bytes\":%s}" (toJson $n.profile.id) (toJson $n.profile.scheduler_name) (toJson $n.profile.vm_overhead_bytes) (toJson $n.profile.pod_overhead_bytes) -}}
+{{- if $cpu -}}
+{{- range $m := list $p.capacity_cpu_millicores $p.allocatable_cpu_millicores $n.profile.system_cpu_millicores -}}
+{{- include "neon-autoscaler.dsga.decimal" (dict "value" $m "maximum" "9223372036854775807") -}}
+{{- end -}}
+{{- if or (ne (int $n.profile.cpu_accounting_version) 1) (gt (int64 $p.allocatable_cpu_millicores) (int64 $p.capacity_cpu_millicores)) (ge (int64 $n.profile.system_cpu_millicores) (int64 $p.allocatable_cpu_millicores)) -}}{{- fail "Host CPU reserve exceeds its original capacity" -}}{{- end -}}
+{{- $profileRaw = printf "{\"cpu_accounting_version\":1,\"system_cpu_millicores\":%s,%s" (toJson $n.profile.system_cpu_millicores) (trimPrefix "{" $profileRaw) -}}
+{{- end -}}
 {{- if ne $p.profile_sha256 (sha256sum $profileRaw) -}}{{- fail "DSGA Kubernetes budget must match the original Host profile SHA256" -}}{{- end -}}
 {{- /* Capacity/Allocatable 的实际 Node 漂移与防超卖算术由 AS 生产入口核验。 */ -}}
 {{- end -}}

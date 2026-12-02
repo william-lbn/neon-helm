@@ -53,3 +53,9 @@ class SharedPilot(unittest.TestCase):
             self.m.confirm_carriers(self.current,self.r,m,d)
             for k,v in [('source_parent','d'*40),('entrypoint',['/opt/neon-control/control-api']),('cmd',['serve']),('verified_descriptors',1)]:
                 with self.subTest(k=k),self.assertRaises(ValueError):self.m.confirm_carriers(self.current,self.r,dict(m,**{k:v}),d)
+            manifest=d/'standard-source-lock.json';lock=json.loads(manifest.read_bytes())
+            lock['dualFlavorRelease']['source']['controlPlaneTree']='5'*40;manifest.write_bytes(encode(lock))
+            identical=dict(m,source_parent='d'*40,source_tree='5'*40)
+            self.m.confirm_carriers(self.current,self.r,identical,d)
+            for tree in ('6'*40,None,'manifest'):
+                with self.subTest(tree=tree),self.assertRaises(ValueError):self.m.confirm_carriers(self.current,self.r,dict(identical,source_tree=tree),d)

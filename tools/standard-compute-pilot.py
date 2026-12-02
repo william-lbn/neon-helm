@@ -107,9 +107,11 @@ def values(current,base,request):
 def confirm_carriers(current,request,material,package):
     lock,_=document(package/'standard-source-lock.json')
     release=lock['dualFlavorRelease']
+    tree=release['source'].get('controlPlaneTree')
+    same_tree=isinstance(tree,str) and re.fullmatch('[a-f0-9]{40}',tree) and tree==material.get('source_tree')
     require(lock['controlPlaneCommit']==release['source']['controlPlaneCommit'] and
             current['image'].split('@')[-1]==release['workloadImages']['apiWorker'].split('@')[-1] and
-            lock['controlPlaneCommit'] in (material['source_commit'],material['source_parent']),
+            (lock['controlPlaneCommit'] in (material['source_commit'],material['source_parent']) or same_tree),
             'Running API and Worker must use the control source qualified for this command')
     path='/opt/neon-control/control-compute-pilot'
     require(material['status']=='PUBLISHED_VERIFIED' and material['image']==request['pilotImage'] and

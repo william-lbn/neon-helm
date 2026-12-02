@@ -1,0 +1,969 @@
+#!/usr/bin/env python3
+"""Apply one server-previewed control release and inspect its original transaction."""
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import tempfile
+import time
+
+import yaml
+
+from standard_contract import atomic_json, lock_state, private_state, safe_path, verify_images
+from standard_control_upgrade import (
+    candidate_values,
+    catalog_ref,
+    container_for,
+    control_changes,
+    manifest_digest,
+    objects,
+    require,
+    site_images,
+    validate_catalog,
+)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read(path):
+    return json.loads(safe_path(path).read_bytes())
+
+
+def run(args, payload=None, env=None, timeout=40, cwd=None):
+    proc = subprocess.run(args, input=payload, capture_output=True, env=env, timeout=timeout, cwd=cwd)
+    if proc.returncode:
+        raise RuntimeError(f'{Path(args[0]).name} exited {proc.returncode}')
+    return proc.stdout
+
+
+def obj_uid(obj):
+    return obj['metadata']['uid']
+
+
+def controller(obj, kind):
+    refs = [
+        r['uid']
+        for r in obj['metadata'].get('ownerReferences', [])
+        if r.get('controller') and r['kind'] == kind
+    ]
+    return refs[0] if len(refs) == 1 else None
+
+
+def ready_pods(deployment, rows):
+    uid = obj_uid(deployment)
+    replicas = deployment['spec']['replicas']
+    status = deployment['status']
+    require(
+        replicas > 0
+        and status.get('observedGeneration') == deployment['metadata']['generation']
+        and all(status.get(k) == replicas for k in ('readyReplicas', 'updatedReplicas', 'availableReplicas')),
+        'Deployment has not reached its requested generation and replicas',
+    )
+    owned = {obj_uid(r) for r in rows if r['kind'] == 'ReplicaSet' and controller(r, 'Deployment') == uid}
+    pods = [
+        r
+        for r in rows
+        if r['kind'] == 'Pod'
+        and not r['metadata'].get('deletionTimestamp')
+        and controller(r, 'ReplicaSet') in owned
+    ]
+    require(
+        len(pods) == replicas
+        and all(
+            p['status']['phase'] == 'Running'
+            and any(c['type'] == 'Ready' and c['status'] == 'True' for c in p['status'].get('conditions', []))
+            for p in pods
+        ),
+        'Missing original ready ReplicaSet-owned Pods',
+    )
+    return pods
+
+
+def check_workloads(changes, rows, field, catalog):
+    result = {}
+    for role, expected in changes['workloads'].items():
+        (deploy,) = [
+            r for r in rows if r['kind'] == 'Deployment' and r['metadata']['name'] == expected['name']
+        ]
+        cont = container_for(deploy, role)
+        image = expected[field]
+        require(
+            re.fullmatch(r'[^@\s]+@sha256:[a-f0-9]{64}', image) and cont['image'] == image,
+            'Deployment image drift',
+        )
+        if role == 'api':
+            require(
+                catalog_ref(cont) == {'name': catalog, 'key': 'catalog.json'},
+                'Live API Catalog reference drift',
+            )
+        for pod in ready_pods(deploy, rows):
+            (spec,) = [c for c in pod['spec']['containers'] if c['name'] == role]
+            (live,) = [c for c in pod['status']['containerStatuses'] if c['name'] == role]
+            actual = live['imageID'].removeprefix('docker-pullable://').rsplit('@', 1)[-1]
+            require(
+                spec['image'] == image and live['ready'] and actual == image.rsplit('@', 1)[1],
+                'Running Pod image manifest is unconfirmed',
+            )
+        result[role] = {'uid': obj_uid(deploy), 'manifest': image}
+    return result
+
+
+def migration_check(before, after, additions):
+    for versions in [before, after, additions]:
+        require(
+            isinstance(versions, list)
+            and all(type(v) is int and v > 0 for v in versions)
+            and versions == sorted(set(versions)),
+            'Expected ordered distinct native migration versions',
+        )
+    require(
+        not set(before).intersection(additions) and set(after) == set(before).union(additions),
+        'Observed metadata migration set differs from the reviewed forward change',
+    )
+
+
+def protected_names(manifest, ns):
+    names = set()
+    for (_, kind, namespace, name), obj in objects(manifest, ns).items():
+        if kind in ('Service', 'Secret', 'PersistentVolumeClaim'):
+            names.add((kind.lower(), namespace, name))
+
+        def visit(v):
+            if isinstance(v, list):
+                for item in v:
+                    visit(item)
+            if isinstance(v, dict):
+                for key, item in v.items():
+                    if key in ('secretKeyRef', 'secretRef') and isinstance(item, dict) and item.get('name'):
+                        names.add(('secret', namespace, item['name']))
+                    if key == 'secretName' and isinstance(item, str) and item:
+                        names.add(('secret', namespace, item))
+                    if key == 'imagePullSecrets':
+                        names.update(('secret', namespace, s['name']) for s in item)
+                    visit(item)
+
+        visit(obj.get('spec', {}))
+    return names
+
+
+def sql_env(connection):
+    # Ignore inherited libpq options, services, credentials and client startup files.
+    env = {k: v for k, v in os.environ.items() if not k.startswith('PG')}
+    ca, password = [safe_path(connection[k]) for k in ('caFile', 'passfile')]
+    require(
+        all(Path(connection[k]).is_absolute() for k in ('caFile', 'passfile'))
+        and ca.is_file()
+        and password.is_file()
+        and password.stat().st_uid == os.getuid()
+        and password.stat().st_mode & 0o077 == 0,
+        'Explicit private libpq password file and public CA required',
+    )
+    for key in ('host', 'database', 'user'):
+        require(
+            isinstance(connection[key], str) and connection[key] and '\x00' not in connection[key],
+            'Invalid SQL identity',
+        )
+    require(
+        '/' not in connection['host']
+        and ',' not in connection['host']
+        and type(connection['port']) is int
+        and 0 < connection['port'] < 65536,
+        'Expected one TCP SQL entry',
+    )
+    env.update(
+        PGHOST=connection['host'],
+        PGPORT=str(connection['port']),
+        PGDATABASE=connection['database'],
+        PGUSER=connection['user'],
+        PGSSLMODE='verify-full',
+        PGSSLROOTCERT=str(ca),
+        PGPASSFILE=str(password),
+        PGGSSENCMODE='disable',
+        PGCONNECT_TIMEOUT='5',
+        PGAPPNAME='neon-control-upgrade-readback',
+    )
+    if connection.get('hostaddr'):
+        import ipaddress
+
+        env['PGHOSTADDR'] = str(ipaddress.ip_address(connection['hostaddr']))
+    return env
+
+
+def original_sql(checks):
+    require(isinstance(checks, list) and checks, 'Original business SQL scope is empty')
+    result = {}
+    for c in checks:
+        endpoint = c['endpoint']
+        require(
+            re.fullmatch(r'ep_[A-Za-z0-9_-]+', endpoint) and endpoint not in result,
+            'Duplicate or invalid SQL endpoint',
+        )
+        require(
+            all(
+                isinstance(c[k], str) and re.fullmatch(r'[a-zA-Z_][a-zA-Z0-9_]{0,62}', c[k])
+                for k in ('schema', 'table')
+            ),
+            'Expected basic qualified SQL relation identifiers',
+        )
+        rows = c['expectedRows']
+        require(
+            type(rows) is int and 0 <= rows < 2**63 - 1 and type(c['recovery']) is bool,
+            'Invalid original dataset size or role',
+        )
+        env = sql_env(c)
+        env['PGOPTIONS'] = 'endpoint=' + endpoint
+        # Hash the fixed-length row digests in order; PostgreSQL may spill the sort to disk.
+        sql = f"""BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL statement_timeout='20s';
+SET LOCAL lock_timeout='2s';
+SELECT json_build_object('database',current_database(),'user',current_user,'version',current_setting('server_version_num')::int,
+ 'readOnly',current_setting('transaction_read_only'),'recovery',pg_is_in_recovery(),
+ 'tenant',current_setting('neon.tenant_id',true),'timeline',current_setting('neon.timeline_id',true));
+SELECT h FROM (SELECT encode(sha256(convert_to(to_jsonb(t)::text,'UTF8')),'hex') AS h
+ FROM "{c['schema']}"."{c['table']}" AS t LIMIT {rows+1}) observed ORDER BY h COLLATE "C";
+COMMIT;
+"""
+        with tempfile.TemporaryFile() as output:
+            proc = subprocess.run(
+                ['psql', '-XqAtw', '--set=ON_ERROR_STOP=1', '-f', '-'],
+                input=sql.encode(),
+                env=env,
+                stdout=output,
+                stderr=subprocess.DEVNULL,
+                timeout=55,
+            )
+            require(proc.returncode == 0, 'Original verify-full SQL probe failed')
+            output.seek(0)
+            row = json.loads(output.readline())
+            data_hash = hashlib.sha256()
+            count = 0
+            for line in output:
+                item = line.rstrip(b'\r\n')
+                require(re.fullmatch(rb'[0-9a-f]{64}', item), 'Invalid SQL row digest')
+                data_hash.update(item)
+                count += 1
+            row.update(rows=count, dataSHA256=data_hash.hexdigest())
+        require(
+            row['readOnly'] == 'on'
+            and row['database'] == c['database']
+            and row['user'] == c['user']
+            and row['recovery'] is c['recovery']
+            and row['rows'] == rows
+            and all(re.fullmatch(r'[0-9a-f]{32}', c[k]) and row[k] == c[k] for k in ('tenant', 'timeline'))
+            and re.fullmatch(r'[0-9a-f]{64}', row['dataSHA256']),
+            'Original tenant, branch, role or business rows differ',
+        )
+        if c.get('expectedDataSHA256') is not None:
+            require(
+                row['dataSHA256'] == c['expectedDataSHA256'], 'Business rows differ from original receipt'
+            )
+        result[endpoint] = {
+            'rows': rows,
+            'dataSHA256': row['dataSHA256'],
+            'identitySHA256': digest(
+                json.dumps(
+                    [row[k] for k in ('database', 'user', 'version', 'recovery', 'tenant', 'timeline')]
+                ).encode()
+            ),
+            'tls': 'verify-full',
+            'caSHA256': digest(safe_path(c['caFile']).read_bytes()),
+        }
+    return result
+
+
+class Site:
+    def __init__(self, package, site, preview_dir, contract_file):
+        self.package = safe_path(package)
+        self.site = private_state(site, readonly=True)
+        self.install = private_state(self.site / 'install', readonly=True)
+        config_file = safe_path(self.site / 'config/site.json')
+        self.config = read(config_file)
+        self.install_receipt = read(self.install / 'receipt.json')
+        require(
+            self.install_receipt['status'] == 'installed'
+            and self.install_receipt['site'] == self.config['name']
+            and self.install_receipt['inputSHA256'] == digest(config_file.read_bytes()),
+            'Original install receipt changed',
+        )
+        self.contract = read(contract_file)
+        self.preview_dir = private_state(preview_dir, readonly=True)
+        preview_file = safe_path(self.preview_dir / 'preview.json')
+        self.preview = p = read(preview_file)
+        self.binding = {
+            'previewSHA256': digest(preview_file.read_bytes()),
+            'contractSHA256': digest(safe_path(contract_file).read_bytes()),
+        }
+        require(
+            p['apiVersion'] == 'neon-control-upgrade-preview/v1'
+            and p['status'] == 'server-previewed'
+            and not p['clusterChanged']
+            and self.contract['previewSHA256'] == self.binding['previewSHA256'],
+            'Review and exact preview disagree',
+        )
+        self.original = o = p['original']
+        self.ns, self.name = o['namespace'], o['release']
+        control = self.config['releases']['control']
+        require(
+            self.ns == control['namespace']
+            and self.name == control['release']
+            and self.install_receipt['clusterUID'] == o['clusterUID']
+            and p['targetRevision'] == o['revision'] + 1,
+            'Wrong original release or revision',
+        )
+        self.values_file = safe_path(self.preview_dir / 'candidate-values.private.json')
+        require(
+            digest(self.values_file.read_bytes()) == p['candidateValuesSHA256'], 'Candidate values changed'
+        )
+        self.values = read(self.values_file)
+        self.catalog = p['candidateCatalog']
+        self.chart = self.package / 'control-plane-chart/neon-control-plane'
+        self.helm = str(self.package / 'bin/helm')
+        self.env = dict(os.environ, KUBECONFIG=str(safe_path(self.config['kubeconfig'])))
+        inventory = self.package / 'SHA256SUMS'
+        require(
+            digest(inventory.read_bytes()) == p['packageInventorySHA256'],
+            'Package digest differs from preview',
+        )
+        run(['sha256sum', '--check', '--strict', '--status', 'SHA256SUMS'], cwd=self.package, timeout=180)
+        source = read(self.package / 'standard-source-lock.json')
+        require(
+            all(source[k] == p[k] for k in ('helmCommit', 'controlPlaneCommit')), 'Candidate source changed'
+        )
+        self.source = source
+        self.images = site_images(source, self.config['registry'], self.config['toolsImage'])
+        self.op = safe_path(
+            self.site / 'control-upgrades' / f"{self.name}-r{o['revision']}-r{p['targetRevision']}"
+        )
+
+    def kube(self, *args, payload=None):
+        return json.loads(run(['kubectl', '--request-timeout=12s', '-n', self.ns, *args], payload, self.env))
+
+    def helm_read(self, *args):
+        return run([self.helm, *args, '-n', self.ns], env=self.env)
+
+    def snap(self):
+        o = self.original
+        for name, uid in [('kube-system', o['clusterUID']), (self.ns, o['namespaceUID'])]:
+            require(
+                obj_uid(self.kube('get', 'ns', name, '-o', 'json')) == uid, 'Namespace or cluster UID changed'
+            )
+        history = json.loads(self.helm_read('history', self.name, '-o', 'json'))[-1]
+        values = json.loads(self.helm_read('get', 'values', self.name, '-o', 'json'))
+        manifest = self.helm_read('get', 'manifest', self.name)
+        return history, values, manifest
+
+    def get_catalog(self, name):
+        return self.kube('get', 'secret', name, '-o', 'json')
+
+    def verify_original_catalog(self, state):
+        secret = self.get_catalog(state['originalCatalog'])
+        require(
+            obj_uid(secret) == self.original['catalogUID']
+            and secret['metadata']['resourceVersion'] == self.original['catalogResourceVersion']
+            and digest(base64.b64decode(secret['data']['catalog.json'], validate=True))
+            == self.original['catalogSHA256'],
+            'Original Catalog UID, resource version or bytes changed',
+        )
+        return base64.b64decode(secret['data']['catalog.json'], validate=True)
+
+    def uid_for(self, kind, ns, name):
+        require(
+            all(isinstance(v, str) and re.fullmatch(r'[a-z0-9][a-z0-9.-]*', v) for v in (ns, name)),
+            'Invalid protected Kubernetes name',
+        )
+        cmd = ['kubectl', '--request-timeout=10s']
+        if kind != 'node':
+            cmd += ['-n', ns]
+        return run(cmd + ['get', kind, name, '-o', 'jsonpath={.metadata.uid}'], env=self.env).decode()
+
+    def guarded_uids(self, resources):
+        require(
+            isinstance(resources, list) and resources,
+            'Protected original service and storage resources are required',
+        )
+        original = self.helm_read('get', 'manifest', self.name, '--revision', str(self.original['revision']))
+        require(
+            manifest_digest(original, self.ns) == self.original['manifestDigest'],
+            'Original revision manifest changed',
+        )
+        names = protected_names(original, self.ns)
+        expected = {}
+        for r in resources:
+            require(
+                r['kind']
+                in (
+                    'service',
+                    'secret',
+                    'persistentvolumeclaim',
+                    'statefulset',
+                    'deployment',
+                    'lease',
+                    'node',
+                )
+                and re.fullmatch(r'[a-z0-9][a-z0-9.-]*', r['name']),
+                'Unexpected protected object',
+            )
+            ns = r.get('namespace', self.ns)
+            key = (r['kind'], ns, r['name'])
+            require(key not in expected and r['uid'], 'Duplicate or empty protected identity')
+            names.add(key)
+            expected[key] = r['uid']
+        result = {}
+        for key in sorted(names):
+            uid = self.uid_for(*key)
+            require(uid and uid == expected.get(key, uid), 'Original protected object changed')
+            result['/'.join(key)] = uid
+        return result
+
+    def package_info(self, path):
+        raw = safe_path(path / 'standard-source-lock.json').read_bytes()
+        source = json.loads(raw)
+        return {
+            'helmCommit': source['helmCommit'],
+            'controlPlaneCommit': source['controlPlaneCommit'],
+            'sourceLockSHA256': digest(raw),
+            'inventorySHA256': digest(safe_path(path / 'SHA256SUMS').read_bytes()),
+        }
+
+    def packages(self):
+        rev = self.original['revision']
+        candidate = self.package_info(self.package)
+        previous = self.op.parent / f'{self.name}-r{rev-1}-r{rev}' / 'receipt.json'
+        if previous.exists():
+            prev = read(previous)
+            require(
+                prev['stage'] == 'maintenance-exit-recorded'
+                and prev['targetRevision'] == rev
+                and prev['verified']['manifestDigest'] == self.original['manifestDigest']
+                and prev['catalogs']['candidate']['uid'] == self.original['catalogUID']
+                and prev['original']['clusterUID'] == self.original['clusterUID']
+                and prev['original']['namespaceUID'] == self.original['namespaceUID']
+                and prev['original']['release'] == self.name,
+                'Previous control transaction is unresolved or belongs to another release',
+            )
+            original = prev['packages']['candidate']
+        else:
+            # Works for initial installs and for earlier native upgrades outside this journal.
+            p = safe_path(self.contract['originalPackage'])
+            run(['sha256sum', '--check', '--strict', '--status', 'SHA256SUMS'], cwd=p, timeout=180)
+            original = self.package_info(p)
+            if rev == 1:
+                files = self.install_receipt['inputSet']['files']
+                require(
+                    files['release/standard-source-lock.json'] == original['sourceLockSHA256']
+                    and files['release/SHA256SUMS'] == original['inventorySHA256'],
+                    'Original installation package differs',
+                )
+            hist, values, manifest = self.snap()
+            require(int(hist['revision']) == rev, 'Original Helm revision changed')
+            rendered = run(
+                [
+                    str(self.package / 'bin/helm'),
+                    'template',
+                    self.name,
+                    str(p / 'control-plane-chart/neon-control-plane'),
+                    '-n',
+                    self.ns,
+                    '--is-upgrade',
+                    '-f',
+                    '-',
+                ],
+                json.dumps(values).encode(),
+                self.env,
+                timeout=120,
+            )
+            require(
+                manifest_digest(rendered, self.ns)
+                == manifest_digest(manifest, self.ns)
+                == self.original['manifestDigest'],
+                'Original package Chart does not reproduce the live Helm release',
+            )
+            lock = read(p / 'standard-source-lock.json')
+            if 'c1Release' not in lock and 'dualFlavorRelease' not in lock:
+                # An initial standard-site package predates release profiles; its owned inputs still pin these images.
+                profile = read(p / 'profiles/standard-site/values/control.json')
+                lock = {
+                    'c1Release': {
+                        'workloadImages': {
+                            'apiWorker': profile['api']['image']['reference'],
+                            'web': profile['web']['image']['reference'],
+                        }
+                    }
+                }
+            pins = site_images(lock, self.config['registry'], self.config['toolsImage'])
+            require(
+                all(pins[k] == v['previous'] for k, v in self.preview['changes']['workloads'].items()),
+                'Original package image pins differ from the running release',
+            )
+        return {'original': original, 'candidate': candidate}
+
+    def metadata_read(self):
+        m = self.contract['metadata']
+        query = b"""BEGIN READ ONLY;
+SET LOCAL statement_timeout='5s';
+SELECT json_build_object('database',current_database(),'oid',(SELECT oid::text FROM pg_database WHERE datname=current_database()),
+ 'migrations',coalesce(json_agg(version ORDER BY version),'[]'::json)) FROM public.schema_migrations;
+COMMIT;
+"""
+        if m['mode'] == 'verify-full':
+            output = run(['psql', '-XqAtw', '--set=ON_ERROR_STOP=1', '-f', '-'], query, sql_env(m))
+        else:
+            require(m['mode'] == 'installed-postgres', 'Unknown metadata readback mode')
+            metadata = self.config['releases']['metadata']
+            ns = metadata['namespace']
+
+            def metadata_get(kind, *extra):
+                return json.loads(
+                    run(
+                        ['kubectl', '--request-timeout=12s', '-n', ns, 'get', kind, *extra, '-o', 'json'],
+                        env=self.env,
+                    )
+                )
+
+            rows = metadata_get('deployment,replicaset,pod')['items']
+            (dep,) = [
+                r
+                for r in rows
+                if r['kind'] == 'Deployment'
+                and r['metadata']['name'] == m['workload']
+                and obj_uid(r) == m['workloadUID']
+            ]
+            require(
+                dep['metadata']['annotations'].get('meta.helm.sh/release-name')
+                == self.config['releases']['metadata']['release'],
+                'Metadata Deployment does not belong to the installed metadata release',
+            )
+            (pod,) = ready_pods(dep, rows)
+            require(
+                any(
+                    v.get('persistentVolumeClaim', {}).get('claimName') == m['pvc']
+                    for v in pod['spec']['volumes']
+                )
+                and obj_uid(metadata_get('pvc', m['pvc'])) == m['pvcUID'],
+                'Metadata PVC provenance changed',
+            )
+            client = 'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -XqAtw --set=ON_ERROR_STOP=1 -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -'
+            output = run(
+                [
+                    'kubectl',
+                    '--request-timeout=10s',
+                    '-n',
+                    ns,
+                    'exec',
+                    '-i',
+                    pod['metadata']['name'],
+                    '-c',
+                    'postgres',
+                    '--',
+                    'sh',
+                    '-ec',
+                    client,
+                ],
+                query,
+                self.env,
+            )
+        row = json.loads(output)
+        require(
+            row['database'] == m['database'] and row['oid'] == str(m['databaseOID']),
+            'Original metadata DB identity changed',
+        )
+        return row['migrations']
+
+    def workloads(self, field, catalog):
+        return check_workloads(
+            self.preview['changes'],
+            self.kube('get', 'deployment,replicaset,pod', '-o', 'json')['items'],
+            field,
+            catalog,
+        )
+
+    def original_checks(self, catalog_file):
+        hist, values, manifest = self.snap()
+        o = self.original
+        p = self.preview
+        require(
+            hist['status'] == 'deployed'
+            and int(hist['revision']) == o['revision']
+            and hist['chart'] == o['chart']
+            and manifest_digest(manifest, self.ns) == o['manifestDigest'],
+            'Live release differs from original preview',
+        )
+        old = values['dsga']['runtimeCatalogSecret']
+        require(
+            candidate_values(values, self.images, self.catalog['name']) == self.values,
+            'Installed values changed since preview',
+        )
+        held = self.verify_original_catalog({'originalCatalog': old})
+        candidate = safe_path(catalog_file).read_bytes() if catalog_file is not None else held
+        require(digest(candidate) == self.catalog['sha256'], 'Reviewed private Catalog input differs')
+        validate_catalog(self.source, held, candidate, self.uid_for)
+        args = [
+            self.helm,
+            'upgrade',
+            self.name,
+            str(self.chart),
+            '-n',
+            self.ns,
+            '--reset-values',
+            '-f',
+            str(self.values_file),
+            '--dry-run=server',
+            '-o',
+            'json',
+        ]
+        fresh = json.loads(run(args, env=self.env, timeout=120))
+        require(
+            not fresh.get('hooks')
+            and not any(yaml.safe_load_all(self.helm_read('get', 'hooks', self.name)))
+            and fresh['name'] == self.name
+            and fresh['namespace'] == self.ns
+            and int(fresh['version']) == p['targetRevision']
+            and manifest_digest(fresh['manifest'], self.ns) == p['candidateManifestDigest'],
+            'Server dry-run no longer matches',
+        )
+        changes = control_changes(
+            manifest,
+            fresh['manifest'],
+            self.ns,
+            self.name,
+            o['chart'],
+            p['targetChart'],
+            self.images,
+            old,
+            self.catalog['name'],
+        )
+        require(changes == p['changes'], 'Reviewed workload changes differ')
+        return old
+
+    def next_catalog(self, state, secret):
+        require(
+            secret['metadata']['namespace'] == self.ns
+            and secret['metadata']['name'] == self.catalog['name']
+            and secret.get('immutable') is True
+            and secret['type'] == 'Opaque'
+            and secret['metadata']['annotations'].get('neon.tech/control-upgrade-operation') == state['id']
+            and set(secret['data']) == {'catalog.json'}
+            and digest(base64.b64decode(secret['data']['catalog.json'], validate=True))
+            == self.catalog['sha256']
+            and obj_uid(secret),
+            'Candidate Catalog identity or bytes differ',
+        )
+        if state.get('candidateCatalogUID'):
+            require(obj_uid(secret) == state['candidateCatalogUID'], 'Candidate Catalog was replaced')
+        return obj_uid(secret)
+
+    def catalog_payload(self, state, path):
+        require(path is not None, 'Changed Catalog requires its reviewed private input file')
+        raw = safe_path(path).read_bytes()
+        require(
+            digest(raw) == self.catalog['sha256']
+            and json.loads(raw)['protocol_version'] == 3
+            and self.catalog['name'] == 'neon-c1-runtime-' + digest(raw)[:24],
+            'Candidate Catalog does not match the reviewed input',
+        )
+        return json.dumps(
+            {
+                'apiVersion': 'v1',
+                'kind': 'Secret',
+                'type': 'Opaque',
+                'immutable': True,
+                'metadata': {
+                    'name': self.catalog['name'],
+                    'namespace': self.ns,
+                    'labels': {'neon.tech/site-bootstrap': self.config['name']},
+                    'annotations': {'neon.tech/control-upgrade-operation': state['id']},
+                },
+                'stringData': {'catalog.json': raw.decode()},
+            }
+        ).encode()
+
+    def persist(self, state, stage, **fields):
+        state.update(fields, stage=stage)
+        state.setdefault('events', []).append({'stage': stage, 'unix': time.time()})
+        atomic_json(self.op / 'receipt.json', state)
+
+    def window(self):
+        w = self.contract['maintenance']
+        require(
+            isinstance(w['reference'], str)
+            and w['reference']
+            and w['startUnix'] <= time.time() < w['endUnix'],
+            'Maintenance window is not active',
+        )
+        if self.contract['forwardMigrations']:
+            require(
+                isinstance(w.get('backupReference'), str) and w['backupReference'],
+                'Reviewed forward metadata migrations require an identified recovery point',
+            )
+
+    def verify_candidate(self, state, sealed=False):
+        p = self.preview
+        hist, values, manifest = self.snap()
+        require(
+            int(hist['revision']) == p['targetRevision']
+            and hist['status'] == 'deployed'
+            and hist['chart'] == p['targetChart']
+            and hist.get('description') == 'neon-control-upgrade ' + state['id'],
+            'Target revision belongs to a different operation or is incomplete',
+        )
+        require(
+            manifest_digest(manifest, self.ns) == p['candidateManifestDigest'] and values == self.values,
+            'Deployed manifest or complete Helm values differ',
+        )
+        self.verify_original_catalog(state)
+        if self.catalog['changed']:
+            self.next_catalog(state, self.get_catalog(self.catalog['name']))
+        require(
+            self.guarded_uids(self.contract['protectedResources']) == state['guardedUIDs'],
+            'Protected resource changed',
+        )
+        live = self.workloads('candidate', self.catalog['name'])
+        require(
+            {k: v['uid'] for k, v in live.items()} == state['deploymentUIDs'],
+            'Original Deployment UID changed',
+        )
+        migrations = self.metadata_read()
+        migration_check(state['originalMigrations'], migrations, self.contract['forwardMigrations'])
+        probes = state['verified']['sql'] if sealed else original_sql(self.contract['businessSQL'])
+        require(probes == state['originalSQL'], 'Original endpoint identity or business data changed')
+        # SQL may outlast a rollout sample. Close the receipt on the same deployed revision.
+        ending, _, _ = self.snap()
+        require(ending == hist, 'Release changed during business readback')
+        return {
+            'revision': p['targetRevision'],
+            'manifestDigest': p['candidateManifestDigest'],
+            'workloads': live,
+            'migrations': migrations,
+            'sql': probes,
+            'observedUnix': time.time(),
+            'valuesSHA256': p['candidateValuesSHA256'],
+        }
+
+    def inspect(self, state):
+        require(state['binding'] == self.binding, 'Another reviewed operation owns this revision')
+        hist, _, _ = self.snap()
+        report = {
+            'operation': state['id'],
+            'stage': state['stage'],
+            'observedRevision': int(hist['revision']),
+            'helmStatus': hist['status'],
+            'maintenanceExitReady': False,
+            'clusterChangedByInspect': False,
+        }
+        if state['stage'] == 'maintenance-exit-recorded':
+            report.update(verified=state['verified'], maintenanceExit=state['exit'])
+        elif (
+            int(hist['revision']) == self.preview['targetRevision']
+            and hist['status'] == 'deployed'
+            and state['stage'] in ('helm-submitted', 'helm-returned', 'verified-ready-to-exit')
+        ):
+            report.update(maintenanceExitReady=True, verified=self.verify_candidate(state))
+        else:
+            self.verify_original_catalog(state)
+        return report
+
+    def apply(self, catalog_file):
+        receipt = self.op / 'receipt.json'
+        if self.op.exists():
+            state = read(receipt)
+            require(state['binding'] == self.binding, 'An original transaction owns this revision')
+            if state['stage'] in (
+                'helm-submitted',
+                'helm-returned',
+                'verified-ready-to-exit',
+                'maintenance-exit-recorded',
+            ):
+                report = self.inspect(state)
+                if report['maintenanceExitReady'] and state['stage'] != 'verified-ready-to-exit':
+                    self.persist(state, 'verified-ready-to-exit', verified=report['verified'])
+                    report['stage'] = state['stage']
+                return report
+        else:
+            self.window()
+            old = self.original_checks(catalog_file)
+            packages = self.packages()
+            require(
+                set(verify_images(self.config, set(self.images.values()))) == set(self.images.values()),
+                'Unverified candidate registry image',
+            )
+            guarded = self.guarded_uids(self.contract['protectedResources'])
+            old_workloads = self.workloads('previous', old)
+            before = self.metadata_read()
+            additions = self.contract['forwardMigrations']
+            migration_check(before, sorted(set(before).union(additions)), additions)
+            probes = original_sql(self.contract['businessSQL'])
+            state = {
+                'apiVersion': 'neon-control-upgrade/v1',
+                'id': secrets.token_hex(16),
+                'binding': self.binding,
+                'original': self.original,
+                'originalCatalog': old,
+                'originalMigrations': before,
+                'guardedUIDs': guarded,
+                'packages': packages,
+                'previousRevision': self.original['revision'],
+                'targetRevision': self.preview['targetRevision'],
+                'catalogs': {
+                    'original': {
+                        'name': old,
+                        'uid': self.original['catalogUID'],
+                        'sha256': self.original['catalogSHA256'],
+                    },
+                    'candidate': {
+                        'name': self.catalog['name'],
+                        'uid': None if self.catalog['changed'] else self.original['catalogUID'],
+                        'sha256': self.catalog['sha256'],
+                    },
+                },
+                'deploymentUIDs': {k: v['uid'] for k, v in old_workloads.items()},
+                'originalSQL': probes,
+                'maintenance': self.contract['maintenance']['reference'],
+            }
+            if self.catalog['changed']:
+                payload = self.catalog_payload(state, catalog_file)
+                simulated = self.kube('create', '--dry-run=server', '-f', '-', '-o', 'json', payload=payload)
+                # Kubernetes may omit a UID in the dry-run object.
+                simulated['metadata']['uid'] = simulated['metadata'].get('uid') or 'simulation'
+                self.next_catalog(state, simulated)
+            self.op.mkdir(mode=0o700, parents=True, exist_ok=False)
+            self.persist(state, 'prepared')
+        self.window()
+        self.original_checks(catalog_file)
+        if self.catalog['changed']:
+            if state['stage'] == 'prepared':
+                payload = self.catalog_payload(state, catalog_file)
+                self.persist(state, 'catalog-submitted')
+                created = self.kube('create', '-f', '-', '-o', 'json', payload=payload)
+                uid = self.next_catalog(state, created)
+                state['catalogs']['candidate']['uid'] = uid
+                self.persist(state, 'catalog-ready', candidateCatalogUID=uid)
+            elif state['stage'] == 'catalog-submitted':
+                # Identity-bound readback recovers a lost create response. Missing or foreign Secret stops the operation.
+                uid = self.next_catalog(state, self.get_catalog(self.catalog['name']))
+                state['catalogs']['candidate']['uid'] = uid
+                self.persist(state, 'catalog-ready', candidateCatalogUID=uid)
+            else:
+                require(state['stage'] == 'catalog-ready', 'Unexpected phase before Helm')
+            self.next_catalog(state, self.get_catalog(self.catalog['name']))
+        else:
+            require(state['stage'] == 'prepared', 'Unexpected phase for unchanged Catalog')
+        self.original_checks(catalog_file)
+        require(
+            original_sql(self.contract['businessSQL']) == state['originalSQL'],
+            'Original business data changed before Helm',
+        )
+        require(
+            self.guarded_uids(self.contract['protectedResources']) == state['guardedUIDs']
+            and {k: v['uid'] for k, v in self.workloads('previous', state['originalCatalog']).items()}
+            == state['deploymentUIDs']
+            and self.metadata_read() == state['originalMigrations'],
+            'Original workload, storage or migration changed before Helm',
+        )
+        self.window()
+        args = [
+            self.helm,
+            'upgrade',
+            self.name,
+            str(self.chart),
+            '-n',
+            self.ns,
+            '--reset-values',
+            '-f',
+            str(self.values_file),
+            '--wait',
+            '--timeout',
+            '8m',
+            '--history-max',
+            '0',
+            '--description',
+            'neon-control-upgrade ' + state['id'],
+        ]
+        self.persist(state, 'helm-submitted')
+        with (self.op / 'helm.private.log').open('xb') as log:
+            rc = subprocess.run(
+                args, env=self.env, stdout=log, stderr=subprocess.STDOUT, timeout=540
+            ).returncode
+        self.persist(state, 'helm-returned', helmExit=rc)
+        report = self.inspect(state)
+        if report['maintenanceExitReady']:
+            self.persist(state, 'verified-ready-to-exit', verified=report['verified'])
+            report['stage'] = state['stage']
+        return report
+
+    def finish(self, state, path):
+        if state['stage'] == 'maintenance-exit-recorded':
+            require(
+                state['exit']['sha256'] == digest(safe_path(path).read_bytes()),
+                'Maintenance exit evidence changed',
+            )
+            return self.inspect(state)
+        require(
+            state['stage'] == 'verified-ready-to-exit',
+            'The deployed revision and original business data are not verified',
+        )
+        self.verify_candidate(state, sealed=True)
+        witness = read(path)
+        for k, v in {
+            'operation': state['id'],
+            'clusterUID': self.original['clusterUID'],
+            'namespaceUID': self.original['namespaceUID'],
+            'release': self.name,
+            'revision': self.preview['targetRevision'],
+            'maintenance': state['maintenance'],
+        }.items():
+            require(witness[k] == v, 'Maintenance release witness belongs to a different operation')
+        require(
+            witness['status'] == 'released'
+            and state['verified']['observedUnix'] <= witness['observedUnix'] <= time.time()
+            and isinstance(witness['reference'], str)
+            and witness['reference'],
+            'Invalid external maintenance release receipt',
+        )
+        self.persist(
+            state,
+            'maintenance-exit-recorded',
+            exit={
+                'sha256': digest(safe_path(path).read_bytes()),
+                'reference': witness['reference'],
+                'observedUnix': witness['observedUnix'],
+            },
+        )
+        return self.inspect(state)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('apply', 'inspect', 'finish'))
+    parser.add_argument('--site-operation', required=True, type=Path)
+    parser.add_argument('--package', type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument('--preview', required=True, type=Path)
+    parser.add_argument('--contract', required=True, type=Path)
+    parser.add_argument('--catalog-file', type=Path)
+    parser.add_argument('--exit-receipt', type=Path)
+    args = parser.parse_args()
+    os.umask(0o077)
+    site = Site(args.package, args.site_operation, args.preview, args.contract)
+    with lock_state(site.install, readonly=args.action == 'inspect'):
+        if args.action == 'apply':
+            result = site.apply(args.catalog_file)
+        else:
+            state = read(site.op / 'receipt.json')
+            require(state['binding'] == site.binding, 'Operation input identity changed')
+            if args.action == 'inspect':
+                result = site.inspect(state)
+            else:
+                result = site.finish(state, args.exit_receipt)
+    print(json.dumps(result, ensure_ascii=False))
+    if args.action == 'apply' and not (result['maintenanceExitReady'] or result.get('maintenanceExit')):
+        raise SystemExit(2)
+
+
+if __name__ == '__main__':
+    main()

@@ -168,3 +168,15 @@ Root 资源读取未确认时关闭准入仍是正确选择。已修复已结清
 在 Linux 的标准组包命令中使用 `--dual-release <发行凭据清单>`。清单绑定原普通页模板、两版可重定位的大页资产、现场的独立四条目目录、两版 PostgreSQL 磁盘，以及 API、Web、Owner Agent 和其余运行镜像。可分发包包含通用模板和凭据摘要。现场原目录留在该场地私有证据目录。
 
 `standard-up.sh` 按站点输入替换 registry、项目和区域，按原 Service、Secret、Host Lease 与 Node 发现结果绑定所有四条发行。PG17 和 PG18 默认均为 `standard`。请求 `guest-hugetlb` 才会选择对应的大页磁盘、Kernel、Runner 和资格作业。Daemon 制品由磁盘 Builder 消费。节点 Agent 使用独立的原授权续期修订，实际来源记录于包内 `standard-source-lock.json` 的 `dualFlavorRelease`。
+
+## 控制面原位升级预演
+
+已有安装升级控制面前，可在管理节点对目标包运行服务端预演。输入保留原安装目录、站点仓库和有效 Helm values。
+
+```sh
+python3 -B neon-standard/tools/standard-control-preview.py --site-operation "$original_site_operation" --out "$new_preview_dir"
+```
+
+回执包含原集群、命名空间、release 修订、API/Worker/Web 的实际目标镜像与资源差异。需要同时轮换运行目录时，提供 `--catalog-file` 和已验证过站点接线的候选文件。预演记录该文件摘要与目标 Secret 引用。运行时资格、业务数据保全、正式升级和升级后的 SQL 读回各自保存回执。
+
+正式执行、原 SQL 对账及维护退出见[控制面升级事务](控制面升级事务.zh-CN.md)。

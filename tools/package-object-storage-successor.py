@@ -71,6 +71,51 @@ def chart(repo,tree,destination):
         tf.extractall(destination,filter='data')
 
 
+def bind_agent(root,release,agent_input,originals,registry):
+    """Verify the next original Agent carrier, then change its two installation references."""
+    path=pathlib.Path(agent_input).resolve()
+    entry,_=document(path)
+    proof={}
+    for role in ('build','harbor','manifest','config','material'):
+        row=entry['proofs'][role];proof[role],raw=document(path.parent/row['path'],row['sha256']);originals['owner_r5_'+role]=raw
+    old=release['assets']['autoscaler-agent'];built=proof['build'];published=proof['harbor']['autoscaler-agent']
+    manifest=proof['manifest'];config=proof['config'];rev=built['source_commit'];carrier=old['reference'].split('@')[1]
+    digest='sha256:'+sha(originals['owner_r5_manifest']);cfg='sha256:'+sha(originals['owner_r5_config'])
+    material=proof['material']
+    require(built['status']=='PASS_REGISTERED_OWNER_IDLE_ROOT_READ_118' and
+            material['schema']=='neon-agent-helm-increment/v1' and material['from']==4 and material['to']==5 and
+            material['sourceCommit']==rev and material['sourceTree']==built['tree'] and material['sourceParent']==old['sourceCommit'] and
+            material['image']==published['image'] and material['originalImage']==built['prior_agent_manifest'] and
+            material['elfSHA256']==built['elf']['autoscaler-agent']['sha256'] and
+            all(material['files'][file]==sha(originals['owner_r5_'+name]) for name,file in
+                [('manifest','oci-manifest.json'),('config','oci-config.json'),('build','build.json'),('harbor','harbor.json')]) and
+            material['files']['prior-harbor.json']==built['prior_release_receipt_sha256']==release['evidenceSHA256']['agentSuccessor'] and
+            material['files']['prior-build.json']==release['evidenceSHA256']['agentSuccessorBuild'] and
+            built['source_parent']==old['sourceCommit']==built['runtime_base'] and built['prior_agent_manifest']==registry+'/neon/autoscaler-agent@'+carrier
+            and published['base_manifest']==carrier and published['source_commit']==rev and published['source_receipt_sha256']==sha(originals['owner_r5_build'])
+            and published['status']=='PUBLISHED_VERIFIED' and published['image']==registry+'/neon/autoscaler-agent@'+digest
+            and published['config']==cfg==manifest['config']['digest'] and config['os']=='linux' and config['architecture']=='amd64'
+            and len({d['digest'] for d in [manifest['config'],*manifest['layers']]})==published['verified_descriptors']
+            and built['elf']['autoscaler-agent']['sha256']==published['elf']['usr/bin/autoscaler-agent'],
+            'Original Owner Agent source, ELF, carrier, registry or descriptors differ')
+    if 'expectedCommit' in entry:require(rev==entry['expectedCommit'],'Owner Agent candidate differs')
+    require(len(rev)==40 and len(published['elf']['usr/bin/autoscaler-agent'])==64 and manifest['layers'],'Invalid Owner material')
+    pin='registry.invalid/neon/autoscaler-agent@'+digest
+    asset=dict(old,reference=pin,sourceCommit=rev,sourceParent=old['sourceCommit'],baseManifest=carrier,config=cfg,
+               elfSHA256=published['elf']['usr/bin/autoscaler-agent'])
+    prof=root/'profiles/standard-site'
+    for file in ('values/autoscaler.json','image-provenance.json'):
+        dest=prof/file;value,raw=document(dest)
+        require(sha(raw)==release['profileSHA256']['profiles/standard-site/'+file],'Original Agent profile changed')
+        if file.startswith('values/'):
+            require(value['images']['agent']==old['reference'],'Original Owner DaemonSet carrier differs');value['images']['agent']=pin
+        else:
+            require(value['images']['autoscaler-agent']==old,'Original Agent provenance differs');value['images']['autoscaler-agent']=asset
+        dest.write_bytes(encode(value));release['profileSHA256']['profiles/standard-site/'+file]=sha(dest.read_bytes())
+    release['assets']['autoscaler-agent']=asset;release['currentOwnerAgentCommit']=rev
+    return {'commit':rev,'base':old['sourceCommit'],'reference':pin}
+
+
 def package(args):
     bundle=pathlib.Path(args.out).resolve()
     bundle.mkdir(parents=True,exist_ok=False)
@@ -134,6 +179,7 @@ def package(args):
     require(original.count('  reference: ""')==1,'Unexpected independent Gateway image field')
     # Store deployment input beside the untouched source chart so its exact Git tree remains reproducible.
     (standalone.parent.parent/'storage-gateway-image.json').write_bytes(encode({'image':{'reference':pins['storageGateway']}}))
+    owner=bind_agent(root,release,args.agent_input,originals,registry) if args.agent_input else None
     evidence=root/'docs/standard/evidence/object-storage-tls';evidence.mkdir(parents=True,exist_ok=False)
     evidence_hashes={}
     for role,raw in originals.items():
@@ -142,6 +188,7 @@ def package(args):
     derived={'baseArchiveSHA256':args.base_sha256,'baseSourceLockSHA256':sha(old_lock),'baseReleaseManifestSHA256':parent_manifest,
              'source':{'helm':new_helm,'control':new_cp,'controlChartTree':ct,'storageGatewayChartTree':text(head,'rev-parse','HEAD:charts/storage-gateway')},
              'retainedImageSources':dict.fromkeys(retained,old_cp),'newImageSources':{'apiWorker':new_cp,'storageGateway':new_cp},'newImagePins':pins,'evidenceSHA256':evidence_hashes}
+    if owner:derived['ownerAgent']=owner
     descriptor=encode(derived);(evidence/'release.json').write_bytes(descriptor)
     release.update(manifestSHA256=sha(descriptor));release['evidenceSHA256'].update(evidence_hashes)
     release['workloadImages'].update(apiWorker=pins['api'],storageGateway=pins['storageGateway'])
@@ -159,10 +206,11 @@ def package(args):
     final=unpack(archive,bundle/'verify')
     require((final/'standard-source-lock.json').read_bytes()==lock_path.read_bytes(),'Reopened release source differs')
     result=dict(status='VERIFIED_B4_SUCCESSOR',archive=str(archive),sha256=sha(archive.read_bytes()),members=len(files)+1,
-                base=args.base_sha256,helm=new_helm,control=new_cp,images=release['workloadImages'],siteDeployed=False)
+                base=args.base_sha256,helm=new_helm,control=new_cp,images=release['workloadImages'],ownerAgent=owner,siteDeployed=False)
     (bundle/'receipt.json').write_bytes(encode(result));print(json.dumps(result))
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     for name in ('base','base-sha256','control','evidence','out'):parser.add_argument('--'+name,required=True)
+    parser.add_argument('--agent-input')
     package(parser.parse_args())

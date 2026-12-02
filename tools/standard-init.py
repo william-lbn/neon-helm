@@ -8,6 +8,7 @@ import pathlib
 import re
 from standard_contract import atomic_json, registry_options, safe_path, validate_sql_service
 from standard_console import console_identity
+from standard_branch_relay import configure_branch_services
 from standard_object_entries import configure_control, entries_for_site
 
 
@@ -108,6 +109,7 @@ def generate(settings, output, profile=None):
                     value['service']['port'] = 443
                     value['api']['cookieSecure'] = True
                 configure_control(value, entries, config.get('consolePublicOrigin'), core_values['minio']['productStorage'])
+                configure_branch_services(value, config, settings, prefix)
                 value['api'].update(publicProxyHost=sql.get('host', ''), publicProxyPort=sql.get('nodePort', proxy['port']))
             atomic_json(output / file.relative_to(profile), value)
         for entry in config['releases'].values():

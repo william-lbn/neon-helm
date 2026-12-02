@@ -5,6 +5,7 @@ import yaml
 from standard_contract import OperationContract,atomic_json,private_state,lock_state,safe_path,verify_images,preflight_image_references
 from standard_contract import require_node_port_free,require_sql_node_port_free,sql_certificate_san,validate_sql_service
 from standard_console import console_identity,install_console_certificate
+from standard_branch_relay import install_branch_trust,bind_branch
 from standard_object_entries import preflight_entries
 
 def digest(data):return hashlib.sha256(data).hexdigest()
@@ -166,6 +167,8 @@ class Site:
   self.command('openssl','req','-new','-newkey','rsa:2048','-nodes','-subj','/CN='+host,'-keyout',str(key),'-out',str(csr));self.command('openssl','x509','-req','-in',str(csr),'-CA',str(proxyRoot),'-CAkey',str(proxyKey),'-CAcreateserial','-days','365','-extfile',str(ext),'-out',str(cert));self.secret(core['proxy']['tlsSecret'],{'tls.key':key.read_text(),'tls.crt':cert.read_text(),'ca.crt':proxyRoot.read_text()},type='kubernetes.io/tls');self.secret(control['api']['pgCASecret'],{'ca.crt':proxyRoot.read_text()})
   if 'consolePublicOrigin' in self.config:
    install_console_certificate(self,console_identity(self.config['consolePublicOrigin'],control['service'],self.config['name']))
+  if 'branchServices' in self.config:
+   install_branch_trust(self)
   entries=control.get('objectEntrances',{})
   for role,purpose in [('s3','s3'),('minioConsole','minio-console')]:
    if role in entries:
@@ -315,8 +318,13 @@ class Site:
   control=self.values['control'];control['api']['creationEnabled']=True;control['dsga'].update(createEnabled=True,suspensionEnabled=True);self.helmApply('control');self.phase('control-runtime-ready',lambda:self.rollout('control'));self.report.update(status='installed',oldRuntimeLeaseOrServiceIdentityReused=False,existingPhysicalNodeUIDsObserved=True,businessE2E='NOT_RUN');self.save();print(json.dumps({'status':'installed','receipt':str(self.receipt),'businessE2E':'NOT_RUN'}))
 
 def main():
- parser=argparse.ArgumentParser();parser.add_argument('action',choices=['install','inspect','reconcile-helm']);parser.add_argument('--site',required=True);parser.add_argument('--state',required=True);parser.add_argument('--retry-phase');parser.add_argument('--release-id');parser.add_argument('--recovery-id');args=parser.parse_args();site=Site(args)
+ parser=argparse.ArgumentParser();parser.add_argument('action',choices=['install','inspect','reconcile-helm','bind-branch']);parser.add_argument('--site',required=True);parser.add_argument('--state',required=True);parser.add_argument('--retry-phase');parser.add_argument('--release-id');parser.add_argument('--recovery-id');parser.add_argument('--branch-fixture');args=parser.parse_args()
+ if bool(args.branch_fixture)!=(args.action=='bind-branch'):parser.error('bind-branch requires --branch-fixture')
+ site=Site(args)
  if args.action=='install':site.install()
  elif args.action=='reconcile-helm':site.reconcileRelease(args.release_id,args.recovery_id)
+ elif args.action=='bind-branch':
+  if site.report['status']!='installed' or 'branchServices' not in site.config:raise RuntimeError('Original site has no installed branch service contract')
+  print(json.dumps(bind_branch(site,json.loads(safe_path(args.branch_fixture).read_text())),ensure_ascii=False))
  else:print(json.dumps({'status':site.report['status'],'steps':site.report['steps'],'receipt':str(site.receipt)},ensure_ascii=False))
 if __name__=='__main__':main()

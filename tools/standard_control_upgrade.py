@@ -30,15 +30,73 @@ def manifest_digest(manifest, namespace):
     return sha256(json.dumps(ordered, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 
 
-def site_images(source_lock, registry):
-    images = source_lock['c1Release']['workloadImages']
+def release_scope(source_lock):
+    keys = [key for key in ('c1Release', 'dualFlavorRelease') if key in source_lock]
+    require(len(keys) == 1 and isinstance(source_lock[keys[0]], dict), 'Expected exactly one supported control release')
+    return keys[0], source_lock[keys[0]]
+
+
+def site_images(source_lock, registry, tools_image=None):
+    _, release = release_scope(source_lock)
+    images = release.get('workloadImages')
+    require(isinstance(images, dict) and {'apiWorker', 'web'} <= images.keys(), 'Control image pins missing')
+    project = None
+    if tools_image is not None:
+        match = re.fullmatch(re.escape(registry) + r'/([a-z0-9._-]+(?:/[a-z0-9._-]+)*)/[^/@]+@sha256:[0-9a-f]{64}', tools_image)
+        require(match is not None, 'Installed tools image lacks a pinned registry project')
+        project = match.group(1)
     result = {}
     for role, name in [('api', 'apiWorker'), ('worker', 'apiWorker'), ('web', 'web')]:
         ref = images[name]
-        require(re.fullmatch(r'registry\.invalid/[a-z0-9._/-]+@sha256:[a-f0-9]{64}', ref) is not None,
+        require(isinstance(ref, str) and re.fullmatch(r'registry\.invalid/(?:[a-z0-9._-]+/)+[a-z0-9._-]+@sha256:[a-f0-9]{64}', ref) is not None,
                 f'Expected relocatable pinned image for {role}')
-        result[role] = registry + '/' + ref.split('/', 1)[1]
+        path = ref.split('/', 1)[1]
+        if project is not None:
+            require(path.startswith('neon/'), 'Unexpected package image namespace')
+            path = project + '/' + path[len('neon/'):]
+        result[role] = registry + '/' + path
     return result
+
+
+def validate_catalog(lock, original_raw, candidate_raw, uid_for):
+    key, release = release_scope(lock)
+    selected = json.loads(candidate_raw)
+    require(selected.get('protocol_version') == 3, 'Expected runtime Catalog v3')
+    if key == 'c1Release':
+        return
+    require(sha256(candidate_raw).hexdigest() == release.get('siteCatalogSHA256'),
+            'Dual release requires the exact site-bound four-flavor Catalog bytes')
+    def rows(catalog):
+        result = {}
+        for row in catalog['releases']:
+            c = row['creation']
+            identity = c['postgres_version'], c['flavor_id']
+            require(identity not in result, 'Duplicate runtime flavor')
+            result[identity] = row
+        return result
+    held, wanted = rows(json.loads(original_raw)), rows(selected)
+    require(set(wanted) == {(major, flavor) for major in (17, 18) for flavor in ('standard', 'guest-hugetlb')},
+            'Expected four runtime flavors')
+    verified = {}
+    for (major, flavor), row in wanted.items():
+        old = held.get((major, 'standard'))
+        require(old and (flavor != 'standard' or old == row), 'Original ordinary flavor differs from the selected site')
+        current, previous = row['creation'], old['creation']
+        storage, vm, old_vm = current['storage'], current['vm'], previous['vm']
+        require(row['region'] == old['region'] and current['namespace'] == previous['namespace']
+                and vm['placement']['allowed_node_names'] == old_vm['placement']['allowed_node_names'],
+                'Catalog is bound to a different region, namespace or placement')
+        supply, old_supply = [v['generic_guest']['supply'] for v in (vm, old_vm)]
+        require(all(supply[k] == old_supply[k] for k in ('agent_namespace', 'platform_namespace', 'host_leases', 'node_read_cluster_role'))
+                and all(storage[k] == previous['storage'][k] for k in ('credential_namespace', 'service_name', 'service_uid',
+                        'credential_secret_name', 'credential_secret_uid')), 'Catalog Host or storage binding differs')
+        for kind, ns, name, expected in (
+            ('service', current['namespace'], storage['service_name'], storage['service_uid']),
+            ('secret', storage['credential_namespace'], storage['credential_secret_name'], storage['credential_secret_uid']),
+        ):
+            if (kind, ns, name) not in verified:
+                verified[kind, ns, name] = uid_for(kind, ns, name)
+            require(expected and verified[kind, ns, name] == expected, 'Original site storage UID changed')
 
 
 def candidate_values(installed, images, catalog_secret):

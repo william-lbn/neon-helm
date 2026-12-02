@@ -11,7 +11,7 @@ import subprocess
 import yaml
 
 from standard_contract import atomic_json, lock_state, private_state, safe_path, verify_images
-from standard_control_upgrade import candidate_values, control_changes, manifest_digest, require, site_images
+from standard_control_upgrade import candidate_values, control_changes, manifest_digest, require, site_images, validate_catalog
 
 
 def run(args, *, cwd=None, timeout=45):
@@ -43,7 +43,7 @@ def preview(package, state, out, catalog_file=None):
     source = read(package / 'standard-source-lock.json')
     meta = yaml.safe_load((chart / 'Chart.yaml').read_bytes())
     requested_chart = meta['name'] + '-' + str(meta['version'])
-    images = site_images(source, config['registry'])
+    images = site_images(source, config['registry'], config['toolsImage'])
     os.environ['KUBECONFIG'] = str(safe_path(config['kubeconfig']))
     kube = ['kubectl', '--request-timeout=8s']
     scope = ['-n', namespace]
@@ -65,20 +65,21 @@ def preview(package, state, out, catalog_file=None):
         return {'clusterUID': cluster, 'namespaceUID': ns_uid, 'namespace': namespace, 'release': release,
                 'revision': int(history['revision']), 'chart': history['chart'], 'catalogUID': secret['metadata']['uid'],
                 'catalogResourceVersion': secret['metadata']['resourceVersion'], 'catalogSHA256': digest(catalog),
-                'manifestDigest': manifest_digest(manifest, namespace)}, manifest, values
+                'manifestDigest': manifest_digest(manifest, namespace)}, manifest, values, catalog
 
     out = safe_path(out)
     with lock_state(install, readonly=True):
-        original, previous, values = snapshot()
+        original, previous, values, held_catalog = snapshot()
         require(not any(yaml.safe_load_all(run([helm, 'get', 'hooks', *release_scope]))), 'Control hooks require separate upgrade review')
         current_secret = values['dsga']['runtimeCatalogSecret']
         next_secret, next_hash = current_secret, original['catalogSHA256']
-        if catalog_file is not None:
-            candidate = safe_path(catalog_file).read_bytes()
-            require(json.loads(candidate).get('protocol_version') == 3, 'Expected runtime Catalog v3')
-            next_hash = digest(candidate)
-            if next_hash != original['catalogSHA256']:
-                next_secret = 'neon-c1-runtime-' + next_hash[:24]
+        candidate = safe_path(catalog_file).read_bytes() if catalog_file is not None else held_catalog
+        def uid_for(kind, ns, name):
+            return run(kube + ['-n', ns, 'get', kind, name, '-o', 'jsonpath={.metadata.uid}']).decode()
+        validate_catalog(source, held_catalog, candidate, uid_for)
+        next_hash = digest(candidate)
+        if next_hash != original['catalogSHA256']:
+            next_secret = 'neon-c1-runtime-' + next_hash[:24]
         wanted = candidate_values(values, images, next_secret)
         verified = verify_images(config, set(images.values()))
         require(set(verified) == set(images.values()), 'Registry did not verify each candidate image')
@@ -93,7 +94,7 @@ def preview(package, state, out, catalog_file=None):
         rendered = proposed['manifest'].encode()
         diff = control_changes(previous, rendered, namespace, release, original['chart'], requested_chart, images,
                                current_secret, next_secret)
-        again, _, live_values = snapshot()
+        again, _, live_values, _ = snapshot()
         require(again == original and live_values == values, 'Site changed during server-side preview')
         report = {'apiVersion': 'neon-control-upgrade-preview/v1', 'status': 'server-previewed',
                   'original': original, 'targetChart': requested_chart, 'targetRevision': int(proposed['version']),

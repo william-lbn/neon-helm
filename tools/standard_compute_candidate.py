@@ -24,9 +24,15 @@ def qualification_catalog(template, settings, qualification):
     require(not settings.get('computeProfiles') and settings.get('consoleService',{'type':'ClusterIP'})=={'type':'ClusterIP'}
             and settings.get('sqlService',{'type':'ClusterIP'})=={'type':'ClusterIP'} and not settings.get('objectEntrances')
             and not settings.get('branchServices'), 'First qualification requires a fresh ClusterIP-only site')
+    candidates=qualification['candidates']
+    out=trial_catalog(template,candidates)
+    return out,{'clusterUID':qualification['clusterUID'],'inputSHA256':canonical_sha(qualification),'purpose':'isolated-first-birth',
+                'flavors':[{'postgresVersion':c['postgresVersion'],'id':c['id']} for c in candidates]}
+
+
+def trial_catalog(template,candidates):
     out=deepcopy(template)
     existing={identity(r):r for r in out['releases']}
-    candidates=qualification['candidates']
     require(isinstance(candidates,list) and 0<len(candidates)<=32-len(existing),'Invalid number of first-birth candidates')
     for item in candidates:
         require(set(item)=={'postgresVersion','id','cpuMilli','memoryMiB','memorySlotBytes','budget','resourceLimits',
@@ -57,5 +63,4 @@ def qualification_catalog(template, settings, qualification):
             'cpu_request_milli':cpu,'cpu_limit_milli':cpu,'memory_request_bytes':item['runnerMemoryRequestBytes'],'memory_limit_bytes':item['runnerMemoryLimitBytes']})
         vm['generic_guest']['supply'].update(targets=deepcopy(targets),automatic=deepcopy(item['automatic']))
         existing[(pg,flavor)]=row;out['releases'].append(row)
-    return out,{'clusterUID':qualification['clusterUID'],'inputSHA256':canonical_sha(qualification),'purpose':'isolated-first-birth',
-                'flavors':[{'postgresVersion':c['postgresVersion'],'id':c['id']} for c in candidates]}
+    return out

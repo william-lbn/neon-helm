@@ -1,0 +1,55 @@
+{{- $p := .Values.contract -}}
+{{- if or (ne .Release.Namespace $p.namespace) (not (regexMatch "^pilot-[a-f0-9]{32}$" $p.requestKey)) (not (regexMatch "^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$" .Values.image)) (ne (sha256sum .Values.candidateJSON) $p.candidateSHA256) -}}
+{{- fail "Expected a private candidate digest, target namespace, immutable pilot carrier and original request key" -}}
+{{- end -}}
+{{- $name := printf "neon-pilot-%s" (trimPrefix "pilot-" $p.requestKey) -}}
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: {{ $name }}, namespace: {{ .Release.Namespace }}}
+immutable: true
+binaryData:
+  contract.json: {{ $p | toJson | b64enc | quote }}
+  catalog.json: {{ .Values.candidateJSON | b64enc | quote }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: {{ $name }}, namespace: {{ .Release.Namespace }}}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 120
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: neon-compute-pilot}
+    spec:
+      serviceAccountName: {{ required "Original API ServiceAccount required" .Values.serviceAccount }}
+      restartPolicy: Never
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: pilot
+          image: {{ .Values.image | quote }}
+          command: ["/opt/neon-control/control-compute-pilot"]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 50m, memory: 48Mi}, limits: {cpu: 500m, memory: 128Mi}}
+          env:
+            - name: NEON_KUBE_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - {name: NEON_V2_CREATE_ENABLED, value: "true"}
+            - {name: NEON_DSGA_CREATE_ENABLED, value: "true"}
+            - {name: NEON_V2_IDEMPOTENCY_KEY_FILE, value: "/run/neon-compute-pilot/idempotency-key"}
+            - name: NEON_V2_DATABASE_URL
+              valueFrom: {secretKeyRef: {name: {{ required "Actual API Secret required" .Values.apiSecret }}, key: database-url}}
+          volumeMounts:
+            - {name: private, mountPath: /run/neon-compute-pilot, readOnly: true}
+      volumes:
+        - name: private
+          projected:
+            defaultMode: 0440
+            sources:
+              - configMap:
+                  name: {{ $name }}
+              - secret:
+                  name: {{ .Values.apiSecret }}
+                  items: [{key: idempotency-key, path: idempotency-key}]
+              - secret:
+                  name: {{ required "Original private trial credential Secret required" .Values.credentialsSecret }}
+                  items: [{key: owner-token, path: owner-token}, {key: database-password, path: database-password}]

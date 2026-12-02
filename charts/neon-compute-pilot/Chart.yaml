@@ -1,0 +1,6 @@
+apiVersion: v2
+name: neon-compute-pilot
+type: application
+version: 0.1.0
+description: One original authenticated qualification project in an existing site
+kubeVersion: ">=1.30.0-0"

@@ -1,0 +1,11 @@
+{
+  "apiVersion": "neon-single-target-agent-source/v1",
+  "parentArchiveSHA256": "a7957f6ed65c80f4287337facab5393b96377033c324306bbe967c364abbe4eb",
+  "parentHelm": "b39a4e7c48b13979cd9cef3c525485b16da2d85d",
+  "branchControlSource": "2e744747f475b802c6e316d4f94f2e8940a068d8",
+  "sdk": "60d690928355ffbb2c06629dc73ffe23450bce9e",
+  "source": "fab87facafe3c9f3a147f9a06d3926438bfee53e",
+  "reference": "registry.invalid/neon/autoscaler-agent@sha256:28953d202462372e6fda86220ac84cd4ead1661235ef095585c66f1dfe1f0472",
+  "buildSHA256": "f3bc7231f6fd7ea7ffef024aeb157485175cf1601f70d16f00ab7dc5a4c5a8fa",
+  "harborSHA256": "8973e68dabb1235dafddd2dcc4976e96f78972e0603dba1a03b92edfdb2a3978"
+}

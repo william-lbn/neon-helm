@@ -8,13 +8,13 @@
       "baseManifest": "sha256:ecb4dcaaff6d6b42cf8de803b1f8dcf63ca49a2f71de9f90087b36a2b684256e"
     },
     "autoscaler-agent": {
-      "reference": "registry.invalid/neon/autoscaler-agent@sha256:f592d92d904e6ac7a2e7a9b7a9cb581340a7e415095b12438068c0916bef7f4e",
-      "sourceCommit": "aed9ca58780c7aa06d88e82c7147369e20d02b2b",
-      "sourceParent": "12641dc7865bfb18eb407b29f41c55e0c3cfd4d5",
+      "reference": "registry.invalid/neon/autoscaler-agent@sha256:28953d202462372e6fda86220ac84cd4ead1661235ef095585c66f1dfe1f0472",
+      "sourceCommit": "fab87facafe3c9f3a147f9a06d3926438bfee53e",
+      "sourceParent": "aed9ca58780c7aa06d88e82c7147369e20d02b2b",
       "originalRotationReference": "registry.invalid/neon/autoscaler-agent@sha256:fd04bb1a6fef63f4c17b6e7838be49c1236da6da257a9cd51528975207c3287e",
-      "elfSHA256": "205e0936c9f96687ac09b780f21ad4b43648dde5eeea1179d3b877957a2269e8",
-      "config": "sha256:c55625f423c4b1b15515deeddbcbc694d8ed3d2130ae90e6b840173ad7f9495e",
-      "baseManifest": "sha256:8341b9d882ec681a6db66573ad80d15b32b31c82454a1241054652700e57c5cb"
+      "elfSHA256": "d33b2af129cc7375e9847516ae3a8152b582367e1cb6699c09ba9bad5ca80605",
+      "config": "sha256:e35d5ca4c0f6325a22f05d530578ac19bd861d520f8065dc65c965b52451fd16",
+      "baseManifest": "sha256:f592d92d904e6ac7a2e7a9b7a9cb581340a7e415095b12438068c0916bef7f4e"
     },
     "dsga-platform-qualifier": {
       "reference": "registry.invalid/neon/dsga-platform-qualifier@sha256:065d1ce09278330f76f66a975e218cc521a2eea2707beac8ea2abc6673f1f9ba",

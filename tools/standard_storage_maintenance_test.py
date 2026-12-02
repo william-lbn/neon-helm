@@ -23,6 +23,7 @@ def owner(rev,status='deployed',mark='original',manifest='old',values='old'):
 class Journal(unittest.TestCase):
     def setUp(self):
         self.site=object.__new__(tx.Site)
+        self.site.state=pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.old=owner(3);self.new=owner(4,mark='token',manifest='new',values='new')
         self.site.record={'owners':{'core':self.old},'history':[],'phase':'prepared',
                           'pending':dict(action='advance',step='bridge',owner='core',previous=self.old,
@@ -40,6 +41,15 @@ class Journal(unittest.TestCase):
         self.assertEqual(self.site.record['lastProof']['steps'],['bridge'])
         self.assertEqual(len(self.site.record['history']),1)
         with self.assertRaises(ValueError):self.site.recover()
+
+    def test_settled_revision_retains_its_replayable_full_observation(self):
+        self.site.recover()
+        ref=self.site.record['events'][0]['proofSHA256']
+        path=self.site.state/'observations'/(ref+'.json')
+        self.assertEqual(tx.read(path),self.site.record['lastProof'])
+        self.assertEqual(ref,self.site.archive_proof(tx.read(path)))
+        path.write_text('{}')
+        with self.assertRaises(ValueError):self.site.archive_proof(self.site.record['lastProof'])
 
     def test_never_started_command_leaves_original_deployed(self):
         self.new=self.old

@@ -10,6 +10,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 import uuid
 
 import yaml
@@ -64,6 +65,14 @@ class Site:
 
     def save(self):
         atomic_json(self.file,self.record)
+
+    def archive_proof(self,proof):
+        fingerprint=digest(proof)
+        path=self.state/'observations'/(fingerprint+'.json')
+        if path.exists():
+            require(read(path)==proof,'An earlier observation with the same fingerprint differs')
+        else:atomic_json(path,proof)
+        return fingerprint
 
     def command(self,*cmd,data=None,env=None):
         result=subprocess.run(cmd,input=data,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env,timeout=660,pass_fds=(self.lockfd,))
@@ -133,6 +142,7 @@ class Site:
 
     def validate(self):
         require(digest(self.target)==self.record['targetSHA256'],'Original operation input changed')
+        require(digest(read(self.state/'plan.json'))==self.record['planSHA256'],'Original private plan changed')
         require(tools_identity()==self.record['toolsSHA256'],'Operation source or execution binary changed')
         require(self.identities()==self.record['identity'],'Original storage credentials or volumes changed')
 
@@ -181,6 +191,8 @@ class Site:
         for step in STEPS:
             _,_,candidate,_=self.inputs(step,role(step))
             self.record['previews'][step]=candidate
+        self.archive_proof(proof)
+        atomic_json(self.state/'plan.json',self.record)
         self.record['planSHA256']=digest(self.record);self.save()
 
     def inputs(self,step,which,marker=None):
@@ -210,12 +222,13 @@ class Site:
 
     def advance(self):
         require(not self.record.get('pending') and self.record['phase'] in ('prepared','progress'),'Observe or recover the outstanding phase first')
-        self.verify_owners();self.record['lastProof']=self.proof();self.save()
+        self.verify_owners();self.record['lastProof']=self.proof();self.archive_proof(self.record['lastProof']);self.save()
         pos=len(self.record['history']);require(pos<len(STEPS),'All steps finished; settle the operation')
         step=STEPS[pos];which=role(step);old=self.record['owners'][which]
         mark='object-tls:'+self.record['planSHA256'][:12]+':'+uuid.uuid4().hex[:12]+':'+step
         args,env,expected,wrapper=self.inputs(step,which,mark)
-        self.record['pending']=dict(action='advance',step=step,owner=which,previous=old,expected=expected,marker=mark)
+        self.record['pending']=dict(action='advance',step=step,owner=which,previous=old,expected=expected,marker=mark,
+                                    beforeProofSHA256=digest(self.record['lastProof']),startedUnix=time.time())
         self.save()
         self.command('helm','upgrade',*args,'-n',self.namespace,'--reset-values','--no-hooks','--post-renderer',wrapper,'--wait','--timeout','8m',
                      '--history-max','64','--description',mark,env=env)
@@ -239,7 +252,7 @@ class Site:
         name=self.target['releases'][which]['name']
         marker='Rollback to '+str(target['revision'])
         self.record['pending']=dict(action='rollback',step=step,owner=which,previous=now,expected={k:target[k] for k in ('values','manifest')},
-                                    marker=marker,pop=pop,targetRevision=target['revision'])
+                                    marker=marker,pop=pop,targetRevision=target['revision'],startedUnix=time.time())
         self.save()
         self.command('helm','rollback',name,str(target['revision']),'-n',self.namespace,'--no-hooks','--wait','--timeout','8m','--history-max','64')
         self.recover()
@@ -263,7 +276,8 @@ class Site:
             if p['pop']:self.record['history'].pop()
             self.record['phase']='rolling-back' if self.record['history'] else 'rolled-back'
         self.record['owners'][which]=row;self.record['lastProof']=proof
-        self.record.setdefault('events',[]).append(dict(action=p['action'],step=p['step'],revision=row['revision'],proofSHA256=digest(proof)))
+        self.record.setdefault('events',[]).append(dict(action=p['action'],step=p['step'],revision=row['revision'],observedUnix=time.time(),
+            beforeProofSHA256=p.get('beforeProofSHA256'),proofSHA256=self.archive_proof(proof)))
         self.record.pop('pending');self.save()
 
     def retry_rollback(self):
@@ -300,6 +314,7 @@ class Site:
                     'Complete or reverse every owned revision before settling')
             self.verify_owners();self.record['lastProof']=self.proof()
             self.record['retainedForRollback']=sorted(self.record.get('preparedSecrets',{}))
+            self.record['settlementProofSHA256']=self.archive_proof(self.record['lastProof'])
             self.record['phase']='settled-tls' if self.record['history'] else 'settled-original';self.save()
 
 

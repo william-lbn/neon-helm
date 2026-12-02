@@ -79,4 +79,4 @@ python3 -B "$TOOL" advance --target "$TARGET" --state "$STATE" --expect "$PLAN_S
 
 每次 `advance` 提交一个阶段。首先在原 MinIO Pod 上增加 9443 和 9444 私有 TLS 端口，然后依次迁移三个 WAL 节点、Pageserver 和产品。原生 MinIO 监听完成切换后，产品、Pageserver 和三个 WAL 实例逐个回到 9000 和 9001，最后移除两个临时端口。Helm 使用原 release 并关闭初始化 hook。期间保持三个 release 的独占维护窗口。每个阶段完成后都比较原始挂载、签名对象、三节点 flush/commit/backup 和页面 remote 位置。全部阶段完成后执行 `settle`。
 
-失去命令回执时执行 `recover`。它核对原日志、Helm revision、期望的资源和 values 哈希。需要撤销时执行 `rollback`，每次只反转最后一个已提交阶段。已登记的失败或遗留 pending-upgrade 可以按该阶段的唯一标记和期望清单回到原 revision。恢复回滚命令使用 `recover` 或 `retry-rollback`。逐步回到原状态后执行 `settle`。只要仍要使用 Helm 历史回退，就保留私有操作根和本次不可变 Secret。
+失去命令回执时执行 `recover`。它核对原日志、Helm revision、期望的资源和 values 哈希。需要撤销时执行 `rollback`，每次只反转最后一个已提交阶段。已登记的失败或遗留 pending-upgrade 可以按该阶段的唯一标记和期望清单回到原 revision。恢复回滚命令使用 `recover` 或 `retry-rollback`。逐步回到原状态后执行 `settle`。操作根中的 `plan.json` 保留冻结计划，`observations/<sha256>.json` 保存每一已结清 revision 的实际原对象和 WAL 读取明细，`receipt.json` 中的事件给出对应指纹和时间。只要仍要使用 Helm 历史回退，就保留私有操作根和本次不可变 Secret。

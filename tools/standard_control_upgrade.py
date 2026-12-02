@@ -135,7 +135,11 @@ def validate_catalog(lock, original_raw, candidate_raw, uid_for, transition=None
     if key == 'c1Release':
         return
     has_extra = any(r['creation']['flavor_id'] not in ('standard','guest-hugetlb') for r in selected['releases'])
-    if has_extra:
+    guest_successor = 'guestRelease' in lock and not has_extra
+    if guest_successor:
+        from standard_guest_successor import validate
+        validate(lock,json.loads(original_raw),selected,transition,original_raw)
+    elif has_extra:
         from standard_compute_profiles import pool_binding,validate_additions
         require('qualifiedComputeProfiles' in lock,
                 'Additional compute profiles require a qualified package and an established four-row Catalog')
@@ -164,16 +168,16 @@ def validate_catalog(lock, original_raw, candidate_raw, uid_for, transition=None
     verified = {}
     material_fields = (('image',), ('vm','kernel_image'), ('vm','runner_image'),
                        ('vm','generic_guest','supply','qualifier_image'), ('vm','generic_guest','policy_templates','templates'))
-    if transition and not has_extra:
+    if transition and not has_extra and not guest_successor:
         ordinary = dict(selected, releases=[r for r in selected['releases'] if r['creation']['flavor_id']=='standard'])
         require(transition['bytesSHA256'] == sha256(original_raw).hexdigest()
                 and transition['canonicalSHA256'] == sha256(canonical(original)).hexdigest()
                 and transition['candidateC1SHA256'] == sha256(canonical(ordinary)).hexdigest()
                 and transition['count'] == len(held) == 2, 'Foundation transition hashes do not match the actual Catalogs')
     for (major, flavor), row in wanted.items():
-        old = held.get((major, 'standard'))
+        old = held.get((major, flavor if guest_successor else 'standard'))
         require(old, 'Original ordinary flavor is absent')
-        if flavor == 'standard' and old != row:
+        if flavor == 'standard' and old != row and not guest_successor:
             require(transition, 'Original ordinary flavor differs from the selected site')
             projected = copy.deepcopy(old)
             for path in material_fields:

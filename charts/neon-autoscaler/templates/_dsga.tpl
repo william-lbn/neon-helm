@@ -111,6 +111,7 @@
 {{- include "neon-autoscaler.dsga.decimal" (dict "value" $n.profile.vm_overhead_bytes "maximum" "18446744073709551615") -}}
 {{- include "neon-autoscaler.dsga.decimal" (dict "value" $n.profile.pod_overhead_bytes "maximum" "18446744073709551615") -}}
 {{- /* 显式 Host K8s 容量策略不是全 Host 内核物理认证；Guest 资格另行完整核验。 */ -}}
+{{- if and (hasKey $n "cpu_accounting_upgrade_mode") (or (ne $n.cpu_accounting_upgrade_mode "original-placement-snapshot-v1") (not (hasKey $n.profile "cpu_accounting_version")) (not (hasKey $n "kubernetes_budget"))) -}}{{- fail "Existing Host upgrade requires original placement snapshot and CPU policy" -}}{{- end -}}
 {{- if hasKey $n "kubernetes_budget" -}}
 {{- $p := $n.kubernetes_budget -}}
 {{- $cpu := hasKey $n.profile "cpu_accounting_version" -}}

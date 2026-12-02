@@ -69,15 +69,18 @@ def compute_sdk(evidence, args, lock, sources, api):
             and git(args.sdk / "autoscaling", "rev-parse", source["commit"] + "^{tree}") == source["tree"],
             "API dependency does not match the verified SDK source")
     name = "github.com/neondatabase/autoscaling"
+    replacement = module["Path"]
+    require(replacement == "github.com/william-lbn/autoscaling"
+            and sha(Path(module["Zip"]).read_bytes()) == sdk["zipSHA256"], "verified replacement module archive differs")
     gofile = args.control / "api/go.mod"
     sums = (args.control / "api/go.sum").read_bytes()
     require(sha(sums) == api["goSumSHA256"] and sha(gofile.read_bytes()) == api["goModSHA256"]
-            and (name + " " + sdk["version"]) in gofile.read_text()
-            and f"{name} {sdk['version']} {sdk['sum']}" in sums.decode().splitlines()
-            and f"{name} {sdk['version']}/go.mod {sdk['goModSum']}" in sums.decode().splitlines(),
+            and f"replace {name} => {replacement} {sdk['version']}" in gofile.read_text().splitlines()
+            and f"{replacement} {sdk['version']} {sdk['sum']}" in sums.decode().splitlines()
+            and f"{replacement} {sdk['version']}/go.mod {sdk['goModSum']}" in sums.decode().splitlines(),
             "integrated go.mod/go.sum differs from the published API")
     lock["controlPlaneSDKCommit"] = source["commit"]
-    return {"module": name, "version": sdk["version"], "sum": sdk["sum"], "goModSum": sdk["goModSum"],
+    return {"module": name, "replacementModule": replacement, "version": sdk["version"], "sum": sdk["sum"], "goModSum": sdk["goModSum"],
             "git_commit": source["commit"], "tree": source["tree"], "zipSHA256": sdk["zipSHA256"]}
 
 

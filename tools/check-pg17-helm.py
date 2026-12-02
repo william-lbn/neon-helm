@@ -21,7 +21,7 @@ NODES = ("worker-117", "worker-118", "worker-119")
 POOL_KEY = "neon.tech/pg17-memory-pool"
 POOL_VALUE = "-".join(NODES)
 PIN = re.compile(r"^[^\s]+@sha256:[a-f0-9]{64}$")
-SOURCE_SHA = "02a1b0c90e58e3dfed2bb9f2c7c44e98a207ca28"
+SOURCE_SHA = "7d79e78e5e6ad4598d0ec93f8c5ea296f3c3d0dc"
 
 class UniqueKeyLoader(yaml.SafeLoader):
     pass

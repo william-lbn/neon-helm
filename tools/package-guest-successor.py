@@ -215,6 +215,8 @@ def package(args):
     (evidence/"release.json").write_bytes(descriptor)
     release["manifestSHA256"]=hexsha(descriptor)
     lock.update(guestRelease=binding,helmCommit=latest)
+    from standard_neonvm_crd import supply as crd_supply
+    lock["neonvmCRDs"]=crd_supply(root)[2]
     lockfile.write_bytes(encode(lock))
     inventory=root/"SHA256SUMS"
     members=sorted(p for p in root.rglob("*") if p.is_file() and p!=inventory)

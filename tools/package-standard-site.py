@@ -12,7 +12,7 @@ for path in (repo,cp):
 proof=json.loads(pathlib.Path(a.host_proof).read_text())
 if proof['status']!='built-and-tested' or proof['testSkip'] or proof['testFail']:raise RuntimeError('Actual native Host test proof required')
 out.mkdir(parents=True);bundle=out/'neon-standard';bundle.mkdir();control=out/'control-source';control.mkdir()
-for source,target,paths in [(repo,bundle,['charts','tools','profiles/standard-site','docs/standard','README.md']),(cp,control,['charts/neon-control-plane'])]:
+for source,target,paths in [(repo,bundle,['charts','tools','profiles/standard-site','docs/standard','locks/pg17-helm-crd-source.json','README.md']),(cp,control,['charts/neon-control-plane'])]:
  with tarfile.open(fileobj=io.BytesIO(git(source,'archive','--format=tar','HEAD',*paths))) as t:t.extractall(target,filter='data')
 shutil.copytree(control/'charts/neon-control-plane',bundle/'control-plane-chart/neon-control-plane');shutil.rmtree(control);(bundle/'bin').mkdir()
 for name in ('helm','node','host-decommission-check'):
@@ -43,6 +43,8 @@ if dual_release is not None:
  lock['dualFlavorRelease'] = dual_release
  lock['hostDecommissionSDKCommit'] = proof['sdkSource']
  lock['controlPlaneSDKCommit'] = dual_release['source']['controlPlaneSDK']['git_commit']
+from standard_neonvm_crd import supply as crd_supply
+lock['neonvmCRDs']=crd_supply(bundle)[2]
 (bundle/'standard-source-lock.json').write_text(json.dumps(lock,indent=2)+'\n')
 files=sorted(p for p in bundle.rglob('*') if p.is_file());(bundle/'SHA256SUMS').write_text(''.join(hashlib.sha256(f.read_bytes()).hexdigest()+'  '+str(f.relative_to(bundle))+'\n' for f in files));archive=out/'neon-standard.tgz'
 def normalized(info):

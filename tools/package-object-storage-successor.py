@@ -53,9 +53,9 @@ def unpack(archive,dst):
 
 def export_changes(repo,start,root):
     allowed=('charts/','tools/','docs/standard/')
-    paths=git(repo,'diff','--no-renames','--name-status','-z',start,'HEAD','--','charts','tools','docs/standard','profiles/standard-site').decode().rstrip('\0').split('\0')
+    paths=git(repo,'diff','--no-renames','--name-status','-z',start,'HEAD','--','charts','tools','docs/standard','profiles/standard-site','locks/pg17-helm-crd-source.json').decode().rstrip('\0').split('\0')
     for status,name in zip(paths[::2],paths[1::2],strict=True):
-        require(status in ('A','M') and name.startswith(allowed),'Successor alters an unrelated or removed material')
+        require(status in ('A','M') and (name.startswith(allowed) or name=='locks/pg17-helm-crd-source.json'),'Successor alters an unrelated or removed material')
         dst=root/name;dst.parent.mkdir(exist_ok=True,parents=True)
         dst.write_bytes(git(repo,'show','HEAD:'+name))
         mode=text(repo,'ls-tree','HEAD',name).split()[0]
@@ -194,6 +194,8 @@ def package(args):
     release['workloadImages'].update(apiWorker=pins['api'],storageGateway=pins['storageGateway'])
     source.update(controlPlaneCommit=new_cp,auditedControlChartTree=ct)
     lock.update(helmCommit=new_helm,controlPlaneCommit=new_cp,objectStorageRelease=derived)
+    from standard_neonvm_crd import supply as crd_supply
+    lock['neonvmCRDs']=crd_supply(root)[2]
     lock_path.write_bytes(encode(lock))
     inventory=root/'SHA256SUMS';files=sorted(p for p in root.rglob('*') if p.is_file() and p!=inventory)
     inventory.write_text(''.join(sha(p.read_bytes())+'  '+p.relative_to(root).as_posix()+'\n' for p in files))

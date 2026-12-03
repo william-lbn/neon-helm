@@ -48,7 +48,7 @@
   "experimentalAcknowledged": true,
   "images": {
     "agent": "registry.invalid/neon/autoscaler-agent@sha256:28953d202462372e6fda86220ac84cd4ead1661235ef095585c66f1dfe1f0472",
-    "scheduler": "registry.invalid/neon/dsga403-scheduler@sha256:4eddae804dc5227a37d552318f4d9129fcdd6bffedf495dfb390de564c475e91"
+    "scheduler": "registry.invalid/neon/dsga403-scheduler@sha256:3b468e6939442c278de1c946d60e56557877058792ce329ca1765e4c36ea02da"
   },
   "placement": {
     "allowedNodeNames": [],

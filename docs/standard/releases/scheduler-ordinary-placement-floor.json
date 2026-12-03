@@ -1,0 +1,23 @@
+{
+  "apiVersion": "neon-scheduler-ordinary-placement-floor/v1",
+  "asset": {
+    "baseManifest": "sha256:4eddae804dc5227a37d552318f4d9129fcdd6bffedf495dfb390de564c475e91",
+    "config": "sha256:4d25db907ba03a45927d7c63e5c00618103ac51128637eefdd00c21a8238612c",
+    "elfSHA256": "6ab4a2899d9ed2dd2593fddf8abce1dd5151031e2858875fd1f7c4a67bbbc6e8",
+    "reference": "registry.invalid/neon/dsga403-scheduler@sha256:3b468e6939442c278de1c946d60e56557877058792ce329ca1765e4c36ea02da",
+    "sourceCommit": "1e7c7b06049ad6d7ae05c8e8d956b727676212d6",
+    "sourceParent": "38c0139d0f5cc8e1822a81095e6e3de12c4120b8"
+  },
+  "buildTestsSHA256": "042d0df8d06196d26eb407378fd17ba9aa9412704bcded632c79d25d5d420b3d",
+  "control": "2e744747f475b802c6e316d4f94f2e8940a068d8",
+  "harborSHA256": "a6d21e85c2fe1a796c55b7ffb35a6319762fbefd581902cd96c7ad5ca0e70c7e",
+  "helmImplementationSource": "67a6218ca745523a10782ede440b6d9c8e530985",
+  "helmTestsSHA256": "29cefc2629aba954cd176b3d1406e1465546bd536b07955a1524aed4e29ccd57",
+  "optionalSiteModes": [
+    "original-ordinary-placement-snapshot-v1",
+    "original-placement-snapshot-v1"
+  ],
+  "parentArchiveSHA256": "6c3122466ad9a274e89a4783be974115650831bb94de98f2bc173ea48a65cf5b",
+  "parentHelm": "c5868304da34ad5caab8bf30ad569971b19eb272",
+  "parentSourceLockSHA256": "bf8403c9395e0ca66a63f21e236798bfd5005a7f2a344196fb09199cf2af462e"
+}

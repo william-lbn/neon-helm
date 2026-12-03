@@ -15,6 +15,7 @@ import time
 import yaml
 
 from standard_contract import atomic_json, lock_state, private_state, safe_path, verify_images
+from standard_branch_activation import branch_binding, checked_branch_changes, packaged_branch_images, relay_values, verify_original_order
 from standard_console_activation import activation_values, certificate_binding, checked_changes, login_binding, verify_session
 from standard_control_upgrade import (
     candidate_values,
@@ -357,6 +358,7 @@ COMMIT;
 
 class Site:
     console = None
+    branch = None
 
     def __init__(self, package, site, preview_dir, contract_file):
         self.package = safe_path(package)
@@ -419,6 +421,7 @@ class Site:
         self.images = site_images(source, self.config['registry'], self.config['toolsImage'])
         self.scope = p.get('scope', 'control-release')
         self.console = p.get('consoleActivation')
+        self.branch = p.get('branchActivation')
         self.pitr = p.get('pitrActivation', False)
         require(type(self.pitr) is bool and self.contract.get('enablePitr', False) is self.pitr,
                 'Historical restore activation differs from the maintenance contract')
@@ -429,6 +432,12 @@ class Site:
         require(bool(self.console) == bool(self.contract.get('consoleCertificateState'))
                 and (not self.console or (self.scope == 'control-release' and not self.catalog['changed'])),
                 'Console activation contract or proposed Catalog scope differs')
+        require(all(bool(self.branch)==bool(self.contract.get(key)) for key in ('branchState','branchTarget'))
+                and (not self.branch or (self.scope=='control-release' and not self.catalog['changed']
+                     and not self.console and not self.pitr and not self.contract['forwardMigrations']
+                     and o['chart']==p['targetChart']
+                     and bool(re.fullmatch(r'[a-f0-9]{64}',self.contract.get('branchOrderFixtureSHA256',''))))),
+                'Prepared branch activation requires a separate original Chart, Catalog and metadata transaction')
         require(self.scope in ('catalog-only', 'control-release'), 'Unknown preview scope')
         if self.scope == 'catalog-only':
             installed = safe_path(self.contract['originalPackage'])
@@ -543,6 +552,8 @@ class Site:
         rev = self.original['revision']
         candidate = self.package_info(self.package)
         previous = self.op.parent / f'{self.name}-r{rev-1}-r{rev}' / 'receipt.json'
+        rolled = self.op.parent / f'{self.name}-r{rev-2}-r{rev-1}' / 'receipt.json'
+        rollback = read(rolled) if not previous.exists() and rolled.exists() else {}
         if previous.exists():
             prev = read(previous)
             require(
@@ -556,6 +567,17 @@ class Site:
                 'Previous control transaction is unresolved or belongs to another release',
             )
             original = prev['packages'].get('effectiveControl', prev['packages']['candidate'])
+        elif rollback.get('stage','').startswith('rollback-'):
+            require(
+                rollback['stage']=='rollback-exit-recorded'
+                and rollback['targetRevision']==rev-1
+                and rollback['rollback']['revision']==rev
+                and rollback['original']['manifestDigest']==self.original['manifestDigest']
+                and rollback['catalogs']['original']['uid']==self.original['catalogUID']
+                and all(rollback['original'][key]==self.original[key] for key in ('clusterUID','namespaceUID','release')),
+                'Previous branch rollback has not settled or belongs to another release',
+            )
+            original=rollback['packages']['original']
         else:
             # Works for initial installs and for earlier native upgrades outside this journal.
             p = safe_path(self.contract['originalPackage'])
@@ -765,18 +787,23 @@ COMMIT;
             and manifest_digest(manifest, self.ns) == o['manifestDigest'],
             'Live release differs from original preview',
         )
+        if self.branch:
+            require(digest(json.dumps(values,sort_keys=True,separators=(',',':')).encode())==o['valuesSHA256'],
+                    'Original Helm values differ from the branch preview')
         old = values['dsga']['runtimeCatalogSecret']
-        if self.pitr:
+        if self.pitr or self.branch:
             require(catalog_file is None and old == self.catalog['name'] and installed_images(values) == self.images,
-                    'Historical restore activation must preserve the installed images and Catalog')
+                    'This activation must preserve the installed images and Catalog')
         require(
-            activation_values(candidate_values(values, self.images, self.catalog['name'], enable_pitr=self.pitr),
-                              self.console) == self.values,
+            relay_values(activation_values(candidate_values(values, self.images, self.catalog['name'], enable_pitr=self.pitr),
+                              self.console),self.branch) == self.values,
             'Installed values changed since preview',
         )
         held = self.verify_original_catalog({'originalCatalog': old})
         if self.console:
             self.console_binding(values)
+        if self.branch:
+            self.branch_binding(values)
         candidate = safe_path(catalog_file).read_bytes() if catalog_file is not None else held
         require(digest(candidate) == self.catalog['sha256'], 'Reviewed private Catalog input differs')
         if self.scope=='catalog-only' and any(r['creation']['flavor_id'] not in ('standard','guest-hugetlb') for r in json.loads(candidate)['releases']):
@@ -807,7 +834,8 @@ COMMIT;
             and manifest_digest(fresh['manifest'], self.ns) == p['candidateManifestDigest'],
             'Server dry-run no longer matches',
         )
-        changes = checked_changes(
+        changes = checked_branch_changes(manifest,fresh['manifest'],self.ns,self.name,o['chart'],self.images,old,
+                                         self.branch,self.values) if self.branch else checked_changes(
             manifest,
             fresh['manifest'],
             self.ns,
@@ -909,6 +937,8 @@ COMMIT;
         self.verify_original_catalog(state)
         if self.console:
             self.console_binding(values)
+        if self.branch:
+            self.branch_binding(values)
         self.foundations(state['originalCatalog'], live_name=self.catalog['name'])
         if self.catalog['changed']:
             self.next_catalog(state, self.get_catalog(self.catalog['name']))
@@ -940,7 +970,7 @@ COMMIT;
 
     def inspect(self, state):
         require(state['binding'] == self.binding, 'Another reviewed operation owns this revision')
-        hist, _, _ = self.snap()
+        hist, values, manifest = self.snap()
         report = {
             'operation': state['id'],
             'stage': state['stage'],
@@ -949,7 +979,18 @@ COMMIT;
             'maintenanceExitReady': False,
             'clusterChangedByInspect': False,
         }
-        if state['stage'] == 'maintenance-exit-recorded':
+        if state['stage'] in ('rollback-verified','rollback-exit-recorded'):
+            self.verify_original_catalog(state)
+            require(int(hist['revision'])==state['rollback']['revision'] and hist['status']=='deployed'
+                    and manifest_digest(manifest,self.ns)==self.original['manifestDigest']
+                    and digest(json.dumps(values,sort_keys=True,separators=(',',':')).encode())==self.original['valuesSHA256']
+                    and self.guarded_uids(self.contract['protectedResources'])==state['guardedUIDs']
+                    and self.metadata_read()==state['originalMigrations'],
+                    'Verified rollback revision changed')
+            report.update(rollback=state['rollback'],maintenanceExitReady=state['stage']=='rollback-verified')
+            if state.get('exit'):
+                report['maintenanceExit']=state['exit']
+        elif state['stage'] == 'maintenance-exit-recorded':
             report.update(verified=state['verified'], maintenanceExit=state['exit'])
             if self.console:
                 receipt = safe_path(self.op / 'console' / 'receipt.json')
@@ -960,13 +1001,16 @@ COMMIT;
             and hist['status'] == 'deployed'
             and state['stage'] in ('helm-submitted', 'helm-returned', 'verified-ready-to-exit')
         ):
-            sealed = bool(self.console and state['stage'] == 'verified-ready-to-exit')
-            report.update(maintenanceExitReady=not self.console or bool(state.get('consoleVerified')),
+            sealed = bool((self.console or self.branch) and state['stage'] == 'verified-ready-to-exit')
+            report.update(maintenanceExitReady=(not self.console or bool(state.get('consoleVerified'))) and
+                                               (not self.branch or bool(state.get('branchVerified'))),
                           verified=self.verify_candidate(state, sealed=sealed))
             if self.console:
                 report['consoleVerificationRequired'] = not bool(state.get('consoleVerified'))
                 if state.get('consoleAttempts') and not state.get('consoleVerified'):
                     report['lastConsoleAttempt'] = state['consoleAttempts'][-1]['id']
+            if self.branch:
+                report['branchVerificationRequired'] = not bool(state.get('branchVerified'))
         else:
             self.verify_original_catalog(state)
         return report
@@ -981,6 +1025,10 @@ COMMIT;
                 'helm-returned',
                 'verified-ready-to-exit',
                 'maintenance-exit-recorded',
+                'rollback-submitted',
+                'rollback-returned',
+                'rollback-verified',
+                'rollback-exit-recorded',
             ):
                 report = self.inspect(state)
                 if 'verified' in report and state['stage'] in ('helm-submitted', 'helm-returned'):
@@ -991,10 +1039,8 @@ COMMIT;
             self.window()
             old = self.original_checks(catalog_file)
             packages = self.packages()
-            require(
-                set(verify_images(self.config, set(self.images.values()))) == set(self.images.values()),
-                'Unverified candidate registry image',
-            )
+            expected_images = set(self.images.values()) | packaged_branch_images(self.branch)
+            require(set(verify_images(self.config, expected_images))==expected_images, 'Unverified candidate registry image')
             guarded = self.guarded_uids(self.contract['protectedResources'])
             old_workloads = self.workloads('previous', old)
             before = self.metadata_read()
@@ -1111,16 +1157,23 @@ COMMIT;
         require(binding == self.console, 'Prepared Console identity or original credential source changed')
         return ca
 
+    def branch_binding(self, values):
+        proof, ca = branch_binding(self.contract['branchState'],self.contract['branchTarget'],self.package,self.config,
+                                   self.original,self.install_receipt,values,self.console_get)
+        require(proof==self.branch,'Prepared branch, Console or original Proxy identity changed')
+        return ca
+
     def verify_console(self, state, retry_id=None, mfa_file=None):
-        require(self.console and state['stage'] == 'verified-ready-to-exit', 'Verify the deployed candidate and original SQL first')
+        identity = self.console or self.branch
+        require(identity and state['stage'] == 'verified-ready-to-exit', 'Verify the deployed candidate and original SQL first')
         self.verify_candidate(state, sealed=True)
-        ca = self.console_binding(self.values)
+        ca = self.console_binding(self.values) if self.console else self.branch_binding(self.values)
         if state.get('consoleVerified'):
             return self.inspect(state)
         attempts = state.setdefault('consoleAttempts', [])
         require((not attempts and retry_id is None) or (attempts and retry_id == attempts[-1]['id']),
                 'Inspect the original Console attempt before explicitly starting a new login session')
-        login = self.console['login']
+        login = identity['login']
         projection = 'jsonpath={.metadata.uid}{"\\n"}{.data.admin-password}'
         uid, encoded = self.console_get(['get', 'secret', login['secret'], '-o', projection]).decode().split('\n')
         require(uid == login['uid'], 'Original Console credential identity changed')
@@ -1135,10 +1188,76 @@ COMMIT;
         attempt = {'id':secrets.token_hex(16), 'startedUnix':time.time()}
         attempts.append(attempt)
         self.persist(state, state['stage'])
-        proof = verify_session(self.console, ca, body)
+        proof = verify_session(identity, ca, body)
         proof.update(attempt=attempt['id'], observedUnix=time.time(), credentialUID=uid)
         self.verify_candidate(state, sealed=True)
         self.persist(state, state['stage'], consoleVerified=proof)
+        return self.inspect(state)
+
+    def verify_branch(self, state, fixture, retry_id=None, mfa_file=None):
+        require(self.branch and fixture and state['stage']=='verified-ready-to-exit',
+                'Verified release and original private order fixture required')
+        self.window()
+        require(digest(safe_path(fixture).read_bytes())==self.contract.get('branchOrderFixtureSHA256'),
+                'Order fixture differs from the reviewed activation contract')
+        if state.get('branchVerified'):
+            return self.inspect(state)
+        self.verify_console(state,retry_id,mfa_file)
+        ca=self.branch_binding(self.values)
+        proof=verify_original_order(self.branch,ca,fixture,self.contract['branchOrderFixtureSHA256'])
+        self.verify_candidate(state,sealed=True)
+        self.persist(state,state['stage'],branchVerified=proof)
+        return self.inspect(state)
+
+    def rollback_branch(self, state):
+        require(self.branch and state['stage'] in ('helm-submitted','helm-returned','verified-ready-to-exit',
+                                                  'rollback-submitted','rollback-returned','rollback-verified','rollback-exit-recorded'),
+                'No unsettled branch activation owns this rollback')
+        if state['stage'] in ('rollback-verified','rollback-exit-recorded'):
+            return self.inspect(state)
+        self.window()
+        history, values, manifest=self.snap()
+        revision=int(history['revision'])
+        previous,target=state['previousRevision'],state['targetRevision']
+        original_values=self.preview['original']['valuesSHA256']
+        def value_digest(record):
+            return digest(json.dumps(record,sort_keys=True,separators=(',',':')).encode())
+        def check_original(inputs,rendered):
+            require(value_digest(inputs)==original_values and manifest_digest(rendered,self.ns)==self.original['manifestDigest'],
+                    'Original Helm values or manifest changed')
+        def protected():
+            self.verify_original_catalog(state)
+            require(self.guarded_uids(self.contract['protectedResources'])==state['guardedUIDs'] and
+                    self.metadata_read()==state['originalMigrations'],'Original protected identities or metadata changed')
+        protected()
+        if state['stage'] not in ('rollback-submitted','rollback-returned'):
+            require(revision==target and history['status'] in ('deployed','failed') and history['chart']==self.preview['targetChart'],
+                    'Resolve the original Helm revision to a terminal owned state before rollback')
+            if history['status']=='deployed':
+                require(history.get('description')=='neon-control-upgrade '+state['id'],'Target release is not owned by this operation')
+            args=['--revision',str(target)]
+            require(json.loads(self.helm_read('get','values',self.name,*args,'-o','json'))==self.values and
+                    manifest_digest(self.helm_read('get','manifest',self.name,*args),self.ns)==self.preview['candidateManifestDigest'],
+                    'Target rollback revision differs from the reviewed activation')
+            args=['--revision',str(previous)]
+            check_original(json.loads(self.helm_read('get','values',self.name,*args,'-o','json')),
+                           self.helm_read('get','manifest',self.name,*args))
+            self.persist(state,'rollback-submitted')
+            command=[self.helm,'rollback',self.name,str(previous),'-n',self.ns,'--wait','--timeout','8m','--no-hooks']
+            with (self.op/'rollback.private.log').open('xb') as log:
+                rc=subprocess.run(command,env=self.env,stdout=log,stderr=subprocess.STDOUT,timeout=540).returncode
+            self.persist(state,'rollback-returned',rollbackExit=rc)
+            history,values,manifest=self.snap()
+        require(int(history['revision'])==target+1 and history['status']=='deployed' and
+                history.get('description')==f'Rollback to {previous}' and history['chart']==self.original['chart'],
+                'Original rollback result is unconfirmed')
+        check_original(values,manifest)
+        protected()
+        workloads=self.workloads('previous',state['originalCatalog'])
+        require({key:row['uid'] for key,row in workloads.items()}==state['deploymentUIDs'] and
+                self.business_read()==state['originalSQL'],'Original workloads or SQL did not recover')
+        require(self.snap()[0]==history,'Rollback changed during original SQL verification')
+        self.persist(state,'rollback-verified',rollback={'revision':target+1,'sql':state['originalSQL'],'observedUnix':time.time()})
         return self.inspect(state)
 
     def publish_console(self, state):
@@ -1171,6 +1290,9 @@ COMMIT;
             atomic_json(path, output)
 
     def finish(self, state, path):
+        if state['stage']=='rollback-exit-recorded':
+            require(state['exit']['sha256']==digest(safe_path(path).read_bytes()),'Rollback maintenance evidence changed')
+            return self.inspect(state)
         if state['stage'] == 'maintenance-exit-recorded':
             require(
                 state['exit']['sha256'] == digest(safe_path(path).read_bytes()),
@@ -1178,45 +1300,50 @@ COMMIT;
             )
             self.publish_console(state)
             return self.inspect(state)
-        require(
-            state['stage'] == 'verified-ready-to-exit',
-            'The deployed revision and original business data are not verified',
-        )
-        self.verify_candidate(state, sealed=True)
-        require(not self.console or state.get('consoleVerified'), 'Console login and CSRF settlement must complete first')
+        restored=state['stage']=='rollback-verified'
+        if restored:
+            require(self.inspect(state)['maintenanceExitReady'],'Original rollback must be settled before maintenance exit')
+            final_revision,checked=state['rollback']['revision'],state['rollback']['observedUnix']
+        else:
+            require(state['stage']=='verified-ready-to-exit','The deployed revision and original business data are not verified')
+            self.verify_candidate(state,sealed=True)
+            require(not self.console or state.get('consoleVerified'),'Console login and CSRF settlement must complete first')
+            require(not self.branch or state.get('branchVerified'),'The original branch business read must settle first')
+            final_revision,checked=self.preview['targetRevision'],state['verified']['observedUnix']
         witness = read(path)
         for k, v in {
             'operation': state['id'],
             'clusterUID': self.original['clusterUID'],
             'namespaceUID': self.original['namespaceUID'],
             'release': self.name,
-            'revision': self.preview['targetRevision'],
+            'revision': final_revision,
             'maintenance': state['maintenance'],
         }.items():
             require(witness[k] == v, 'Maintenance release witness belongs to a different operation')
         require(
             witness['status'] == 'released'
-            and state['verified']['observedUnix'] <= witness['observedUnix'] <= time.time()
+            and checked <= witness['observedUnix'] <= time.time()
             and isinstance(witness['reference'], str)
             and witness['reference'],
             'Invalid external maintenance release receipt',
         )
         self.persist(
             state,
-            'maintenance-exit-recorded',
+            'rollback-exit-recorded' if restored else 'maintenance-exit-recorded',
             exit={
                 'sha256': digest(safe_path(path).read_bytes()),
                 'reference': witness['reference'],
                 'observedUnix': witness['observedUnix'],
             },
         )
-        self.publish_console(state)
+        if not restored:
+            self.publish_console(state)
         return self.inspect(state)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('apply', 'inspect', 'verify-console', 'finish'))
+    parser.add_argument('action', choices=('apply', 'inspect', 'verify-console', 'verify-branch', 'rollback-branch', 'finish'))
     parser.add_argument('--site-operation', required=True, type=Path)
     parser.add_argument('--package', type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument('--preview', required=True, type=Path)
@@ -1225,6 +1352,7 @@ def main():
     parser.add_argument('--exit-receipt', type=Path)
     parser.add_argument('--retry-console-attempt', help='仅在上一登录回执未知时，引用该次原操作的 ID')
     parser.add_argument('--mfa-code-file', type=Path, help='已启用 MFA 的原账号本期验证码私有文件')
+    parser.add_argument('--branch-order-fixture', type=Path, help='受审批的原分支订单私有读回输入')
     args = parser.parse_args()
     os.umask(0o077)
     site = Site(args.package, args.site_operation, args.preview, args.contract)
@@ -1238,10 +1366,15 @@ def main():
                 result = site.inspect(state)
             elif args.action == 'verify-console':
                 result = site.verify_console(state, args.retry_console_attempt, args.mfa_code_file)
+            elif args.action == 'verify-branch':
+                result = site.verify_branch(state,args.branch_order_fixture,args.retry_console_attempt,args.mfa_code_file)
+            elif args.action == 'rollback-branch':
+                result = site.rollback_branch(state)
             else:
                 result = site.finish(state, args.exit_receipt)
     print(json.dumps(result, ensure_ascii=False))
-    if args.action == 'apply' and not (result['maintenanceExitReady'] or result.get('maintenanceExit') or result.get('consoleVerificationRequired')):
+    if args.action == 'apply' and not (result['maintenanceExitReady'] or result.get('maintenanceExit')
+                                       or result.get('consoleVerificationRequired') or result.get('branchVerificationRequired')):
         raise SystemExit(2)
 
 

@@ -65,6 +65,7 @@ class Site:
   for id in ('metadata','adapter','core','pageserver','gateway','control'):self.entries[id]['namespace']=ns
   self.entries['runtime-access']['namespace']=platform;auto['dsga']['vmNamespace']=ns;auto['dsga']['agent']['runtimeSelectionNamespace']=platform;gateway['dsga']['agentNamespace']=self.ns['agent'];access.update(workloadNamespace=ns,agentNamespace=self.ns['agent'],hostLeaseNamespace=ns)
   rawPrefix=platform+'-'+self.entries['runtime-access']['release'];prefix=rawPrefix if len(rawPrefix)<=48 else rawPrefix[:35].rstrip('-')+'-'+digest(rawPrefix.encode())[:12];access['nodeReadClusterRole']=prefix+'-nodes';control['dsga'].update(runtimeSelectionNamespace=platform,agentNamespace=self.ns['agent'],runtimeAccessRolePrefix=prefix,nodeReadClusterRole=access['nodeReadClusterRole']);control['api']['proxyHost']='proxy.'+ns+'.svc.'+self.domain;control['api']['computeControlHost']=self.entries['gateway']['release']+'.'+ns+'.svc';self.values['pageserver']['config']['clusterDomain']=self.domain
+  control['clusterDomain']=self.domain
   auto['dsga']['scheduler']['podProtectionNamespaces']=sorted({self.ns['agent'],self.ns['vmSystem'],platform})
   core['proxy']['computeAddress']='compute.'+ns+'.svc.'+self.domain+':'+core['proxy']['computeAddress'].rsplit(':',1)[1]
   for value,key in [(control['api'],'computeGatewayURL'),(auto['dsga']['agent'],'gatewayURL')]:

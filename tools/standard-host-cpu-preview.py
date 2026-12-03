@@ -51,24 +51,43 @@ def objects(raw):
     return result
 
 
-def project(old,node,model,reserve):
+FLOOR_MODE = 'original-ordinary-placement-snapshot-v1'
+
+
+def original_memory_budget(old, node, model, protocol):
     name=node['metadata']['name'];uid=node['metadata']['uid'];prefix=Path(__file__).resolve().parent
     spec=importlib.util.spec_from_file_location('original_site',prefix/'standard-site.py');site=importlib.util.module_from_spec(spec);spec.loader.exec_module(site)
-    require(model['protocol_version']==10 and isinstance(model['placements'],list) and model['binding']==old['binding'] and
+    require(model['protocol_version']==protocol and isinstance(model['placements'],list) and model['binding']==old['binding'] and
         old['binding']['node_name']==name and old['binding']['node_uid']==uid and model['profile']==old['profile'] and
         model['outside_bytes']==old['system_bytes'] and not old.get('cpu_accounting_upgrade_mode') and
-        'cpu_accounting_version' not in old['profile'],'Expected an intact original memory-only v10 domain')
-    require(type(reserve) is int and 0<reserve<cpu(node['status']['allocatable']['cpu']),'Explicit in-allocatable system CPU reserve required')
+        not old.get('memory_accounting_upgrade_mode') and 'cpu_accounting_version' not in old['profile'] and
+        'system_cpu_millicores' not in old['profile'] and 'host_memory_accounting_version' not in old['profile'],
+        'Expected an intact original memory-only v'+str(protocol)+' domain')
     baseline=site.host_bootstrap_row(node,old['binding'],old['profile'],old['system_bytes'])
     require(old['kubernetes_budget']==baseline['kubernetes_budget'],'Original Kubernetes memory policy drifted')
+    return site
+
+
+def project_floor(old,node,model):
+    original_memory_budget(old,node,model,5)
+    require(not old.get('placement_floor_upgrade_mode') and not model.get('holds') and
+            all(not any(row.get(key) for key in ('managed','vm_uid','vm_name','incarnation','settled','barrier','pod_memory_limit_bytes','cpu_accounting_version','committed_cpu_millicores')) for row in model['placements']),
+            'Original v5 Host contains nonordinary resources or a floor transition')
+    return dict(old,placement_floor_upgrade_mode=FLOOR_MODE)
+
+
+def project(old,node,model,reserve):
+    site=original_memory_budget(old,node,model,10)
+    require(type(reserve) is int and 0<reserve<cpu(node['status']['allocatable']['cpu']),'Explicit in-allocatable system CPU reserve required')
     profile=dict(old['profile'],cpu_accounting_version=1,system_cpu_millicores=str(reserve))
     new=copy.deepcopy(old);new['profile']=profile
+    new.pop('placement_floor_upgrade_mode',None)
     new['kubernetes_budget']=site.host_bootstrap_row(node,old['binding'],profile,old['system_bytes'])['kubernetes_budget']
     new['cpu_accounting_upgrade_mode']='original-placement-snapshot-v1'
     return new
 
 
-def verify_delta(before,after,role_namespace,oldrow,newrow):
+def verify_delta(before,after,role_namespace,oldrow,newrow,scheduler_image=None):
     cm=('ConfigMap',role_namespace,'scheduler-plugin-config');dep=('Deployment',role_namespace,'autoscale-scheduler')
     expect=copy.deepcopy(before)
     source=expect[cm]['data'];newsource=after[cm]['data'];key='autoscale-enforcer-config.json'
@@ -80,13 +99,20 @@ def verify_delta(before,after,role_namespace,oldrow,newrow):
     field='checksum/runtime-config';newhash=after[dep]['spec']['template']['metadata']['annotations'][field]
     require(re.fullmatch('[a-f0-9]{64}',newhash) and newhash!=before[dep]['spec']['template']['metadata']['annotations'][field],'Scheduler reload was not triggered')
     expect[dep]['spec']['template']['metadata']['annotations'][field]=newhash
-    require(expect==after,'Rendered delta exceeds one Scheduler ConfigMap and its checksum')
+    if scheduler_image is not None:
+        previous,candidate=scheduler_image
+        one,=[c for c in expect[dep]['spec']['template']['spec']['containers'] if c['name']=='autoscale-scheduler']
+        require(one['image']==previous and previous!=candidate and previous.partition('@')[0]==candidate.partition('@')[0]
+                and re.fullmatch(r'[^@]+@sha256:[a-f0-9]{64}',candidate),'Scheduler OCI lineage is not explicit')
+        one['image']=candidate
+    require(expect==after,'Rendered delta exceeds one Scheduler ConfigMap and its workload checksum or image')
 
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for key in ('site','request','chart','out'):p.add_argument('--'+key,type=Path,required=True)
     p.add_argument('--server-dry-run',action='store_true')
+    p.add_argument('--ordinary-floor',action='store_true')
     args=p.parse_args();os.umask(0o077)
     site,raw=document(args.site);req,_=document(args.request)
     require(req['apiVersion']=='neon-original-host-cpu/v1' and req['siteSHA256']==digest(raw) and
@@ -112,7 +138,10 @@ def main():
     require(req['nodeUID']==meta['uid'] and not meta.get('deletionTimestamp') and not node['spec'].get('unschedulable') and any(c['type']=='Ready' and c['status']=='True' for c in node['status']['conditions']),'Target Node not ready')
     values=json.loads(run(helm,'get','values',rel,'-n',ns,'--revision',rev,'-o','json'));rows=values['dsga']['scheduler']['nodes']
     selected=[v for v in rows if v['binding']['node_name']==name];require(len(selected)==1,'Expected one original configured Node');old=selected[0]
-    new=project(old,node,model,req['systemCPUMillicores']);b=old['binding'];lease=get('-n',b['namespace'],'get','lease',b['lease_name']);lm=lease['metadata'];ls=lease['spec']
+    new=project_floor(old,node,model) if args.ordinary_floor else project(old,node,model,req['systemCPUMillicores'])
+    successor=req['scheduler'].get('nextImage')
+    require(bool(successor)==args.ordinary_floor,'The ordinary floor phase requires its verified Scheduler image')
+    b=old['binding'];lease=get('-n',b['namespace'],'get','lease',b['lease_name']);lm=lease['metadata'];ls=lease['spec']
     require(lm['uid']==b['lease_uid']==req['leaseUID'] and not lm.get('deletionTimestamp') and
         any(o.get('controller') and o.get('uid')==meta['uid'] and o.get('kind')=='Node' for o in lm.get('ownerReferences',[])) and ls.get('holderIdentity'),'Original Host Owner/Lease required')
     import datetime as dt
@@ -126,19 +155,28 @@ def main():
         p=byuid.get(row['pod_uid']);require(p and p['metadata']['name']==row['pod_name'] and p['metadata']['namespace']==row['namespace'] and not p['metadata'].get('deletionTimestamp') and p['spec']['nodeName']==name,'Original ledger Pod changed')
         charged+=request_cpu(p);memory+=max(int(row['memory_bytes'])+int(row['host_overhead_bytes']),int(row.get('pod_memory_limit_bytes',0)))
     alloc=cpu(node['status']['allocatable']['cpu'])
-    live=sum(request_cpu(p) for p in pods if p['status'].get('phase') not in ('Succeeded','Failed'))
+    active=[p for p in pods if p['status'].get('phase') not in ('Succeeded','Failed')]
+    require({p['metadata']['uid'] for p in active}=={row['pod_uid'] for row in model['placements']},
+            'Authoritative active Pods differ from the old ledger')
+    live=sum(request_cpu(p) for p in active)
     require(max(charged+req['systemCPUMillicores'],live)+req['candidateCPUMilli']<=alloc and memory+int(old['system_bytes'])+req['candidateRunnerBytes']<=int(old['kubernetes_budget']['allocatable_bytes']),'Held or live Kubernetes budgets cannot cover the proposed node reserve and candidate')
     args.out.mkdir(mode=0o700,exist_ok=False);chart=str(args.chart.resolve(strict=True));vf=args.out/'original-values.private.json';vf.write_bytes(encode(values))
     version=json.loads(run('kubectl','version','-o','json'))['serverVersion']['gitVersion'].split('+')[0].lstrip('v')
     template=lambda f:objects(run(helm,'template',rel,chart,'-n',ns,'--kube-version',version,'-f',str(f)))
     original=objects(run(helm,'get','manifest',rel,'-n',ns,'--revision',rev));require(template(vf)==original,'Candidate Chart does not reproduce full original inventory')
-    rows[rows.index(old)]=new;vf=args.out/'next-values.private.json';vf.write_bytes(encode(values))
-    after=template(vf);verify_delta(original,after,role,old,new)
+    rows[rows.index(old)]=new
+    images=None
+    if args.ordinary_floor:
+        require(values['images']['scheduler']==req['scheduler']['image'],'Frozen Scheduler values differ from deployment')
+        images=(values['images']['scheduler'],successor)
+        values['images']['scheduler']=successor
+    vf=args.out/'next-values.private.json';vf.write_bytes(encode(values))
+    after=template(vf);verify_delta(original,after,role,old,new,images)
     cm=get('-n',role,'get','cm','scheduler-plugin-config');key='autoscale-enforcer-config.json'
     require(cm['data']==original['ConfigMap',role,'scheduler-plugin-config']['data'] and dep['spec']['template']['metadata']['annotations']['checksum/runtime-config']==original['Deployment',role,'autoscale-scheduler']['spec']['template']['metadata']['annotations']['checksum/runtime-config'],'Live Scheduler differs from original Helm manifest')
     if args.server_dry_run:
         run(helm,'upgrade',rel,chart,'-n',ns,'--dry-run=server','--hide-secret','-f',str(vf),timeout=80)
-    trace={'status':'SERVER_DRY_RUN' if args.server_dry_run else 'RENDER_VERIFIED','time':time.time(),'originalRevision':int(rev),'nodeUID':meta['uid'],'leaseUID':lm['uid'],'originalNodeRV':meta['resourceVersion'],'currentLeaseRV':lm['resourceVersion'],'hostLedgerSHA256':digest(raw_model.encode()),'heldPods':len(model['placements']),'heldCPUMilli':charged,'allActivePodRequestMilli':live,'heldPlacementBytes':memory,'old':old,'new':new,'nextValuesSHA256':digest(vf.read_bytes()),'mutatedResources':0}
+    trace={'status':'SERVER_DRY_RUN' if args.server_dry_run else 'RENDER_VERIFIED','time':time.time(),'originalRevision':int(rev),'nodeUID':meta['uid'],'leaseUID':lm['uid'],'originalNodeRV':meta['resourceVersion'],'currentLeaseRV':lm['resourceVersion'],'hostLedgerSHA256':digest(raw_model.encode()),'heldPods':len(model['placements']),'heldCPUMilli':charged,'allActivePodRequestMilli':live,'heldPlacementBytes':memory,'old':old,'new':new,'nextValuesSHA256':digest(vf.read_bytes()),'mutatedResources':0,'phase':'ordinary-floor-5-10' if args.ordinary_floor else 'cpu-10-11','schedulerImages':images,'originalManifestSHA256':digest(run(helm,'get','manifest',rel,'-n',ns,'--revision',rev))}
     (args.out/'preview.json').write_bytes(encode(trace));print(json.dumps({k:trace[k] for k in ('status','originalRevision','nodeUID','heldPods','heldCPUMilli','allActivePodRequestMilli','mutatedResources')}))
 
 

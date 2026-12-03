@@ -49,3 +49,31 @@ class LegacyHost(unittest.TestCase):
         self.m.verify_delta(before,after,'kube-system',self.old,new)
         after[dep]['spec']['template']['spec']['image']='other'
         with self.assertRaises(ValueError):self.m.verify_delta(before,after,'kube-system',self.old,new)
+
+
+    def test_original_floor_and_cpu_are_two_distinct_phases(self):
+        import json
+        m=dict(self.model,protocol_version=5,holds=[])
+        floor=self.m.project_floor(self.old,self.node,m)
+        self.assertEqual(floor.pop('placement_floor_upgrade_mode'),self.m.FLOOR_MODE)
+        self.assertEqual(floor,self.old)
+        floor=self.m.project_floor(self.old,self.node,m)
+        self.assertNotIn('placement_floor_upgrade_mode',self.m.project(floor,self.node,self.model,2000))
+        for value in ('vm_uid','settled','pod_memory_limit_bytes','managed'):
+            invalid=dict(m,placements=[{value:'unexpected'}])
+            with self.subTest(value=value),self.assertRaises(ValueError):
+                self.m.project_floor(self.old,self.node,invalid)
+        with self.assertRaises(ValueError):
+            self.m.project_floor(self.old,self.node,dict(m,holds=[{}]))
+        cm=('ConfigMap','kube-system','scheduler-plugin-config');dep=('Deployment','kube-system','autoscale-scheduler')
+        def objects(row, digest, image):
+            return {cm:{'data':{'autoscale-enforcer-config.json':json.dumps({'dsgaHost':{'nodes':[row]}})}},
+                    dep:{'spec':{'template':{'metadata':{'annotations':{'checksum/runtime-config':digest}},
+                                             'spec':{'containers':[{'name':'autoscale-scheduler','image':image}]}}}}}
+        old='registry.invalid/test@sha256:'+'a'*64
+        new='registry.invalid/test@sha256:'+'b'*64
+        before=objects(self.old,'a'*64,old);after=objects(floor,'b'*64,new)
+        self.m.verify_delta(before,after,'kube-system',self.old,floor,(old,new))
+        after[dep]['spec']['replicas']=2
+        with self.assertRaises(ValueError):
+            self.m.verify_delta(before,after,'kube-system',self.old,floor,(old,new))

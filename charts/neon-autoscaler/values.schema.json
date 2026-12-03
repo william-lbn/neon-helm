@@ -481,6 +481,7 @@
                   "system_bytes"
                 ],
                 "properties": {
+                  "placement_floor_upgrade_mode": {"type": "string", "const": "original-ordinary-placement-snapshot-v1"},
                   "cpu_accounting_upgrade_mode": {"type": "string", "const": "original-placement-snapshot-v1"},
                   "binding": {
                     "type": "object",

@@ -1,0 +1,15 @@
+{
+  "apiVersion": "neon-fixed-birth-control/v1",
+  "cacheOnlyTransitionsPreserved": true,
+  "control": "ca3c4c6560a1ab1d9732795d913e523d50eb7c7d",
+  "controlTree": "d43ce7ca87d3a933afc00cbccd55de98bad97309",
+  "parentArchiveSHA256": "97aae1bd7b26bd5eca180dc987b02120ffe1d5fb5a599450b63a333fa1548a65",
+  "parentHelm": "895459275b5221d67207df6073c6a0096bc5e57b",
+  "qualifiedComputePilot": "8da164b3c843d8f110965d2967bc1a765fd0a418",
+  "testSHA256": "ec03e3c1e8f891301af56771c0e8b1afd4ceb0a5ef97256e6a7c4d9db76fe6ca",
+  "workloads": {
+    "apiWorker": "registry.invalid/neon/dsga403-control-api@sha256:ecf8ba925e79137a1b5d580e07c744e9a947b3677f2ca3d2fb6bd72bd07d027a",
+    "pilot": "registry.invalid/neon/dsga403-control-compute-pilot@sha256:db16e3713dc94c29880c8e3452a4f5eb2fa55135bc1a30d6677825713d31ba37",
+    "web": "registry.invalid/neon/dsga403-control-web@sha256:dcff4a0ad8c4a6953c6393d196fd553a87e0a60217aa3a8de9668d70ba9c60c8"
+  }
+}

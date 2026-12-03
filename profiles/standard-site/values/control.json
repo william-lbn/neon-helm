@@ -30,7 +30,7 @@
     "existingSecret": "neon-control-plane-credentials",
     "image": {
       "pullPolicy": "IfNotPresent",
-      "reference": "registry.invalid/neon/dsga403-control-api@sha256:ef4eeb9d638fd3c1aa67090b4260f1df326b28309427ce55f2d0b06d6aa946a5"
+      "reference": "registry.invalid/neon/dsga403-control-api@sha256:ecf8ba925e79137a1b5d580e07c744e9a947b3677f2ca3d2fb6bd72bd07d027a"
     },
     "nodeSelector": {},
     "pgCASecret": "neon-control-proxy-public-ca",
@@ -74,14 +74,14 @@
     "runtimeHostnames": []
   },
   "dsga": {
+    "agentNamespace": "kube-system",
     "autoSuspensionEnabled": false,
     "createEnabled": false,
-    "runtimeCatalogSecret": "neon-dsga-runtime-catalog-v1",
-    "suspensionEnabled": false,
-    "runtimeSelectionNamespace": "neon-control-runtime",
-    "agentNamespace": "kube-system",
+    "nodeReadClusterRole": "neon-control-runtime-worker-nodes",
     "runtimeAccessRolePrefix": "neon-control-runtime-neon-runtime-access",
-    "nodeReadClusterRole": "neon-control-runtime-worker-nodes"
+    "runtimeCatalogSecret": "neon-dsga-runtime-catalog-v1",
+    "runtimeSelectionNamespace": "neon-control-runtime",
+    "suspensionEnabled": false
   },
   "fullnameOverride": "neon-control",
   "functions": {

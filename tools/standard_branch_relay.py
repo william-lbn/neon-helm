@@ -14,8 +14,34 @@ import urllib.request
 from standard_console import console_client
 
 
+DNS_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def service_dns(service, namespace, domain):
+    if not isinstance(domain, str):
+        raise ValueError('Explicit branch relay cluster domain required')
+    name = f'{service}.{namespace}.svc.{domain}'
+    if len(name) > 253 or not all(DNS_LABEL.fullmatch(label) for label in name.split('.')):
+        raise ValueError('Invalid branch relay service DNS')
+    return name
+
+
+def retained_cluster_domain(control, namespace):
+    # Older charts did not store clusterDomain. Their fully qualified Proxy
+    # host is checked against the original server certificate before use.
+    prefix = f'proxy.{namespace}.svc.'
+    proxy = control['api'].get('proxyHost')
+    if not isinstance(proxy, str) or not proxy.startswith(prefix):
+        raise ValueError('Original SQL Proxy Service DNS required')
+    domain = proxy.removeprefix(prefix)
+    service_dns('proxy', namespace, domain)
+    if 'clusterDomain' in control and control['clusterDomain'] != domain:
+        raise ValueError('Deployed clusterDomain differs from the original SQL Proxy Service DNS')
+    return domain
 
 
 def configure_branch_services(control, config, settings, image_prefix):
@@ -26,8 +52,6 @@ def configure_branch_services(control, config, settings, image_prefix):
         raise ValueError('branchServices accepts the pinned site PostgREST image')
     if not config.get('consolePublicOrigin', '').startswith('https://') or control['api'].get('cookieSecure') is not True:
         raise ValueError('Branch services require the original trusted HTTPS Console')
-    if config['clusterDomain'] != 'cluster.local':
-        raise ValueError('The current branch relay runtime resolves service DNS under cluster.local')
     auth, data, api = control['managedAuth'], control['dataAPI'], control['api']
     pinned = data.get('postgrestImage')
     if pinned and spec.get('postgrestImage', pinned) != pinned:
@@ -39,7 +63,9 @@ def configure_branch_services(control, config, settings, image_prefix):
     if api.get('pgTLSMode') != 'verify-full' or not api.get('pgCASecret'):
         raise ValueError('The original Writer requires the site Proxy CA')
     ns=settings['workloadNamespace']
-    proxy='proxy.'+ns+'.svc.'+config['clusterDomain']
+    domain=config['clusterDomain']
+    proxy=service_dns('proxy', ns, domain)
+    control['clusterDomain']=domain
     api['proxyHost']=proxy
     auth.update(enabled=True,labHTTP=False,publicOrigin=config['consolePublicOrigin'],pgCASecret=api['pgCASecret'],pgCAKey='ca.crt',pgServerName=proxy)
     data.update(enabled=True,labHTTP=False,verifyWriterTLS=True,postgrestImage=postgrest)
@@ -66,7 +92,8 @@ def issue(site, folder, identity, usage, key, ca, common_name='Neon branch relay
 def install_branch_trust(site):
     control=site.values['control']
     ns=site.entries['control']['namespace']
-    name=(control.get('fullnameOverride') or site.entries['control']['release']+'-control')[:50].rstrip('-')
+    name=(control.get('fullnameOverride') or site.entries['control']['release']+'-control')[:50].removesuffix('-')
+    client=service_dns(name+'-api', ns, site.config['clusterDomain'])
     def original_ca(name):
         key=site.state/'pki'/(name+'.key')
         cert=key.with_suffix('.crt')
@@ -78,7 +105,6 @@ def install_branch_trust(site):
         return key,cert
     server_key,server_ca=original_ca('branch-server-root')
     client_key,client_ca=original_ca('branch-client-root')
-    client=name+'-api.'+ns+'.svc.'+site.config['clusterDomain']
     leaf=issue(site,site.state/'pki/branch-control-client',client,'clientAuth',client_key,client_ca)
     data=dict(leaf,**{'ca.crt':server_ca.read_text()})
     name=control['branchRelayClientSecret']
@@ -156,7 +182,7 @@ def bind_branch(site, fixture):
     if rec['scope']!=orig:raise ValueError('Original branch binding changed')
     for prefix in ('neon-auth-','neon-da-'):
         service=prefix+orig['branch_id'][3:]
-        dns=service+'.'+ns+'.svc.'+site.config['clusterDomain']
+        dns=service_dns(service, ns, site.config['clusterDomain'])
         name=service+'-relay-tls'
         data=issue(site,pki/name,dns,'serverAuth',pki/'branch-server-root.key',ca)
         data['client-ca.crt']=clients.read_text()

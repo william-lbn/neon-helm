@@ -74,6 +74,7 @@ class BranchIntegration(unittest.TestCase):
 
     def test_product_drivers_use_original_writer_and_three_pins(self):
         self.configure()
+        self.assertEqual(self.control['clusterDomain'], 'cluster.local')
         self.assertEqual(self.control['managedAuth']['pgServerName'], 'proxy.original-namespace.svc.cluster.local')
         self.assertEqual(self.control['api']['pgCASecret'], self.control['managedAuth']['pgCASecret'])
         self.assertEqual(self.control['managedAuth']['publicOrigin'], origin)
@@ -93,6 +94,41 @@ class BranchIntegration(unittest.TestCase):
                 self.configure()
         with patch.dict(self.settings, {'branchServices':{'postgrestImage':images[1]}}), self.assertRaises(ValueError):
             self.configure()
+        for domain in ('invalid..domain', '-edge.invalid', 'x'*64+'.internal'):
+            with self.subTest(domain=domain), patch.dict(self.site.config, {'clusterDomain':domain}), self.assertRaises(ValueError):
+                self.configure()
+
+    def test_custom_domain_issues_client_and_branch_server_leafs(self):
+        domain = 'neon.test.internal'
+        self.site.config['clusterDomain'] = domain
+        self.control['fullnameOverride'] = 'tenant-' + 'x'*41 + '---suffix'
+        self.configure()
+        namespace = self.site.ns['workload']
+        self.assertEqual(self.control['clusterDomain'], domain)
+        self.assertEqual(self.control['managedAuth']['pgServerName'], f'proxy.{namespace}.svc.{domain}')
+        relay.install_branch_trust(self.site)
+        trust = self.site.report['branchRelayTrust']
+        expected_client = ('tenant-' + 'x'*41 + '--api.' + namespace + '.svc.' + domain)
+        self.assertEqual(trust['clientDNS'], expected_client)
+        scope = {k: fixture[k] for k in ('org_id','project_id','branch_id','writer_id')}
+        scope['timeline_sha256'] = relay.sha(fixture['timeline_id'].encode())
+        with patch.object(relay, 'observe_original', return_value=scope):
+            original = relay.bind_branch(self.site,fixture)
+            self.assertEqual(relay.bind_branch(self.site,fixture), original)
+        pki = self.site.state/'pki'
+        client = pki/'branch-control-client'/'tls.crt'
+        verify = lambda ca, purpose, host, cert: self.site.command(
+            'openssl','verify','-CAfile',str(pki/ca),'-purpose',purpose,'-verify_hostname',host,str(cert))
+        verify('branch-client-root.crt','sslclient',expected_client,client)
+        for name, leaf in original['leaves'].items():
+            host = f'{name.removesuffix("-relay-tls")}.{namespace}.svc.{domain}'
+            cert = pki/name/'tls.crt'
+            self.assertEqual(leaf['dns'],host)
+            verify('branch-server-root.crt','sslserver',host,cert)
+            with self.assertRaises(subprocess.CalledProcessError):
+                verify('branch-server-root.crt','sslserver',host.removesuffix(domain)+'cluster.local',cert)
+            with self.assertRaises(subprocess.CalledProcessError):
+                verify('branch-client-root.crt','sslserver',host,cert)
 
     def test_authorized_console_matches_all_original_identities(self):
         jar = http.cookiejar.CookieJar()
@@ -163,6 +199,7 @@ class BranchIntegration(unittest.TestCase):
         web_image=prefix+'web@sha256:'+'b'*64
         self.control['web']={'tlsSecret':'console-tls','image':{'reference':web_image}}
         self.control['api']['image']={'reference':api_image}
+        self.control['api']['proxyHost']='proxy.original-namespace.svc.neon.test.internal'
         profile=json.dumps(self.control).replace(prefix,source_prefix).encode()
         (path/'profile.json').write_bytes(profile)
         target=dict(consoleReceipt=str(path/'migration.json'),namespace='original-namespace',release='product',kubeconfig=str(path/'kubeconfig'),
@@ -185,20 +222,30 @@ class BranchIntegration(unittest.TestCase):
             bound=cls(target_file,path/'private',13)
             writer.assert_called_once()
             self.assertNotIn('web',bound.overlay)
+            self.assertEqual(bound.overlay['clusterDomain'],'neon.test.internal')
             with self.assertRaises(ValueError):
                 bound.bind(fixture)
             self.control['branchRelayClientSecret']=bound.overlay['branchRelayClientSecret']
             for k in ('managedAuth','dataAPI'):self.control[k].update(bound.overlay[k])
             bound.lock.close()
+            stale=cls(target_file,path/'private',13)
+            with self.assertRaises(ValueError):
+                stale.bind(fixture)
+            stale.lock.close()
+            self.control['clusterDomain']=bound.overlay['clusterDomain']
             bound=cls(target_file,path/'private',13)
             with patch.object(retained,'bind_branch',return_value={'verified':True}):
                 self.assertTrue(bound.bind(fixture)['verified'])
             bound.lock.close()
+            self.control['clusterDomain']='cluster.local'
+            with self.assertRaisesRegex(ValueError,'differs from the original SQL Proxy'):
+                cls(target_file,path/'private',13)
 
     def test_existing_writer_requires_original_secret_and_dns_name(self):
         site=self.site
+        site.config['clusterDomain']='neon.test.internal'
         key,ca=site.rootCA('original-proxy')
-        name='proxy.original-namespace.svc.cluster.local'
+        name='proxy.original-namespace.svc.neon.test.internal'
         certificate=relay.issue(site,site.state/'pki/proxy',name,'serverAuth',key,ca)['tls.crt']
         public={('ca','.metadata.uid'):'ca-uid',('proxy','.metadata.uid'):'proxy-uid',
                 ('ca','index .data "ca.crt"'):base64.b64encode(ca.read_bytes()).decode(),

@@ -9,7 +9,7 @@ import pathlib
 import re
 import tempfile
 
-from standard_branch_relay import bind_branch, configure_branch_services, install_branch_trust, sha
+from standard_branch_relay import bind_branch, configure_branch_services, install_branch_trust, retained_cluster_domain, service_dns, sha
 from standard_console import console_client
 from standard_contract import atomic_json, lock_state, private_state, safe_path
 
@@ -37,7 +37,7 @@ class RetainedSite:
     def verify_writer(self, target, api):
         ns = self.ns['workload']
         ca_secret = api['pgCASecret']
-        if (api['pgTLSMode'] != 'verify-full' or api['proxyHost'] != 'proxy.'+ns+'.svc.cluster.local'
+        if (api['pgTLSMode'] != 'verify-full' or api['proxyHost'] != service_dns('proxy',ns,self.config['clusterDomain'])
                 or self.public_field(ca_secret,'.metadata.uid') != target['writerCAUID']
                 or self.public_field(target['proxyTLSSecret'],'.metadata.uid') != target['proxyTLSUID']):
             raise ValueError('Original Proxy TLS identity differs from the retained target')
@@ -100,7 +100,7 @@ class RetainedSite:
             raise ValueError('Migrated Console root differs')
         self.entries = {'control': {'namespace':ns,'release':release}}
         self.values = {'control':values}
-        self.config = {'name':migration['site'],'clusterDomain':'cluster.local','consolePublicOrigin':access['origin']}
+        self.config = {'name':migration['site'],'clusterDomain':retained_cluster_domain(values,ns),'consolePublicOrigin':access['origin']}
         self.verify_writer(target, values['api'])
         if not self.report:
             self.report = {'site':migration['site'],'inputSHA256':sha(raw),'clusterUID':migration['clusterUID'],
@@ -129,17 +129,19 @@ class RetainedSite:
         images={'managedAuth':mapped(profile['managedAuth']['runtimeImage']),
                 'dataGateway':mapped(profile['dataAPI']['gatewayImage']),
                 'postgrest':mapped(profile['dataAPI']['postgrestImage'])}
-        self.observed = dict(client=values.get('branchRelayClientSecret'),auth=dict(values['managedAuth']),data=dict(values['dataAPI']))
+        self.observed = dict(domain=values.get('clusterDomain','cluster.local'),client=values.get('branchRelayClientSecret'),
+                             auth=dict(values['managedAuth']),data=dict(values['dataAPI']))
         values['managedAuth']['runtimeImage']=images['managedAuth']
         values['dataAPI'].update(gatewayImage=images['dataGateway'],postgrestImage=images['postgrest'])
         configure_branch_services(values,self.config,{'workloadNamespace':ns,'branchServices':{}},registry)
         self.api_web={field:mapped(profile[field]['image']['reference']) for field in ('api','web')}
-        self.overlay = {'branchRelayClientSecret':values['branchRelayClientSecret'],
+        self.overlay = {'clusterDomain':values['clusterDomain'],'branchRelayClientSecret':values['branchRelayClientSecret'],
                         'managedAuth':{k:values['managedAuth'][k] for k in ('enabled','labHTTP','runtimeImage','publicOrigin','pgCASecret','pgCAKey','pgServerName')},
                         'dataAPI':{k:values['dataAPI'][k] for k in ('enabled','labHTTP','verifyWriterTLS','gatewayImage','postgrestImage')}}
 
     def bind(self, fixture):
         if (any(self.values['control'][field]['image']['reference']!=reference for field,reference in self.api_web.items())
+                or self.observed['domain']!=self.overlay['clusterDomain']
                 or self.observed['client']!=self.overlay['branchRelayClientSecret']
                 or any(self.observed[side].get(key)!=value for side,flag in [('auth','managedAuth'),('data','dataAPI')]
                        for key,value in self.overlay[flag].items())):

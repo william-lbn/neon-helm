@@ -30,7 +30,8 @@ def digest(data):
     return sha256(data).hexdigest()
 
 
-def preview(package, state, out, catalog_file=None, installed_package=None, foundations=None, console_state=None):
+def preview(package, state, out, catalog_file=None, installed_package=None, foundations=None, console_state=None,
+            *, enable_pitr=False):
     os.umask(0o077)
     config_file = safe_path(state / 'config' / 'site.json')
     config = read(config_file)
@@ -43,6 +44,8 @@ def preview(package, state, out, catalog_file=None, installed_package=None, foun
     kind = 'catalog-only' if installed_package is not None else 'control-release'
     require(console_state is None or (kind == 'control-release' and catalog_file is None),
             'Activate Console HTTPS using the original installed Catalog')
+    require(not enable_pitr or (kind == 'control-release' and catalog_file is None and console_state is None),
+            'Activate historical restore separately with the original installed Catalog')
     chart = chart_package / 'control-plane-chart' / 'neon-control-plane'
     run(['sha256sum', '--check', '--strict', '--status', 'SHA256SUMS'], cwd=package)
     source = read(package / 'standard-source-lock.json')
@@ -84,6 +87,9 @@ def preview(package, state, out, catalog_file=None, installed_package=None, foun
         if kind == 'catalog-only':
             require(original['chart']==requested_chart,'Catalog-only mode must use the installed Chart version')
             images=installed_images(values)
+        if enable_pitr:
+            require(original['chart'] == requested_chart and images == installed_images(values),
+                    'Historical restore activation must preserve the original control Chart and images')
         require(not any(yaml.safe_load_all(run([helm, 'get', 'hooks', *release_scope]))), 'Control hooks require separate upgrade review')
         current_secret = values['dsga']['runtimeCatalogSecret']
         next_secret, next_hash = current_secret, original['catalogSHA256']
@@ -110,7 +116,7 @@ def preview(package, state, out, catalog_file=None, installed_package=None, foun
             get = lambda args: run(kube + scope + args)
             console, _ = certificate_binding(console_state, config['name'], original, values, get)
             console['login'] = login_binding(values, namespace, receipt, get)
-        wanted = activation_values(candidate_values(values, images, next_secret), console)
+        wanted = activation_values(candidate_values(values, images, next_secret, enable_pitr=enable_pitr), console)
         verified = verify_images(config, set(images.values()))
         require(set(verified) == set(images.values()), 'Registry did not verify each candidate image')
         # A new private directory prevents overwriting an earlier partial or complete preview.
@@ -123,7 +129,7 @@ def preview(package, state, out, catalog_file=None, installed_package=None, foun
                 and int(proposed['version']) == original['revision'] + 1, 'Unexpected server upgrade identity or hooks')
         rendered = proposed['manifest'].encode()
         diff = checked_changes(previous, rendered, namespace, release, original['chart'], requested_chart, images,
-                               current_secret, next_secret, console)
+                               current_secret, next_secret, console, enable_pitr=enable_pitr)
         if kind=='catalog-only':
             require(next_secret!=current_secret and not diff['chartLabelChanges']
                     and all(w['previous']==w['candidate'] for w in diff['workloads'].values()),'Catalog-only exceeds one original API reference')
@@ -140,6 +146,8 @@ def preview(package, state, out, catalog_file=None, installed_package=None, foun
                   'changes': diff, 'clusterChanged': False}
         if console:
             report['consoleActivation'] = console
+        if enable_pitr:
+            report['pitrActivation'] = True
         atomic_json(out / 'preview.json', report)
         return report
 
@@ -153,8 +161,11 @@ def main():
     parser.add_argument('--catalog-only-installed-package',type=Path,help='以原已部署包 Chart 单独切换 API Catalog')
     parser.add_argument('--foundation-receipts',type=Path,help='两项独立基础 Helm 操作的已结清私有收据目录')
     parser.add_argument('--console-certificate-state', type=Path, help='既有 Web Service 专用证书已就绪的原操作目录')
+    parser.add_argument('--enable-pitr', action='store_true', help='在单独维护事务中启用历史分支恢复，沿用原 Chart、镜像和 Catalog')
     args = parser.parse_args()
-    result = preview(args.package, args.site_operation, args.out, args.catalog_file,args.catalog_only_installed_package,args.foundation_receipts,args.console_certificate_state)
+    result = preview(args.package, args.site_operation, args.out, args.catalog_file,
+                     args.catalog_only_installed_package, args.foundation_receipts, args.console_certificate_state,
+                     enable_pitr=args.enable_pitr)
     print(json.dumps({'status': result['status'], 'originalRevision': result['original']['revision'],
                       'targetRevision': result['targetRevision'], 'objects': result['changes']['objects'],
                       'clusterChanged': False}))

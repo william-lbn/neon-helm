@@ -76,6 +76,10 @@ def generate(settings, output, profile=None, qualification=None):
         if type(reserve) is not int or not 0<reserve<2**63:
             raise ValueError('Explicit in-allocatable system CPU reservation is required for fixed-CPU Hosts')
         config['hostPolicy']['profile'].update(cpu_accounting_version=1, system_cpu_millicores=str(reserve))
+    if 'pitrEnabled' in settings:
+        if type(settings['pitrEnabled']) is not bool:
+            raise RuntimeError('pitrEnabled 必须为布尔值')
+        config['pitrEnabled'] = settings['pitrEnabled']
     config['sqlService'] = sql
     if entries:
         config['objectEntrances'] = {role: {k: v for k, v in entry.items() if k != 'tlsSecret'}

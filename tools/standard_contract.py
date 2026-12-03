@@ -65,6 +65,16 @@ def require_sql_node_port_free(port, services):
     require_node_port_free(port, services, 'SQL')
 
 
+def ready_control_policy(values, site):
+    """Apply site features only when the standard install enables resource creation."""
+    settings = values['api']
+    pitr = site.get('pitrEnabled', settings.get('pitrEnabled', False))
+    if type(pitr) is not bool:
+        raise RuntimeError('pitrEnabled 必须为布尔值')
+    settings.update(creationEnabled=True, pitrEnabled=pitr)
+    values['dsga'].update(createEnabled=True, suspensionEnabled=True)
+
+
 def safe_path(path):
     """先检查原始路径的每级目录，不能先 resolve 再判断链接。"""
     path = pathlib.Path(os.path.abspath(path))

@@ -204,13 +204,25 @@ def validate_catalog(lock, original_raw, candidate_raw, uid_for, transition=None
             require(expected and verified[kind, ns, name] == expected, 'Original site storage UID changed')
 
 
-def candidate_values(installed, images, catalog_secret):
+def candidate_values(installed, images, catalog_secret, *, enable_pitr=False):
     wanted = copy.deepcopy(installed)
     wanted['api']['image']['reference'] = images['api']
     wanted['web']['image']['reference'] = images['web']
     require(wanted['dsga']['runtimeCatalogSecret'], 'Installed API must already use a bound runtime Catalog')
     wanted['dsga']['runtimeCatalogSecret'] = catalog_secret
+    if enable_pitr:
+        require(wanted['api'].get('creationEnabled') is True and wanted['api'].get('pitrEnabled', False) is False,
+                'Historical restore activation requires enabled creation and disabled PITR')
+        wanted['api']['pitrEnabled'] = True
     return wanted
+
+
+def pitr_env(container, enabled):
+    name = 'NEON_V2_PITR_ENABLED'
+    expected = {'name': name, 'value': 'true' if enabled else 'false'}
+    entries = [entry for entry in container.get('env', []) if entry['name'] == name]
+    require(entries == [expected], 'Historical restore workload setting differs from the reviewed policy')
+    return entries[0]
 
 
 def reset_chart_label(before, after, old_chart, new_chart):
@@ -237,7 +249,8 @@ def catalog_ref(container):
     return refs[0]['valueFrom']['secretKeyRef']
 
 
-def control_changes(previous, candidate, namespace, release, old_chart, new_chart, images, old_secret, new_secret):
+def control_changes(previous, candidate, namespace, release, old_chart, new_chart, images, old_secret, new_secret,
+                    *, enable_pitr=False):
     old, new = objects(previous, namespace), objects(candidate, namespace)
     require(old.keys() == new.keys(), 'Upgrade would create or remove a release object')
     workloads = {}
@@ -263,6 +276,9 @@ def control_changes(previous, candidate, namespace, release, old_chart, new_char
             require(after['image'] == images[role], f'Unexpected candidate image for {role}')
             workloads[role] = {'name': key[3], 'previous': before['image'], 'candidate': after['image']}
             after['image'] = before['image']
+            if enable_pitr and role in ('api', 'worker'):
+                pitr_env(before, False)
+                pitr_env(after, True)['value'] = 'false'
             if role == 'api':
                 previous_ref, candidate_ref = catalog_ref(before), catalog_ref(after)
                 require(previous_ref == {'name': old_secret, 'key': 'catalog.json'}

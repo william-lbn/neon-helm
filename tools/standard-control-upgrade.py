@@ -24,6 +24,7 @@ from standard_control_upgrade import (
     installed_images,
     manifest_digest,
     objects,
+    pitr_env,
     require,
     site_images,
     validate_catalog,
@@ -88,7 +89,7 @@ def ready_pods(deployment, rows):
     return pods
 
 
-def check_workloads(changes, rows, field, catalog):
+def check_workloads(changes, rows, field, catalog, *, pitr_enabled=None):
     result = {}
     for role, expected in changes['workloads'].items():
         (deploy,) = [
@@ -105,8 +106,13 @@ def check_workloads(changes, rows, field, catalog):
                 catalog_ref(cont) == {'name': catalog, 'key': 'catalog.json'},
                 'Live API Catalog reference drift',
             )
+        verify_pitr = pitr_enabled is not None and role in ('api', 'worker')
+        if verify_pitr:
+            pitr_env(cont, pitr_enabled)
         for pod in ready_pods(deploy, rows):
             (spec,) = [c for c in pod['spec']['containers'] if c['name'] == role]
+            if verify_pitr:
+                pitr_env(spec, pitr_enabled)
             (live,) = [c for c in pod['status']['containerStatuses'] if c['name'] == role]
             actual = live['imageID'].removeprefix('docker-pullable://').rsplit('@', 1)[-1]
             require(
@@ -413,6 +419,13 @@ class Site:
         self.images = site_images(source, self.config['registry'], self.config['toolsImage'])
         self.scope = p.get('scope', 'control-release')
         self.console = p.get('consoleActivation')
+        self.pitr = p.get('pitrActivation', False)
+        require(type(self.pitr) is bool and self.contract.get('enablePitr', False) is self.pitr,
+                'Historical restore activation differs from the maintenance contract')
+        if self.pitr:
+            require(self.scope == 'control-release' and not self.catalog['changed'] and not self.console
+                    and not self.contract['forwardMigrations'] and o['chart'] == p['targetChart'],
+                    'Historical restore requires a separate change with original Chart, Catalog and metadata')
         require(bool(self.console) == bool(self.contract.get('consoleCertificateState'))
                 and (not self.console or (self.scope == 'control-release' and not self.catalog['changed'])),
                 'Console activation contract or proposed Catalog scope differs')
@@ -738,6 +751,7 @@ COMMIT;
             self.kube('get', 'deployment,replicaset,pod', '-o', 'json')['items'],
             field,
             catalog,
+            pitr_enabled=(field == 'candidate') if self.pitr else None,
         )
 
     def original_checks(self, catalog_file):
@@ -752,8 +766,12 @@ COMMIT;
             'Live release differs from original preview',
         )
         old = values['dsga']['runtimeCatalogSecret']
+        if self.pitr:
+            require(catalog_file is None and old == self.catalog['name'] and installed_images(values) == self.images,
+                    'Historical restore activation must preserve the installed images and Catalog')
         require(
-            activation_values(candidate_values(values, self.images, self.catalog['name']), self.console) == self.values,
+            activation_values(candidate_values(values, self.images, self.catalog['name'], enable_pitr=self.pitr),
+                              self.console) == self.values,
             'Installed values changed since preview',
         )
         held = self.verify_original_catalog({'originalCatalog': old})
@@ -800,6 +818,7 @@ COMMIT;
             old,
             self.catalog['name'],
             self.console,
+            enable_pitr=self.pitr,
         )
         require(changes == p['changes'], 'Reviewed workload changes differ')
         if self.preview.get('scope') == 'catalog-only':

@@ -134,11 +134,13 @@ def projected_manifest(previous, namespace, binding):
     return yaml.safe_dump_all(docs.values(), sort_keys=False)
 
 
-def checked_changes(previous, candidate, namespace, release, old_chart, new_chart, images, old_secret, new_secret, binding=None):
+def checked_changes(previous, candidate, namespace, release, old_chart, new_chart, images, old_secret, new_secret,
+                    binding=None, *, enable_pitr=False):
     if binding:
         require(old_secret == new_secret, 'A Console activation must retain the existing Catalog')
         previous = projected_manifest(previous, namespace, binding)
-    return control_changes(previous, candidate, namespace, release, old_chart, new_chart, images, old_secret, new_secret)
+    return control_changes(previous, candidate, namespace, release, old_chart, new_chart, images, old_secret, new_secret,
+                           enable_pitr=enable_pitr)
 
 
 def session_cookies(headers):

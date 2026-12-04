@@ -1,0 +1,16 @@
+{
+  "apiVersion": "neon-branch-relay-site-domain/v1",
+  "automaticServiceEnablement": false,
+  "control": "c681b37e062aad4055928dbce09b05d9d9b1a721",
+  "controlChartTree": "61d0161b4afeeeb25bd52e92190b09976abd3cf4",
+  "parentArchiveSHA256": "8c6c9a1017a7079f39ed5e17c58cb8b51a0e10306503a1b9f68c04ca130389c5",
+  "parentHelm": "93b55c4756bfb9ab17b1b0a8045db505fd595682",
+  "parentSourceLockSHA256": "fa2bdbdcec6bb2c96caf47417724f445fa265c37eac113b16cdd5bcfd24a57c8",
+  "qualifiedToolSource": "238ab50b30eba548f3fd02560cdb16b465fb81a8",
+  "testsSHA256": "fce3a527fd15d482d704ec7df5da2e4cad5370f074e81a724d76ef00fc4c7199",
+  "workloads": {
+    "apiWorker": "registry.invalid/neon/dsga403-control-api@sha256:c809bb399f18a6c9cf8228c02471fcb936075df334bfd8fdc7fe9cb5791733df",
+    "pilot": "registry.invalid/neon/dsga403-control-compute-pilot@sha256:f56aef87a7285aaf75ec034f7b7385f613c5ca43f2b7abaab99b5857a25a756e",
+    "web": "registry.invalid/neon/dsga403-control-web@sha256:dcff4a0ad8c4a6953c6393d196fd553a87e0a60217aa3a8de9668d70ba9c60c8"
+  }
+}

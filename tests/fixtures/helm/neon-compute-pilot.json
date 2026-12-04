@@ -1,0 +1,12 @@
+{
+  "contract": {
+    "namespace": "neon",
+    "requestKey": "pilot-11111111111111111111111111111111",
+    "candidateSHA256": "d34d97e45deca90b374b6408d656aa1dcf6e45ca08d3c3a9abb88baf7682d220"
+  },
+  "candidateJSON": "{\"offlineFixture\":true}",
+  "image": "registry.invalid/neon/dsga403-control-compute-pilot@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+  "serviceAccount": "offline-api",
+  "apiSecret": "offline-api-metadata",
+  "credentialsSecret": "offline-pilot-credentials"
+}

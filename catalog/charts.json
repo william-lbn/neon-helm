@@ -210,6 +210,19 @@
         "trusted control Worker identity",
         "site namespace and Host Lease names"
       ]
+    },
+    {
+      "name": "neon-compute-pilot",
+      "layer": "L4",
+      "role": "qualification",
+      "responsibility": "按照固定发行和原身份提交单个 Compute 资格项目并保留原操作回执",
+      "managesPVC": false,
+      "managesCRDs": false,
+      "externalInputs": [
+        "qualified runtime catalog digest",
+        "original API ServiceAccount and existing Secret",
+        "private pilot request and existing credential Secret"
+      ]
     }
   ],
   "qualification": {

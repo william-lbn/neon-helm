@@ -2,6 +2,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import unittest
+from uuid import NAMESPACE_URL, uuid5
 
 from standard_guest_successor import key,native,portable_material_hash,project
 from standard_control_upgrade import validate_catalog
@@ -17,6 +18,16 @@ class FourDiskUpgrade(unittest.TestCase):
             catalog=json.loads(Path(environ["NEON_GUEST_TEST_CATALOG"]).read_bytes())
         if len(catalog["releases"])!=4:
             self.skipTest("Four release rows required in this checkout")
+        # 站点生成时才绑定现场 UID，离线夹具使用稳定且按对象范围区分的合成 UID。
+        for row in catalog["releases"]:
+            creation = row["creation"]
+            storage = creation["storage"]
+            for uid_key, namespace, name_key in (
+                ("service_uid", creation["namespace"], "service_name"),
+                ("credential_secret_uid", storage["credential_namespace"], "credential_secret_name"),
+            ):
+                if not storage[uid_key]:
+                    storage[uid_key] = str(uuid5(NAMESPACE_URL, "/".join((uid_key, namespace, storage[name_key]))))
         self.catalog=catalog
         self.binding={"apiVersion":"neon-standard-guest-successor/v1","rows":{}}
         for i,row in enumerate(catalog["releases"],1):
@@ -55,6 +66,12 @@ class FourDiskUpgrade(unittest.TestCase):
         new["releases"][0]=self.catalog["releases"][0]
         with self.assertRaises(ValueError):self.run_check(self.catalog,new)
 
+    def test_unconfirmed_live_storage_identity_rejected(self):
+        candidate = project(self.catalog, self.binding)
+        with self.assertRaisesRegex(ValueError, "Original site storage UID changed"):
+            validate_catalog(self.lock, json.dumps(self.catalog).encode(), json.dumps(candidate).encode(),
+                             lambda kind, namespace, name: "different-live-uid")
+
     def test_helper_swap_and_previous_native_rejected(self):
         other=deepcopy(self.catalog)
         native(other["releases"][0])["array_helper_protocol_version"]=2
@@ -64,7 +81,10 @@ class FourDiskUpgrade(unittest.TestCase):
         with self.assertRaises(ValueError):project(other,self.binding)
 
     def test_relocated_project_and_site_wiring(self):
-        original=json.loads(json.dumps(self.catalog).replace("10.11.9.236:5000/neon/","registry.example/alternate/"))
+        first = self.catalog["releases"][0]["creation"]["image"]
+        registry_project = first.rsplit("/", 1)[0] + "/"
+        original = json.loads(json.dumps(self.catalog).replace(registry_project, "registry.example/alternate/"))
+        self.assertNotEqual(original["releases"][0]["creation"]["image"], first)
         for row in original["releases"]:
             row["region"]="other-region"
         candidate=project(original,self.binding)

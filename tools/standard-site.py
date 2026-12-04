@@ -109,18 +109,6 @@ class Site:
   if immutable:obj['immutable']=True
   return self.create(obj)
  def preflight(self):
-  from standard_neonvm_crd import supply,transition,VM
-  package=pathlib.Path(__file__).resolve().parents[1]
-  target,entry,crdSource=supply(package)
-  sourceLock=package/'standard-source-lock.json'
-  if sourceLock.exists() and json.loads(sourceLock.read_bytes()).get('neonvmCRDs')!=crdSource:
-   raise RuntimeError('Standard package NeonVM CRD source lock differs')
-  chart=(self.base/self.entries['neonvm']['chart']).resolve()
-  if digest((chart/'crds/neonvm.yaml').read_bytes())!=crdSource['bundleSHA256']:
-   raise RuntimeError('Selected NeonVM Chart CRDs differ from the release')
-  retained=self.get('crd',VM)
-  if retained and transition(retained,target,entry)[0]:
-   raise RuntimeError('Existing NeonVM CRD requires the reviewed standard-neonvm-crd.py transition')
   version=self.kube('version')['serverVersion'];minor=re.sub('[^0-9]','',version['minor'])
   if version['major']!='1' or minor!=self.config['kubernetesMinor']:raise RuntimeError('实际 Kubernetes 版本与显式站点及发行资格不一致，尚未创建产品资源')
   if 'computeQualification' in self.config:
@@ -153,6 +141,19 @@ class Site:
     for item in value:collect(item)
    elif isinstance(value,str) and '@sha256:' in value:refs.add(value)
   collect(self.values);catalog=json.loads((self.base/self.config['catalogTemplate']).read_text());collect(catalog);refs,deferred=preflight_image_references(self.config,self.values,catalog);self.report['nonSiteValueReferencesDeferredToRender']=deferred;self.checkImages(refs)
+  # 核验声明的入口和镜像后再核对已安装 CRD，仍须在任何新建资源前完成。
+  from standard_neonvm_crd import supply,transition,VM
+  package=pathlib.Path(__file__).resolve().parents[1]
+  target,entry,crdSource=supply(package)
+  sourceLock=package/'standard-source-lock.json'
+  if sourceLock.exists() and json.loads(sourceLock.read_bytes()).get('neonvmCRDs')!=crdSource:
+   raise RuntimeError('Standard package NeonVM CRD source lock differs')
+  chart=(self.base/self.entries['neonvm']['chart']).resolve()
+  if digest((chart/'crds/neonvm.yaml').read_bytes())!=crdSource['bundleSHA256']:
+   raise RuntimeError('Selected NeonVM Chart CRDs differ from the release')
+  retained=self.get('crd',VM)
+  if retained and transition(retained,target,entry)[0]:
+   raise RuntimeError('Existing NeonVM CRD requires the reviewed standard-neonvm-crd.py transition')
   preflight_entries(self)
   for storageClass in storageClasses:
    if not self.get('storageclass',storageClass):raise RuntimeError('声明的存储类不存在；尚未创建产品资源')

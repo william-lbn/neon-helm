@@ -8,10 +8,14 @@ import unittest
 from standard_guest_successor import identity,key,native,portable_material_hash,project,validate
 from standard_guest_clock import project_clock
 
-OLD_PATH=Path(sys.argv.pop(1))
-DATA=OLD_PATH.read_bytes()
-OLD=json.loads(DATA)
-assert sha256(DATA).hexdigest()=="c29ded7cdda1f8f7cfd927ef91b542b3150760f8219fbf9a5ee6b1d1cc62145a"
+PORTABLE_CATALOG = Path(__file__).resolve().parents[1] / "profiles/standard-site/runtime-catalog-template.json"
+OLD_PATH = PORTABLE_CATALOG
+if __name__ == "__main__" and len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+    OLD_PATH = Path(sys.argv.pop(1))
+DATA = OLD_PATH.read_bytes()
+OLD = json.loads(DATA)
+if OLD_PATH != PORTABLE_CATALOG:
+    assert sha256(DATA).hexdigest() == "c29ded7cdda1f8f7cfd927ef91b542b3150760f8219fbf9a5ee6b1d1cc62145a"
 
 def dig(value):
     return sha256(value.encode()).hexdigest()

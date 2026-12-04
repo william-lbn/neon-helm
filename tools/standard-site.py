@@ -252,9 +252,26 @@ class Site:
    if result.returncode:raise RuntimeError('Helm application failed; inspect original release history')
   self.phase(phase,apply)
  def trustGateway(self):
-  e=self.entries['gateway'];p=self.values['gateway']['dsga']['pki'];name=p.get('rootSecretName') or (e['release']+'-dsga-root-ca')[:63].rstrip('-');secret=self.kube('-n',e['namespace'],'get','secret',name);ca=base64.b64decode(secret['data']['tls.crt']).decode();cert=self.state/'gateway-root-public.crt';cert.write_text(ca);text=self.command('openssl','x509','-in',str(cert),'-text','-noout').decode()
+  entry=self.entries['gateway'];gateway=self.values['gateway']['dsga'];pki=gateway['pki'];namespace=entry['namespace']
+  root_name=pki.get('rootSecretName') or (entry['release']+'-dsga-root-ca')[:63].rstrip('-')
+  leaf_name=gateway['tlsSecret']
+  if root_name==leaf_name:raise RuntimeError('Gateway root and leaf Secret must differ')
+  def certificate(secret):
+   value=self.command('kubectl','-n',namespace,'get','secret',secret,'-o',r'jsonpath={.data.tls\.crt}')
+   return base64.b64decode(value,validate=True)
+  ca=certificate(root_name);leaf=certificate(leaf_name)
+  ca_file=self.state/'gateway-root-public.crt';ca_file.write_bytes(ca)
+  leaf_file=self.state/'gateway-leaf-public.crt';leaf_file.write_bytes(leaf)
+  text=self.command('openssl','x509','-in',str(ca_file),'-text','-noout').decode()
   if 'CA:TRUE' not in text or 'Certificate Sign' not in text:raise RuntimeError('Gateway trust requires a signing CA')
-  p['agentCABundle']=ca;self.private('gateway-trust-values.private.json',self.values['gateway']);self.report['gatewayPublicCASHA256']=digest(ca.encode());self.save()
+  service_host=entry['release']+'.'+namespace+'.svc'
+  for url,port in ((self.values['control']['api']['computeGatewayURL'],8443),(self.values['autoscaler']['dsga']['agent']['gatewayURL'],8444)):
+   endpoint=urllib.parse.urlsplit(url)
+   if (endpoint.scheme,endpoint.hostname,endpoint.port)!=('https',service_host,port):raise RuntimeError('Gateway Service routes differ from the release')
+  self.command('openssl','verify','-CAfile',str(ca_file),'-purpose','sslserver','-verify_hostname',service_host,str(leaf_file))
+  pki['agentCABundle']=ca.decode('ascii');self.private('gateway-trust-values.private.json',self.values['gateway'])
+  self.report.update(gatewayPublicCASHA256=digest(ca),gatewayPublicLeafSHA256=digest(leaf),gatewayServiceHost=service_host)
+  self.save()
  def eligibleNodes(self):
   selected=[]
   for n in self.kube('get','nodes')['items']:

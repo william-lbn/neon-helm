@@ -13,7 +13,7 @@
   },
   "image": {
     "pullPolicy": "IfNotPresent",
-    "reference": "registry.invalid/neon/neon-compute-management-gateway@sha256:4a144b091c90d058df7bb5facaf0d5128cdc1dd12e61ca8fd3a8bba2bdc3b5f6"
+    "reference": "registry.invalid/neon/neon-compute-management-gateway@sha256:fa5fc7de01e3beb939d423a195a5939992893fec5b48bc98c92d80ac01282068"
   },
   "placement": {
     "allowedNodeNames": [],
@@ -28,5 +28,8 @@
         "operator": "DoesNotExist"
       }
     ]
+  },
+  "service": {
+    "type": "ClusterIP"
   }
 }

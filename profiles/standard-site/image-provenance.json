@@ -71,13 +71,14 @@
       "sourceCommit": "38c0139d0f5cc8e1822a81095e6e3de12c4120b8"
     },
     "autoscaler-agent": {
-      "baseManifest": "sha256:f592d92d904e6ac7a2e7a9b7a9cb581340a7e415095b12438068c0916bef7f4e",
-      "config": "sha256:e35d5ca4c0f6325a22f05d530578ac19bd861d520f8065dc65c965b52451fd16",
-      "elfSHA256": "d33b2af129cc7375e9847516ae3a8152b582367e1cb6699c09ba9bad5ca80605",
+      "baseManifest": "sha256:28953d202462372e6fda86220ac84cd4ead1661235ef095585c66f1dfe1f0472",
+      "config": "sha256:42075be93265b0bcb33286b4403ffac367a9c109aa2b89d7460c97feb784e007",
+      "elfSHA256": "4d8cdd3e8712b78fc965f8dc373b02a0b0f6152394f3c68dcf8e0f53485599eb",
       "originalRotationReference": "registry.invalid/neon/autoscaler-agent@sha256:fd04bb1a6fef63f4c17b6e7838be49c1236da6da257a9cd51528975207c3287e",
-      "reference": "registry.invalid/neon/autoscaler-agent@sha256:28953d202462372e6fda86220ac84cd4ead1661235ef095585c66f1dfe1f0472",
-      "sourceCommit": "fab87facafe3c9f3a147f9a06d3926438bfee53e",
-      "sourceParent": "aed9ca58780c7aa06d88e82c7147369e20d02b2b"
+      "reference": "registry.invalid/neon/autoscaler-agent@sha256:90ed4afb0fe421632086cbce9206766b5a65d50896da52a51481b10ac4a755c0",
+      "sourceCommit": "528b73741116c8c67c58cd273199e8567135527c",
+      "sourceParent": "fab87facafe3c9f3a147f9a06d3926438bfee53e",
+      "sourceTree": "68b2b43f53787bcfb4904287e92e2a1aa2b0d05f"
     },
     "dsga-platform-qualifier": {
       "baseManifest": "sha256:6f21bec144a9b140e5a56ff11ac3eaf095db6ce6ba1690fbd223acad2aaa9ab1",
@@ -141,6 +142,15 @@
       "config": "sha256:f142deb9ab0571aba3b3dddf0ed5575771de8f93e3213c6b5ad64a94013e0210",
       "reference": "registry.invalid/neon/vm-kernel-normal@sha256:4dd029e4fba607b281810d33da256e51bd14ef6a88618a5d7dd783831c39439f",
       "vmlinuzSHA256": "2a4667d7c89f56d2857ee3c171484f48a677ea4ec6c4bfc335e726bfef1176a2"
+    },
+    "neon-compute-management-gateway": {
+      "reference": "registry.invalid/neon/neon-compute-management-gateway@sha256:fa5fc7de01e3beb939d423a195a5939992893fec5b48bc98c92d80ac01282068",
+      "sourceCommit": "73010100d02e3354912fffcafcc9c2f259f42edf",
+      "sourceTree": "894639f22ee7059de3679e66fab2906b5f16df3a",
+      "baseManifest": "sha256:ccbfad928775f2edb4bf9c3fd688184a7a6005bac9e01a13018616ebe9173172",
+      "config": "sha256:ef7d4452301022b25732992443444542eebf6db636bd5a221d7d66f8fdae2194",
+      "elfSHA256": "33b7aa6c4d94ff7546c89f8d8554f6f57b700c7cea5795839f57abb4470fe9c6",
+      "chartVersion": "0.1.32"
     }
   },
   "guestQualifiers": {

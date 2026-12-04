@@ -1,0 +1,65 @@
+{
+  "apiVersion": "neon-standard-qualified-site-control/v1",
+  "parentArchiveSHA256": "b41f1345f7cdb1705e4366f3e4a853471b30bcd6cb6435c69bb2f358ac7ccc50",
+  "parentSourceLockSHA256": "2dc9abbd4e69d456cfe30301c1a8703d59a233458a311c624c4268e5d9014e12",
+  "parentHelm": "e3d69d76b1828985b983bc29003445802f6cfa44",
+  "siteToolSource": "f619084e329ab6237a25f109640db15127c90ee8",
+  "controlPlaneCommit": "e66b4247ffe7588964bdfdf06ec0b370025822ab",
+  "controlChartTree": "be88f4ec994948c4fdc51acddfd2e72bf48d1c8f",
+  "workloadImages": {
+    "apiWorker": "registry.invalid/neon/dsga403-control-api@sha256:36606dc666150f7635e413437434bf53c34700656747d447c1703d519f6b4761",
+    "dataGateway": "registry.invalid/neon/dsga403-data-gateway@sha256:350c98c2ac0987e4ef41b73583e01e90751ee86c00e83c00513bdfcce026a4ed",
+    "managedAuth": "registry.invalid/neon/dsga403-managed-auth@sha256:7d961b2d2a0f54093d8ab3ea6d6fed82e1272ba2010f5e99e0148884edf08608",
+    "postgrest": "registry.invalid/neon/dsga403-postgrest@sha256:c870421b4eb0d7b38ed3f2768d0d88bbb491128665240d31f1c8804bd29143e4",
+    "storageGateway": "registry.invalid/neon/dsga403-storage-gateway@sha256:48939a93f8f1a5f1af182cd083679b668322eb988ec7a2bc47443a618f5a85bb",
+    "web": "registry.invalid/neon/dsga403-control-web@sha256:dcff4a0ad8c4a6953c6393d196fd553a87e0a60217aa3a8de9668d70ba9c60c8"
+  },
+  "branchRuntimeSource": "9388672054e21d72393d1543074044d67bc47392",
+  "branchServicesDefault": "dormant",
+  "forwardMigrations": [
+    900000110
+  ],
+  "migrationFiles": [
+    {
+      "version": 900000110,
+      "path": "api/internal/control/migrations/900000110_dsga_qualification_failure_diagnostic.sql",
+      "sha256": "ef631ad1e8a6cdbd476c1ebfe803153f61f6c67555f4d6cb9793c4f5faf13a08"
+    }
+  ],
+  "managementGateway": {
+    "asset": {
+      "reference": "registry.invalid/neon/neon-compute-management-gateway@sha256:fa5fc7de01e3beb939d423a195a5939992893fec5b48bc98c92d80ac01282068",
+      "sourceCommit": "73010100d02e3354912fffcafcc9c2f259f42edf",
+      "sourceTree": "894639f22ee7059de3679e66fab2906b5f16df3a",
+      "baseManifest": "sha256:ccbfad928775f2edb4bf9c3fd688184a7a6005bac9e01a13018616ebe9173172",
+      "config": "sha256:ef7d4452301022b25732992443444542eebf6db636bd5a221d7d66f8fdae2194",
+      "elfSHA256": "33b7aa6c4d94ff7546c89f8d8554f6f57b700c7cea5795839f57abb4470fe9c6",
+      "chartVersion": "0.1.32"
+    },
+    "chart": "charts/compute-management-gateway",
+    "chartTree": "1b474cfb7710a68cab2a0de1df591831a23ff5ad",
+    "clientCASecret": "neon-dsga-management-ca",
+    "listeners": [
+      8443,
+      8444
+    ]
+  },
+  "ownerAgent": {
+    "apiVersion": "neon-standard-owner-agent-successor/v1",
+    "asset": {
+      "baseManifest": "sha256:28953d202462372e6fda86220ac84cd4ead1661235ef095585c66f1dfe1f0472",
+      "config": "sha256:42075be93265b0bcb33286b4403ffac367a9c109aa2b89d7460c97feb784e007",
+      "elfSHA256": "4d8cdd3e8712b78fc965f8dc373b02a0b0f6152394f3c68dcf8e0f53485599eb",
+      "originalRotationReference": "registry.invalid/neon/autoscaler-agent@sha256:fd04bb1a6fef63f4c17b6e7838be49c1236da6da257a9cd51528975207c3287e",
+      "reference": "registry.invalid/neon/autoscaler-agent@sha256:90ed4afb0fe421632086cbce9206766b5a65d50896da52a51481b10ac4a755c0",
+      "sourceCommit": "528b73741116c8c67c58cd273199e8567135527c",
+      "sourceParent": "fab87facafe3c9f3a147f9a06d3926438bfee53e",
+      "sourceTree": "68b2b43f53787bcfb4904287e92e2a1aa2b0d05f"
+    },
+    "reference": "registry.invalid/neon/autoscaler-agent@sha256:90ed4afb0fe421632086cbce9206766b5a65d50896da52a51481b10ac4a755c0",
+    "source": "528b73741116c8c67c58cd273199e8567135527c",
+    "sourceParent": "fab87facafe3c9f3a147f9a06d3926438bfee53e",
+    "tree": "68b2b43f53787bcfb4904287e92e2a1aa2b0d05f",
+    "harborSHA256": "e8ef104e2800b159efa75093b16219b8d791ec0d9548b308305a966201d630ec"
+  }
+}

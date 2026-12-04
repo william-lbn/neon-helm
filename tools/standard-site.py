@@ -6,6 +6,7 @@ from standard_contract import OperationContract,atomic_json,private_state,lock_s
 from standard_contract import require_node_port_free,require_sql_node_port_free,sql_certificate_san,validate_sql_service
 from standard_console import console_identity,install_console_certificate
 from standard_branch_relay import install_branch_trust,bind_branch
+from standard_branch_issuer import platform as branch_issuer_platform, verify_ready as verify_branch_issuer
 from standard_object_entries import preflight_entries
 from standard_object_tls import object_tls_mode,prepare_credentials as prepare_object_credentials
 
@@ -65,7 +66,6 @@ class Site:
   for id in ('metadata','adapter','core','pageserver','gateway','control'):self.entries[id]['namespace']=ns
   self.entries['runtime-access']['namespace']=platform;auto['dsga']['vmNamespace']=ns;auto['dsga']['agent']['runtimeSelectionNamespace']=platform;gateway['dsga']['agentNamespace']=self.ns['agent'];access.update(workloadNamespace=ns,agentNamespace=self.ns['agent'],hostLeaseNamespace=ns)
   rawPrefix=platform+'-'+self.entries['runtime-access']['release'];prefix=rawPrefix if len(rawPrefix)<=48 else rawPrefix[:35].rstrip('-')+'-'+digest(rawPrefix.encode())[:12];access['nodeReadClusterRole']=prefix+'-nodes';control['dsga'].update(runtimeSelectionNamespace=platform,agentNamespace=self.ns['agent'],runtimeAccessRolePrefix=prefix,nodeReadClusterRole=access['nodeReadClusterRole']);control['api']['proxyHost']='proxy.'+ns+'.svc.'+self.domain;control['api']['computeControlHost']=self.entries['gateway']['release']+'.'+ns+'.svc';self.values['pageserver']['config']['clusterDomain']=self.domain
-  control['clusterDomain']=self.domain
   auto['dsga']['scheduler']['podProtectionNamespaces']=sorted({self.ns['agent'],self.ns['vmSystem'],platform})
   core['proxy']['computeAddress']='compute.'+ns+'.svc.'+self.domain+':'+core['proxy']['computeAddress'].rsplit(':',1)[1]
   for value,key in [(control['api'],'computeGatewayURL'),(auto['dsga']['agent'],'gatewayURL')]:
@@ -162,6 +162,7 @@ class Site:
   if self.values['neonvm'].get('network',{}).get('secondary',{}).get('enabled',True):required+=['ippools.whereabouts.cni.cncf.io']
   for crd in required:
    if not self.get('crd',crd):raise RuntimeError('Missing declared platform prerequisite '+crd)
+  branch_issuer_platform(self)
   if self.get('crd','virtualmachines.vm.neon.tech') and self.kube('get','virtualmachines.vm.neon.tech','-A')['items']:raise RuntimeError('Existing VM requires original retirement')
   for n in self.kube('get','nodes')['items']:
    if any(k in n['metadata'].get('annotations',{}) for k in ('internal.autoscaling.neon.tech/dsga-host-ledger-v1','internal.autoscaling.neon.tech/dsga-host-origin-v1','internal.autoscaling.neon.tech/dsga-host-decommission-v1')):raise RuntimeError('Fresh install requires confirmed completion of the original Host domain cleanup')
@@ -350,7 +351,9 @@ class Site:
   ps=self.values['core']['storageController']['externalManagedPageserver'];ps['serviceUID']=self.kube('-n',self.ns['workload'],'get','service',ps['serviceName'])['metadata']['uid'];self.helmApply('core','core-pending-adapter',False);self.phase('bind-new-storage-identities',self.wireStorage);self.values['adapter']=json.loads((self.state/'adapter-bound-values.private.json').read_text());self.helmApply('adapter')
   for id in ('core','pageserver','gateway','metadata','neonvm'):self.phase('rollout-'+id,lambda id=id:self.rollout(id))
   self.phase('discover-and-bind-new-hosts',self.hosts);hosts=json.loads((self.state/'hosts.private.json').read_text());self.values.update(hosts);self.phase('private-owner-socket-directories',self.prepareSockets);self.helmApply('runtime-access');self.helmApply('autoscaler','autoscaler-agent-warmup');self.phase('agent-warmup-ready',lambda:self.rollout('autoscaler'));self.phase('freeze-first-host-cas',self.activateHosts);self.values['autoscaler']=json.loads((self.state/'host-activation-values.private.json').read_text());self.helmApply('autoscaler','autoscaler-host-activation');self.phase('confirm-original-host-cas',self.verifyHosts);self.phase('bind-new-runtime-catalog',self.catalog)
-  control=self.values['control'];ready_control_policy(control,self.config);self.helmApply('control');self.phase('control-runtime-ready',lambda:self.rollout('control'));self.report.update(status='installed',oldRuntimeLeaseOrServiceIdentityReused=False,existingPhysicalNodeUIDsObserved=True,businessE2E='NOT_RUN');self.save();print(json.dumps({'status':'installed','receipt':str(self.receipt),'businessE2E':'NOT_RUN'}))
+  control=self.values['control'];ready_control_policy(control,self.config);self.helmApply('control');self.phase('control-runtime-ready',lambda:self.rollout('control'))
+  if control.get('branchRelayCertificates'):self.phase('branch-relay-issuer-ready',lambda:verify_branch_issuer(self))
+  self.report.update(status='installed',oldRuntimeLeaseOrServiceIdentityReused=False,existingPhysicalNodeUIDsObserved=True,businessE2E='NOT_RUN');self.save();print(json.dumps({'status':'installed','receipt':str(self.receipt),'businessE2E':'NOT_RUN'}))
 
 def main():
  parser=argparse.ArgumentParser();parser.add_argument('action',choices=['install','inspect','reconcile-helm','bind-branch']);parser.add_argument('--site',required=True);parser.add_argument('--state',required=True);parser.add_argument('--retry-phase');parser.add_argument('--release-id');parser.add_argument('--recovery-id');parser.add_argument('--branch-fixture');args=parser.parse_args()

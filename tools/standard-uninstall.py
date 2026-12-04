@@ -101,6 +101,19 @@ class Cleanup:
    self.report['metadataArchive']={'path':str(path),'sha256':sha(output),'bytes':len(output)};self.save();return
   if output.strip()!=b'0':raise RuntimeError('Active control-plane Operations must complete through their original workflow')
  def plan(self):
+  if self.config.get('branchServices',{}).get('certificateAutomation'):
+   if not self.args.branch_issuer_install_state:raise RuntimeError('Provide the original branch issuer install state')
+   source=private_state(self.args.branch_issuer_install_state,readonly=True)
+   install=json.loads(safe_path(source/'receipt.json').read_bytes())
+   cluster=self.kube('get','namespace','kube-system')['metadata']['uid']
+   if install['inputSHA256']!=self.report['inputSHA256'] or install['clusterUID']!=cluster or install['site']!=self.config['name']:
+    raise RuntimeError('Branch signing Secret receipt is for a different installation')
+   issuer=install.get('branchIssuer')
+   if not issuer or not issuer.get('signingSecretUID') or issuer['signingNamespace']!=self.config['branchServices']['certificateAutomation']['clusterResourceNamespace']:
+    raise RuntimeError('Original branch signing Secret UID is unavailable')
+   for field in ('name','signingNamespace','signingSecret'):
+    if not re.fullmatch('[a-z0-9]([-a-z0-9]*[a-z0-9])?',issuer[field]):raise RuntimeError('Unexpected original branch signer resource name')
+   self.report['branchIssuer']={field:issuer[field] for field in ('name','signingNamespace','signingNamespaceUID','signingSecret','signingSecretUID')}
   if self.kube('get','virtualmachines.vm.neon.tech','-A')['items']:raise RuntimeError('Retire all Computes through original public Operations first')
   releases=json.loads(self.command(self.helm,'list','-A','-o','json'));selected=[];manifests={};values={}
   for id,e in self.entries.items():
@@ -298,6 +311,12 @@ printf '{"hostArtifactsAbsent":true}\\n'
   for id in ('control','runtime-access','gateway','pageserver','core','adapter','metadata','neonvm'):
    if id not in {e['id'] for e in self.report['selectedReleases']}:continue
    e=self.entries[id];self.command(self.helm,'uninstall',e['release'],'-n',e['namespace'],'--wait','--timeout','5m',timeout=330)
+  issuer=self.report.get('branchIssuer')
+  if issuer:
+   ns=issuer['signingNamespace']
+   if self.api('GET','/apis/cert-manager.io/v1/clusterissuers/'+issuer['name'])[0]!=404 or self.kube('get','namespace',ns)['metadata']['uid']!=issuer['signingNamespaceUID']:
+    raise RuntimeError('Original branch CA authority has not been retired or its namespace changed')
+   self.deleteOriginal('/api/v1/namespaces/'+ns+'/secrets/'+issuer['signingSecret'],issuer['signingSecretUID'])
   for ns,uid in self.report['namespaces'].items():self.deleteOriginal('/api/v1/namespaces/'+ns,uid)
   for crd in json.loads((self.state/'crds-before.private.json').read_text()):self.deleteOriginal('/apis/apiextensions.k8s.io/v1/customresourcedefinitions/'+crd['metadata']['name'],crd['metadata']['uid'])
   self.report['status']='kubernetes-uninstalled-data-pending';self.save()
@@ -370,7 +389,7 @@ printf '{"originalVolumeDataAbsent":true}\\n'
   self.verifyImage(self.config['toolsImage']);self.report.update(status='clean-and-verified',sharedPlatformPreserved=True,harborAvailable=True);self.save();print(json.dumps({'status':self.report['status'],'erasedVolumes':len(self.report['erasedVolumes']),'sharedPlatformPreserved':True}))
 
 def main():
- p=argparse.ArgumentParser();p.add_argument('action',choices=['plan','stop-host-writers','end-host-domains','handoff-ordinary','cleanup-host-artifacts','uninstall','erase-data','verify-empty','inspect']);p.add_argument('--site',required=True);p.add_argument('--state',required=True);p.add_argument('--confirm-site',required=True);p.add_argument('--host-check',default='host-decommission-check');p.add_argument('--erase-data',action='store_true');p.add_argument('--resume-phase',choices=['end-native-host-domains','verify-clean-empty-state']);p.add_argument('--incomplete-install-state');p.add_argument('--original-operator-tools');args=p.parse_args();cleanup=Cleanup(args)
+ p=argparse.ArgumentParser();p.add_argument('action',choices=['plan','stop-host-writers','end-host-domains','handoff-ordinary','cleanup-host-artifacts','uninstall','erase-data','verify-empty','inspect']);p.add_argument('--site',required=True);p.add_argument('--state',required=True);p.add_argument('--confirm-site',required=True);p.add_argument('--host-check',default='host-decommission-check');p.add_argument('--erase-data',action='store_true');p.add_argument('--resume-phase',choices=['end-native-host-domains','verify-clean-empty-state']);p.add_argument('--incomplete-install-state');p.add_argument('--original-operator-tools');p.add_argument('--branch-issuer-install-state');args=p.parse_args();cleanup=Cleanup(args)
  try:
   if args.action=='inspect':print(json.dumps(cleanup.report));return
   if args.action=='plan':cleanup.phase('inventory-and-original-scope',cleanup.plan);return

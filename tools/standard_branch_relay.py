@@ -12,6 +12,7 @@ import urllib.parse
 import urllib.request
 
 from standard_console import console_client
+from standard_branch_issuer import configure as configure_issuer, install as install_issuer
 
 
 DNS_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
@@ -48,7 +49,7 @@ def configure_branch_services(control, config, settings, image_prefix):
     if 'branchServices' not in settings:
         return
     spec = settings['branchServices']
-    if not isinstance(spec, dict) or set(spec) - {'postgrestImage'}:
+    if not isinstance(spec, dict) or set(spec) - {'postgrestImage','certificateAutomation'}:
         raise ValueError('branchServices accepts the pinned site PostgREST image')
     if not config.get('consolePublicOrigin', '').startswith('https://') or control['api'].get('cookieSecure') is not True:
         raise ValueError('Branch services require the original trusted HTTPS Console')
@@ -71,6 +72,8 @@ def configure_branch_services(control, config, settings, image_prefix):
     data.update(enabled=True,labHTTP=False,verifyWriterTLS=True,postgrestImage=postgrest)
     control['branchRelayClientSecret']='branch-relay-client-'+sha(config['name'].encode())[:12]
     config['branchServices']={'authImage':auth['runtimeImage'],'gatewayImage':data['gatewayImage'],'postgrestImage':postgrest}
+    if 'certificateAutomation' in spec:
+        configure_issuer(control, config, ns, spec['certificateAutomation'])
 
 
 def issue(site, folder, identity, usage, key, ca, common_name='Neon branch relay'):
@@ -126,6 +129,7 @@ def install_branch_trust(site):
         actual=site.secret(name,data,type='kubernetes.io/tls',immutable=True)
     site.report['branchRelayTrust']=dict(intended,clientUID=actual['metadata']['uid'])
     site.save()
+    install_issuer(site,server_key,server_ca,client_ca)
 
 
 def observe_original(site, fixture):
@@ -163,6 +167,8 @@ def observe_original(site, fixture):
 
 
 def bind_branch(site, fixture):
+    if site.config.get('branchServices',{}).get('certificateAutomation'):
+        raise ValueError('Enable the authorized branch services through the product; the Worker owns their certificates')
     trust=site.report['branchRelayTrust']
     pki=site.state/'pki'
     ca=pki/'branch-server-root.crt'

@@ -145,11 +145,12 @@
   },
   "guestQualifiers": {
     "standard": {
-      "reference": "registry.invalid/neon/dsga-platform-qualifier@sha256:cc44bb8f1edcd8e30d0b1dd028ff860080fdb2db98c91867f65384fa35ac69ee",
-      "config": "sha256:6022d65cbbbae2eee3efb955072bdd6284a51b821e511ec9016b79650d01cf7a",
-      "sourceCommit": "fca6b9e27d6a777d9bb88266093b8e86e1cf34ed",
+      "reference": "registry.invalid/neon/dsga-platform-qualifier@sha256:84259fc50d82dba0e3d77f68ef0543079fa0bd117f97783f10a74eced409389e",
+      "config": "sha256:e8fc861444adef35de92b838a0f4ffc160b803ba414c2c7179bb2518eaf84ef4",
+      "sourceCommit": "bea4d2e20f32de59f3f8f31153fa7768b7000473",
+      "sourceParent": "fca6b9e27d6a777d9bb88266093b8e86e1cf34ed",
       "baseManifest": "sha256:6f21bec144a9b140e5a56ff11ac3eaf095db6ce6ba1690fbd223acad2aaa9ab1",
-      "elfSHA256": "7fcdf4ea7dbde56d1bc622d69ce2be97a62606538fe91bd59ea03235cf8dc0ac"
+      "elfSHA256": "15a0bc55eb99e4f410479322237428b01b0aaa74da1b1536e82cb1267617609b"
     },
     "guest-hugetlb": {
       "baseManifest": "sha256:6f21bec144a9b140e5a56ff11ac3eaf095db6ce6ba1690fbd223acad2aaa9ab1",

@@ -56,8 +56,10 @@ def pack(a):
     old_lock=file_hash(lock_path)
     parent=lock["helmCommit"]
     head=base.text(helm,"rev-parse","HEAD")
-    require(head==parent if a.prepare else base.text(helm,"merge-base",head,parent)==parent,
+    require(base.text(helm,"merge-base",head,parent)==parent,
             "Guest clock release must extend the current Helm source")
+    if a.prepare:
+        require(head==(a.prepare_helm or parent),"Unexpected Helm checkout for Guest clock preparation")
     old_guest=lock["guestRelease"]
     release=lock["dualFlavorRelease"]
     require("clock" not in old_guest,"Guest clock already packaged")
@@ -73,19 +75,21 @@ def pack(a):
     disks=ev("disks/harbor.json",a.carriers)
     require(disks["status"]=="FOUR_CLOCK_DISKS_PUBLISHED_VERIFIED" and len(disks["rows"])==4,"Need four verified disk releases")
     rows={};runners={};qualifier=None
+    expected=(a.qualifier_commit,a.qualifier_parent,a.qualifier_elf,a.qualifier_manifest)
+    require(all(expected) if a.qualifier else not any(expected),"Qualifier receipt and expected provenance must be supplied together")
     if a.qualifier:
         receipt=ev("qualification/harbor.json",a.qualifier)
         image=receipt.get("dsga-platform-qualifier",receipt)
         original="sha256:6f21bec144a9b140e5a56ff11ac3eaf095db6ce6ba1690fbd223acad2aaa9ab1"
-        source="fca6b9e27d6a777d9bb88266093b8e86e1cf34ed"
-        elf="7fcdf4ea7dbde56d1bc622d69ce2be97a62606538fe91bd59ea03235cf8dc0ac"
+        source,source_parent,elf,manifest=expected
+        reference=ref(image["image"],"dsga-platform-qualifier")
         require(image["status"]=="PUBLISHED_VERIFIED" and image["source_commit"]==source and
-                image["source_parent"]=="822ed7149e4e19a6164bb144ebadc704355474d9" and
+                image["source_parent"]==source_parent and digest(reference)==manifest and manifest!=original and
                 image.get("base_manifest",original)==original and image["elf_sha256"]==elf and
                 image.get("architecture")=="linux/amd64" and image.get("cluster_deployed") is False,
                 "Unverified ordinary Guest qualifier successor")
-        qualifier={"reference":ref(image["image"],"dsga-platform-qualifier"),"config":image["config"],
-                   "sourceCommit":source,"baseManifest":original,"elfSHA256":elf}
+        qualifier={"reference":reference,"config":image["config"],"sourceCommit":source,
+                   "sourceParent":source_parent,"baseManifest":original,"elfSHA256":elf}
     for flavor,name in (("standard","ordinary"),("guest-hugetlb","large-page")):
         asset=ev(f"runner/{name}.json",getattr(a,"runner_"+name.replace("-","_")))["neonvm-runner"]
         require(asset["status"]=="PUBLISHED_VERIFIED" and asset["guest_config_requalification_required"],"Unverified clock Runner")
@@ -207,5 +211,8 @@ if __name__=="__main__":
     for n in ("base-sha256","clock-config-sha256"):
         cli.add_argument("--"+n,required=True)
     cli.add_argument("--prepare",action="store_true")
+    cli.add_argument("--prepare-helm")
     cli.add_argument("--qualifier",type=Path)
+    for n in ("qualifier-commit","qualifier-parent","qualifier-elf","qualifier-manifest"):
+        cli.add_argument("--"+n)
     pack(cli.parse_args())

@@ -1,0 +1,8 @@
+{
+  "apiVersion": "neon-standard-guest-clock-source/v1",
+  "parentHelm": "67d1b5bba890bf43c23205224023642bce501402",
+  "parentArchiveSHA256": "d6cb5099e475300b2ec6edb77ae0c24553193312d6e1ad6a2fa805bbf2167ebd",
+  "clockBindingSHA256": "37e4bb6b595fc24903ad65281047e3e7c4978b4a6a81f501aca1c9b9e53113aa",
+  "retainedControl": "c681b37e062aad4055928dbce09b05d9d9b1a721",
+  "retainedPilot": "registry.invalid/neon/dsga403-control-compute-pilot@sha256:f56aef87a7285aaf75ec034f7b7385f613c5ca43f2b7abaab99b5857a25a756e"
+}

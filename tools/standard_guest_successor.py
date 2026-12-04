@@ -55,6 +55,10 @@ def portable_material_hash(row):
 
 
 def project(catalog, binding, *, carriers_only=False):
+    if "clock" in binding:
+        require(not carriers_only, "Guest clock release requires a matched Runner and disk")
+        from standard_guest_clock import project_clock
+        return project_clock(catalog,binding,key,identity,native,portable_material_hash)
     require(binding.get("apiVersion")=="neon-standard-guest-successor/v1", "Missing original Guest release binding")
     require(catalog.get("protocol_version")==3 and len(catalog["releases"])==4
             and {identity(row) for row in catalog["releases"]}==FLAVORS,
@@ -104,12 +108,17 @@ def validate(lock, original, candidate, transition, original_raw):
         require(len(original["releases"])==4 and {identity(row) for row in original["releases"]}==FLAVORS,
                 "Expected four original Guest rows")
         material = {key(r):portable_material_hash(r) for r in original["releases"]}
-        require(any(all(field in v for v in binding["rows"].values())
-                    and material=={name:v[field] for name,v in binding["rows"].items()}
-                    for field in ("originalMaterialSHA256","carrierMaterialSHA256","materialSHA256")), "Unrecognized retained Guest material")
+        retained = any(all(field in v for v in binding["rows"].values())
+                       and material=={name:v[field] for name,v in binding["rows"].items()}
+                       for field in ("originalMaterialSHA256","carrierMaterialSHA256","materialSHA256"))
+        if "clock" in binding:
+            retained = retained or material=={name:v["materialSHA256"] for name,v in binding["clock"]["rows"].items()}
+        require(retained,"Unrecognized retained Guest material")
     else:
         full=project(original,binding)
-        if full!=candidate:
+        if "clock" in binding:
+            require(full==candidate,"Guest clock transition changes another field")
+        elif full!=candidate:
             require(all("carrierMaterialSHA256" in item for item in binding["rows"].values())
                     and project(original,binding,carriers_only=True)==candidate,
                     "Guest successor changes site wiring, order, budget or another material")

@@ -33,7 +33,7 @@
   "images": {
     "controller": "registry.invalid/neon/dsga403-controller@sha256:5c7d3c8779295cc6a88b270cfafcfcbf02fa26119107f399a6ff36475eff3a40",
     "devicePlugin": "registry.invalid/neon/squat-generic-device-plugin@sha256:ace7be8864a048cc767183962a1468e39157037147228c4dfbe90b9a2cef82b5",
-    "runner": "registry.invalid/neon/neon-candidate-neonvm-runner@sha256:c3d74b419d50f04e7f9c575534bd621acbe7ef972a6e32653f74ea5427a9e1b5",
+    "runner": "registry.invalid/neon/neonvm-runner@sha256:13e47f780436fac677d546cfcdfdb89917e3aaa0e6a341c90c5921250877d2ff",
     "vxlanController": "registry.invalid/neon/neon-neonvm-vxlan-controller@sha256:571803fc20d0c3daa782ab4b328acc8f79bc2d8cbb20ee857d3373aa1efe96f3"
   },
   "placement": {

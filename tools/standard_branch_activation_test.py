@@ -145,7 +145,7 @@ class Activation(unittest.TestCase):
             fields=dict(managedAuth=('enabled','labHTTP','runtimeImage','publicOrigin','pgCASecret','pgCAKey','pgServerName'),
                         dataAPI=('enabled','labHTTP','verifyWriterTLS','gatewayImage','postgrestImage'))
             overlay={section:{key:expected[section][key] for key in keys} for section,keys in fields.items()}
-            overlay.update(clusterDomain=branch_config['clusterDomain'],branchRelayClientSecret=expected['branchRelayClientSecret'])
+            overlay.update(clusterDomain=config['clusterDomain'],branchRelayClientSecret=expected['branchRelayClientSecret'])
             binding={'values':overlay,'clientDNS':f'neon-control-api.{ns}.svc.neon.test.internal'}
             wanted=branch.relay_values(values,binding)
             self.assertEqual(wanted,expected)

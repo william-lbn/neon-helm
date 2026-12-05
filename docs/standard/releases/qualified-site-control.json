@@ -4,10 +4,11 @@
   "parentSourceLockSHA256": "2dc9abbd4e69d456cfe30301c1a8703d59a233458a311c624c4268e5d9014e12",
   "parentHelm": "e3d69d76b1828985b983bc29003445802f6cfa44",
   "siteToolSource": "f619084e329ab6237a25f109640db15127c90ee8",
-  "controlPlaneCommit": "e66b4247ffe7588964bdfdf06ec0b370025822ab",
+  "controlPlaneCommit": "0110a254394e30f5bb3267882edacf764cda541f",
   "controlChartTree": "be88f4ec994948c4fdc51acddfd2e72bf48d1c8f",
+  "maintainedControlChartTree": "083854a9055d2a55d27f950af70f03eb13bf4d89",
   "workloadImages": {
-    "apiWorker": "registry.invalid/neon/dsga403-control-api@sha256:36606dc666150f7635e413437434bf53c34700656747d447c1703d519f6b4761",
+    "apiWorker": "registry.invalid/neon/dsga403-control-api@sha256:ea5aff5cf3252b9ad381e33f438dedea111d6d725b3b843486de4ea9b7099872",
     "dataGateway": "registry.invalid/neon/dsga403-data-gateway@sha256:350c98c2ac0987e4ef41b73583e01e90751ee86c00e83c00513bdfcce026a4ed",
     "managedAuth": "registry.invalid/neon/dsga403-managed-auth@sha256:7d961b2d2a0f54093d8ab3ea6d6fed82e1272ba2010f5e99e0148884edf08608",
     "postgrest": "registry.invalid/neon/dsga403-postgrest@sha256:c870421b4eb0d7b38ed3f2768d0d88bbb491128665240d31f1c8804bd29143e4",

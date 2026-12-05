@@ -30,7 +30,7 @@
     "existingSecret": "neon-control-plane-credentials",
     "image": {
       "pullPolicy": "IfNotPresent",
-      "reference": "registry.invalid/neon/dsga403-control-api@sha256:36606dc666150f7635e413437434bf53c34700656747d447c1703d519f6b4761"
+      "reference": "registry.invalid/neon/dsga403-control-api@sha256:ea5aff5cf3252b9ad381e33f438dedea111d6d725b3b843486de4ea9b7099872"
     },
     "nodeSelector": {},
     "pgCASecret": "neon-control-proxy-public-ca",

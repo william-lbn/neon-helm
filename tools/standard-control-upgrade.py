@@ -16,6 +16,7 @@ import yaml
 
 from standard_contract import atomic_json, lock_state, private_state, safe_path, verify_images
 from standard_branch_activation import branch_binding, checked_branch_changes, packaged_branch_images, relay_values, verify_original_order
+from standard_control_carrier_recovery import check_resume, check_suspension, recovery_inputs, resume_query, suspension_query
 from standard_console_activation import activation_values, certificate_binding, checked_changes, login_binding, verify_session
 from standard_control_upgrade import (
     candidate_values,
@@ -359,6 +360,7 @@ COMMIT;
 class Site:
     console = None
     branch = None
+    recovery = None
 
     def __init__(self, package, site, preview_dir, contract_file):
         self.package = safe_path(package)
@@ -454,6 +456,12 @@ class Site:
         self.op = safe_path(
             self.site / 'control-upgrades' / f"{self.name}-r{o['revision']}-r{p['targetRevision']}"
         )
+        if 'carrierRecovery' in self.contract:
+            require('guestRelease' in self.source and not self.console and not getattr(self, 'branch', None)
+                    and not self.pitr and self.contract['metadata']['mode'] == 'installed-postgres',
+                    'Carrier recovery requires the released Guest successor and original metadata')
+            prev = self.op.parent / f"{self.name}-r{o['revision']-1}-r{o['revision']}" / 'receipt.json'
+            self.recovery = recovery_inputs(self.contract, self.preview, safe_path(prev).read_bytes())
 
     def kube(self, *args, payload=None):
         return json.loads(run(['kubectl', '--request-timeout=12s', '-n', self.ns, *args], payload, self.env))
@@ -710,10 +718,15 @@ class Site:
         )
         return {'namespace': ns, 'pod': pod['metadata']['name'], 'uid': obj_uid(pod), 'kubeEnv': self.env}
 
-    def business_read(self):
+    def business_read(self, endpoints=None):
+        checks = self.contract['businessSQL']
+        if endpoints is not None:
+            checks = [check for check in checks if check['endpoint'] in endpoints]
+            if not checks:
+                return {}
         config = self.contract.get('businessSQLClient')
         if config is None:
-            return original_sql(self.contract['businessSQL'])
+            return original_sql(checks)
         require(
             config['mode'] == 'installed-postgres'
             and self.contract['metadata']['mode'] == 'installed-postgres',
@@ -721,12 +734,64 @@ class Site:
         )
         target = self.installed_client(self.contract['metadata'])
         require(target['uid'] == config['podUID'], 'Original business SQL client Pod UID changed')
-        probes = original_sql(self.contract['businessSQL'], target)
+        probes = original_sql(checks, target)
         checked = self.installed_client(self.contract['metadata'])
         require(checked['uid'] == target['uid'], 'Business SQL client changed during readback')
         for proof in probes.values():
             proof['client'] = {k: target[k] for k in ('namespace', 'pod', 'uid')}
         return probes
+
+    def recovery_metadata(self, query):
+        target = self.installed_client(self.contract['metadata'])
+        client = 'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -XqAtw --set=ON_ERROR_STOP=1 -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -'
+        payload = ("BEGIN READ ONLY;\nSET LOCAL statement_timeout='5s';\n" + query + '\nCOMMIT;\n').encode()
+        output = run(['kubectl', '--request-timeout=10s', '-n', target['namespace'], 'exec', '-i', target['pod'],
+                      '-c', 'postgres', '--', 'sh', '-ec', client], payload, self.env)
+        require(self.installed_client(self.contract['metadata'])['uid'] == target['uid'],
+                'Original metadata client changed during carrier proof')
+        return json.loads(output) if output.strip() else None
+
+    def suspended_sources(self):
+        _, selected = self.recovery
+        checks = {c['endpoint']: c for c in self.contract['businessSQL']}
+        result = {}
+        for ep, item in selected.items():
+            row = check_suspension(item, self.recovery_metadata(suspension_query(item)), checks[ep])
+            for kind, field in [('virtualmachines.vm.neon.tech', 'vmName'), ('pod', 'runnerName')]:
+                require(not run(['kubectl', '--request-timeout=10s', '-n', row['namespace'], 'get', kind, row[field],
+                                 '--ignore-not-found', '-o', 'name'], env=self.env).strip(),
+                        'Original suspended VM or Runner remains present')
+            result[ep] = row
+        return result
+
+    def recovery_baseline(self):
+        baseline, selected = self.recovery
+        original = self.suspended_sources()
+        healthy = {ep: row for ep, row in baseline.items() if ep not in selected}
+        require(self.business_read(healthy) == healthy, 'A protected endpoint outside the carrier repair changed')
+        require(self.suspended_sources() == original, 'Original suspended workload changed during SQL readback')
+        return baseline, original
+
+    def recovered_successors(self, state):
+        catalog = self.get_catalog(self.catalog['name'])
+        self.next_catalog(state, catalog)
+        catalog_body = json.loads(base64.b64decode(catalog['data']['catalog.json'], validate=True))
+        result = {}
+        for ep, item in self.recovery[1].items():
+            row = check_resume(item, self.recovery_metadata(resume_query(item)), state['suspendedSources'][ep], catalog_body)
+            prefix = ['kubectl', '--request-timeout=10s', '-n', row['namespace'], 'get']
+            vm = json.loads(run(prefix + ['virtualmachines.vm.neon.tech', row['vmName'], '-o', 'json'], env=self.env))
+            require(obj_uid(vm) == row['vmUID'] and vm['status']['phase'] == 'Running'
+                    and vm['spec'].get('runnerImage') == row['runner'] and vm['spec']['guest']['rootDisk']['image'] == row['disk']
+                    and not vm['metadata'].get('deletionTimestamp'), 'The current successor VM does not match its frozen release')
+            runner = json.loads(run(prefix + ['pod', vm['status']['podName'], '-o', 'json'], env=self.env))
+            containers = [c for c in runner['status'].get('containerStatuses', []) if c['name'] == 'neonvm-runner']
+            require(controller(runner, 'VirtualMachine') == row['vmUID'] and len(containers) == 1
+                    and containers[0]['ready'] and containers[0]['imageID'].endswith('@'+row['runner'].split('@', 1)[1])
+                    and not runner['metadata'].get('deletionTimestamp'), 'The original successor Runner image is not ready')
+            row['runnerUID'] = obj_uid(runner)
+            result[ep] = row
+        return result
 
     def metadata_read(self):
         m = self.contract['metadata']
@@ -920,7 +985,7 @@ COMMIT;
                 'Reviewed forward metadata migrations require an identified recovery point',
             )
 
-    def verify_candidate(self, state, sealed=False):
+    def verify_candidate(self, state, sealed=False, recovery_pending=False):
         p = self.preview
         hist, values, manifest = self.snap()
         require(
@@ -953,8 +1018,13 @@ COMMIT;
         )
         migrations = self.metadata_read()
         migration_check(state['originalMigrations'], migrations, self.contract['forwardMigrations'])
-        probes = state['verified']['sql'] if sealed else self.business_read()
-        require(probes == state['originalSQL'], 'Original endpoint identity or business data changed')
+        expected = state['originalSQL']
+        if recovery_pending:
+            require(self.recovery and not sealed, 'Current operation has no pending carrier repair')
+            expected = {ep: row for ep, row in expected.items() if ep not in self.recovery[1]}
+        probes = state['verified']['sql'] if sealed else (
+            self.business_read(expected) if recovery_pending else self.business_read())
+        require(probes == expected, 'Original endpoint identity or business data changed')
         # SQL may outlast a rollout sample. Close the receipt on the same deployed revision.
         ending, _, _ = self.snap()
         require(ending == hist, 'Release changed during business readback')
@@ -967,6 +1037,16 @@ COMMIT;
             'observedUnix': time.time(),
             'valuesSHA256': p['candidateValuesSHA256'],
         }
+
+    def verify_recovery(self, state):
+        require(self.recovery and state['stage'] in ('catalog-deployed-recovery-pending', 'verified-ready-to-exit'),
+                'Original carrier recovery has no verified Catalog to settle')
+        self.window()
+        successors = self.recovered_successors(state)
+        verified = self.verify_candidate(state)
+        require(successors == self.recovered_successors(state), 'Successor changed during full SQL readback')
+        self.persist(state, 'verified-ready-to-exit', verified=verified, resumedSuccessors=successors)
+        return self.inspect(state)
 
     def inspect(self, state):
         require(state['binding'] == self.binding, 'Another reviewed operation owns this revision')
@@ -996,15 +1076,24 @@ COMMIT;
                 receipt = safe_path(self.op / 'console' / 'receipt.json')
                 report['consoleReceipt'] = str(receipt) if receipt.is_file() else None
                 report['consoleReceiptPending'] = not receipt.is_file()
+        elif self.recovery and state['stage'] == 'catalog-deployed-recovery-pending':
+            self.verify_candidate(state, recovery_pending=True)
+            report.update(carrierRecoveryPending=state['catalogVerified'], suspendedEndpoints=sorted(state['suspendedSources']))
         elif (
             int(hist['revision']) == self.preview['targetRevision']
             and hist['status'] == 'deployed'
             and state['stage'] in ('helm-submitted', 'helm-returned', 'verified-ready-to-exit')
         ):
-            sealed = bool((self.console or self.branch) and state['stage'] == 'verified-ready-to-exit')
-            report.update(maintenanceExitReady=(not self.console or bool(state.get('consoleVerified'))) and
-                                               (not self.branch or bool(state.get('branchVerified'))),
-                          verified=self.verify_candidate(state, sealed=sealed))
+            if self.recovery and state['stage'] in ('helm-submitted', 'helm-returned'):
+                require(state['suspendedSources'] == self.suspended_sources(), 'Original carrier scope changed before Catalog settlement')
+                checked = self.verify_candidate(state, recovery_pending=True)
+                require(state['suspendedSources'] == self.suspended_sources(), 'Original suspension changed during Catalog settlement')
+                report.update(carrierRecoveryPending=checked)
+            else:
+                sealed = bool((self.console or self.branch) and state['stage'] == 'verified-ready-to-exit')
+                report.update(maintenanceExitReady=(not self.console or bool(state.get('consoleVerified'))) and
+                                                   (not self.branch or bool(state.get('branchVerified'))),
+                              verified=self.verify_candidate(state, sealed=sealed))
             if self.console:
                 report['consoleVerificationRequired'] = not bool(state.get('consoleVerified'))
                 if state.get('consoleAttempts') and not state.get('consoleVerified'):
@@ -1023,6 +1112,7 @@ COMMIT;
             if state['stage'] in (
                 'helm-submitted',
                 'helm-returned',
+                'catalog-deployed-recovery-pending',
                 'verified-ready-to-exit',
                 'maintenance-exit-recorded',
                 'rollback-submitted',
@@ -1030,11 +1120,7 @@ COMMIT;
                 'rollback-verified',
                 'rollback-exit-recorded',
             ):
-                report = self.inspect(state)
-                if 'verified' in report and state['stage'] in ('helm-submitted', 'helm-returned'):
-                    self.persist(state, 'verified-ready-to-exit', verified=report['verified'])
-                    report['stage'] = state['stage']
-                return report
+                return self.observe_apply(state)
         else:
             self.window()
             old = self.original_checks(catalog_file)
@@ -1046,7 +1132,7 @@ COMMIT;
             before = self.metadata_read()
             additions = self.contract['forwardMigrations']
             migration_check(before, sorted(set(before).union(additions)), additions)
-            probes = self.business_read()
+            probes, suspended = self.recovery_baseline() if self.recovery else (self.business_read(), None)
             state = {
                 'apiVersion': 'neon-control-upgrade/v1',
                 'scope': self.preview.get('scope', 'control-release'),
@@ -1076,6 +1162,8 @@ COMMIT;
                 'originalSQL': probes,
                 'maintenance': self.contract['maintenance']['reference'],
             }
+            if self.recovery:
+                state['suspendedSources'] = suspended
             if self.catalog['changed']:
                 payload = self.catalog_payload(state, catalog_file)
                 simulated = self.kube('create', '--dry-run=server', '-f', '-', '-o', 'json', payload=payload)
@@ -1105,10 +1193,11 @@ COMMIT;
         else:
             require(state['stage'] == 'prepared', 'Unexpected phase for unchanged Catalog')
         self.original_checks(catalog_file)
-        require(
-            self.business_read() == state['originalSQL'],
-            'Original business data changed before Helm',
-        )
+        if self.recovery:
+            require(self.recovery_baseline() == (state['originalSQL'], state['suspendedSources']),
+                    'Original carrier recovery baseline changed before Helm')
+        else:
+            require(self.business_read() == state['originalSQL'], 'Original business data changed before Helm')
         require(
             self.guarded_uids(self.contract['protectedResources']) == state['guardedUIDs']
             and {k: v['uid'] for k, v in self.workloads('previous', state['originalCatalog']).items()}
@@ -1141,9 +1230,15 @@ COMMIT;
                 args, env=self.env, stdout=log, stderr=subprocess.STDOUT, timeout=540
             ).returncode
         self.persist(state, 'helm-returned', helmExit=rc)
+        return self.observe_apply(state)
+
+    def observe_apply(self, state):
         report = self.inspect(state)
-        if 'verified' in report:
-            self.persist(state, 'verified-ready-to-exit', verified=report['verified'])
+        if state['stage'] in ('helm-submitted', 'helm-returned'):
+            if 'carrierRecoveryPending' in report:
+                self.persist(state, 'catalog-deployed-recovery-pending', catalogVerified=report['carrierRecoveryPending'])
+            elif 'verified' in report:
+                self.persist(state, 'verified-ready-to-exit', verified=report['verified'])
             report['stage'] = state['stage']
         return report
 
@@ -1306,7 +1401,10 @@ COMMIT;
             final_revision,checked=state['rollback']['revision'],state['rollback']['observedUnix']
         else:
             require(state['stage']=='verified-ready-to-exit','The deployed revision and original business data are not verified')
-            self.verify_candidate(state,sealed=True)
+            if self.recovery:
+                require(self.recovered_successors(state) == state['resumedSuccessors'],
+                        'Original resumed carriers changed before exit')
+            self.verify_candidate(state, sealed=not self.recovery)
             require(not self.console or state.get('consoleVerified'),'Console login and CSRF settlement must complete first')
             require(not self.branch or state.get('branchVerified'),'The original branch business read must settle first')
             final_revision,checked=self.preview['targetRevision'],state['verified']['observedUnix']
@@ -1343,7 +1441,7 @@ COMMIT;
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('apply', 'inspect', 'verify-console', 'verify-branch', 'rollback-branch', 'finish'))
+    parser.add_argument('action', choices=('apply', 'inspect', 'verify-console', 'verify-branch', 'rollback-branch', 'verify-recovery', 'finish'))
     parser.add_argument('--site-operation', required=True, type=Path)
     parser.add_argument('--package', type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument('--preview', required=True, type=Path)
@@ -1370,11 +1468,14 @@ def main():
                 result = site.verify_branch(state,args.branch_order_fixture,args.retry_console_attempt,args.mfa_code_file)
             elif args.action == 'rollback-branch':
                 result = site.rollback_branch(state)
+            elif args.action == 'verify-recovery':
+                result = site.verify_recovery(state)
             else:
                 result = site.finish(state, args.exit_receipt)
     print(json.dumps(result, ensure_ascii=False))
     if args.action == 'apply' and not (result['maintenanceExitReady'] or result.get('maintenanceExit')
-                                       or result.get('consoleVerificationRequired') or result.get('branchVerificationRequired')):
+                                       or result.get('consoleVerificationRequired') or result.get('branchVerificationRequired')
+                                       or result.get('carrierRecoveryPending')):
         raise SystemExit(2)
 
 

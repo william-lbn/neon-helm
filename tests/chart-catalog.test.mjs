@@ -6,7 +6,13 @@ import {checkChartCatalog, validateChartCatalog} from '../tools/chart-catalog.mj
 const original = readJSON('catalog/charts.json');
 const options = {chartNames: original.charts.map(chart => chart.name), plan: readJSON('stack/stack.json')};
 test('catalog matches source Charts, stack roles and platform ownership', () => {
-  assert.deepEqual(checkChartCatalog(), {charts: 15, roles: {'stack-default': 8, optional: 2, qualification: 5}, platformOwnedByApplication: false});
+  assert.deepEqual(checkChartCatalog(), {charts: 16, roles: {'stack-default': 8, optional: 2, qualification: 6}, platformOwnedByApplication: false});
+  const pilot = original.charts.find(chart => chart.name === 'neon-compute-pilot');
+  assert.equal(pilot.role, 'qualification');
+  assert.equal(pilot.managesPVC, false);
+  assert.equal(pilot.managesCRDs, false);
+  assert(!options.plan.steps.some(step => step.chart === pilot.name));
+  assert(!options.plan.optionalCharts.includes(pilot.name));
 });
 for (const [name, change] of [
   ['duplicate Chart', catalog => catalog.charts.push(catalog.charts[0])],

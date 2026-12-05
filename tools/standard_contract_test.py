@@ -256,7 +256,7 @@ class ReadOnlyDiagnosis(unittest.TestCase):
             before=(state/'receipt.json').read_bytes();modified=(state/'receipt.json').stat().st_mtime_ns;calls=[]
             def run(args,**kwargs):
                 calls.append(args)
-                if args[0]=='helm':value=[{'name':'core','namespace':'product','status':'deployed'}]
+                if pathlib.Path(args[0]).name=='helm':value=[{'name':'core','namespace':'product','status':'deployed'}]
                 elif args[2]=='namespace':value={'metadata':{'uid':'different-cluster'}}
                 elif args[2]=='pods':value={'items':[{'metadata':{'namespace':'kube-system','name':'network-pod'},'status':{'phase':'Pending'}}]}
                 else:value={'items':[]}
@@ -265,7 +265,7 @@ class ReadOnlyDiagnosis(unittest.TestCase):
             self.assertEqual(report['status'],'attention-required')
             failed={r['code'] for r in report['checks'] if r['ok'] is False}
             self.assertIn('CLUSTER_IDENTITY',failed);self.assertIn('POD_kube-system/network-pod',failed)
-            self.assertTrue(all(c[0]=='helm' and c[1]=='list' or c[0]=='kubectl' and c[1]=='get' for c in calls))
+            self.assertTrue(all(pathlib.Path(c[0]).name=='helm' and c[1]=='list' or c[0]=='kubectl' and c[1]=='get' for c in calls))
             self.assertEqual(before,(state/'receipt.json').read_bytes());self.assertEqual(modified,(state/'receipt.json').stat().st_mtime_ns)
 
     def test_registry_failure_precedes_any_preflight_cluster_mutation(self):

@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 import tarfile
 
+import yaml
+
 from standard_release_profile import document, encode, published_reference, require
 
 
@@ -23,6 +25,8 @@ AUTH_ROLES = {
     'auth': ('managedAuth', 'dsga403-managed-auth', 'managedAuth', 'runtimeImage'),
     'gateway': ('dataGateway', 'dsga403-data-gateway', 'dataAPI', 'gatewayImage'),
 }
+CATALOG_ONLY_CHART_FILES = {'Chart.yaml', '.helmignore', 'README.md'}
+CATALOG_ONLY_CHART_FIELDS = {'version', 'home', 'sources', 'maintainers', 'keywords'}
 
 
 def digest(path):
@@ -35,6 +39,19 @@ def load_packaging():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def maintained_chart_tree(base, helm, control, vendor_tree):
+    maintained = base.text(helm, 'rev-parse', 'HEAD:' + CONTROL_CHART)
+    changes = set(base.text(helm, 'diff', '--no-renames', '--name-only', vendor_tree, maintained).splitlines())
+    require(changes <= CATALOG_ONLY_CHART_FILES, 'Maintained Control Chart changes the release inputs')
+    if 'Chart.yaml' in changes:
+        def effective_metadata(repo):
+            chart = yaml.safe_load(base.git(repo, 'show', 'HEAD:' + CONTROL_CHART + '/Chart.yaml'))
+            return {key: value for key, value in chart.items() if key not in CATALOG_ONLY_CHART_FIELDS}
+
+        require(effective_metadata(control) == effective_metadata(helm), 'Maintained Control Chart changes vendor metadata')
+    return maintained
 
 
 def verify_branch_roles(evidence, runtime, control, cp_source, base):
@@ -160,7 +177,7 @@ def pack(args):
     require(base.text(control, 'rev-parse', old_cp + ':api/go.mod', old_cp + ':api/go.sum', old_cp + ':web', old_cp + ':containers/services.lock.json') ==
             base.text(control, 'rev-parse', 'HEAD:api/go.mod', 'HEAD:api/go.sum', 'HEAD:web', 'HEAD:containers/services.lock.json'),
             'A retained SDK, Console or PostgREST source input changed')
-    require(base.text(helm, 'rev-parse', 'HEAD:' + CONTROL_CHART) == chart, 'Maintained and Control Chart trees differ')
+    maintained_chart = maintained_chart_tree(base, helm, control, chart)
     evidence = helper.Evidence(root / 'docs/standard/evidence' / ('site-control-' + commit[:12]))
     build = evidence.read('api/build.json', args.api / 'build/result.json')
     harbor = evidence.read('api/harbor.json', args.api / 'harbor/result.json')
@@ -186,6 +203,7 @@ def pack(args):
     descriptor = {'apiVersion': 'neon-standard-qualified-site-control/v1', 'parentArchiveSHA256': args.base_sha256,
                   'parentSourceLockSHA256': sha256(previous_lock).hexdigest(), 'parentHelm': old_helm,
                   'siteToolSource': b8, 'controlPlaneCommit': commit, 'controlChartTree': chart,
+                  'maintainedControlChartTree': maintained_chart,
                   'workloadImages': workloads, 'branchRuntimeSource': branch_source, 'branchServicesDefault': 'dormant',
                   'forwardMigrations': versions, 'migrationFiles': migrations, 'managementGateway': lock['managementGateway'],
                   'ownerAgent': lock['qualifiedOwnerAgent']}
@@ -235,6 +253,7 @@ def pack(args):
     result = {'status': 'VERIFIED_STANDARD_QUALIFIED_SITE_CONTROL', 'archive': str(archive), 'sha256': digest(archive),
               'sourceLockSHA256': digest(lock_path), 'inventorySHA256': digest(inventory), 'members': len(files) + 1,
               'siteCatalogSHA256': release['siteCatalogSHA256'], 'helm': head, 'control': commit, 'controlChartTree': chart,
+              'maintainedControlChartTree': maintained_chart,
               'workloads': workloads, 'pilot': pilot['image'], 'forwardMigrations': versions, 'clusterWrites': 0}
     (args.out / 'result.json').write_bytes(encode(result))
     print(encode(result).decode(), end='')

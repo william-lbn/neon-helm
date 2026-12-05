@@ -129,7 +129,7 @@ class Activation(unittest.TestCase):
             init = importlib.util.module_from_spec(installer)
             installer.loader.exec_module(init)
             settings = json.loads((profile / 'site-input.example.json').read_bytes())
-            settings.update(name='neon-example', workloadNamespace='neon-example', platformNamespace='neon-example-platform',
+            settings.update(name='neon-example', workloadNamespace='neon-example', platformNamespace='neon-control-example',
                             registry='registry.example', imageProject='neon', clusterDomain='neon.test.internal',
                             consolePublicOrigin='https://console.example.test', allowLabHTTPObjectStorage=True, pitrEnabled=True)
             work = Path(tmp) / 'site'

@@ -19,7 +19,7 @@ from standard_branch_relay import configure_branch_services, install_branch_trus
 from standard_branch_relay_test import LocalSite, fixture, prefix, images
 from standard_console import console_identity
 from standard_contract import lock_state, ready_control_policy
-from standard_control_upgrade import installed_images, manifest_digest
+from standard_control_upgrade import installed_images, manifest_digest, objects
 
 path=Path(__file__).with_name('standard-control-upgrade.py')
 spec=importlib.util.spec_from_file_location('retained_control',path)
@@ -122,16 +122,26 @@ class Activation(unittest.TestCase):
             self.assertEqual(site.packages(),{'original':{'source':'retained'},'candidate':{'source':'candidate'}})
 
     def test_real_helm_manifest_allows_only_the_branch_delta(self):
-        with tempfile.TemporaryDirectory():
-            w,p=map(Path,(os.environ['B8_WORK'],os.environ['B8_PACKAGE']))
-            ns,release='neon-example','neon-control'
-            values=json.loads((w/'site-r02-branch-disabled/values/control.json').read_bytes())
-            values['api']['proxyHost']=f'proxy.{ns}.svc.neon.test.internal'
-            values['clusterDomain']='neon.test.internal'
-            ready_control_policy(values,{'pitrEnabled':True})
-            branch_config=dict(clusterDomain='neon.test.internal',name='neon-example',consolePublicOrigin='https://console.example.test')
-            expected=copy.deepcopy(values)
-            configure_branch_services(expected,branch_config,dict(workloadNamespace=ns,branchServices={}), 'registry.invalid/neon/')
+        with tempfile.TemporaryDirectory() as tmp:
+            repository = Path(__file__).resolve().parents[1]
+            profile = repository / 'profiles/standard-site'
+            installer = importlib.util.spec_from_file_location('branch_fixture_init', repository / 'tools/standard-init.py')
+            init = importlib.util.module_from_spec(installer)
+            installer.loader.exec_module(init)
+            settings = json.loads((profile / 'site-input.example.json').read_bytes())
+            settings.update(name='neon-example', workloadNamespace='neon-example', platformNamespace='neon-example-platform',
+                            registry='registry.example', imageProject='neon', clusterDomain='neon.test.internal',
+                            consolePublicOrigin='https://console.example.test', allowLabHTTPObjectStorage=True, pitrEnabled=True)
+            work = Path(tmp) / 'site'
+            config = json.loads(init.generate(settings, work, profile).read_bytes())
+            entry = config['releases']['control']
+            ns, release = entry['namespace'], entry['release']
+            values = json.loads((work / entry['values']).read_bytes())
+            values['api']['proxyHost'] = f'proxy.{ns}.svc.{config["clusterDomain"]}'
+            values['clusterDomain'] = config['clusterDomain']
+            ready_control_policy(values, config)
+            expected = copy.deepcopy(values)
+            configure_branch_services(expected, config, dict(workloadNamespace=ns, branchServices={}), prefix)
             fields=dict(managedAuth=('enabled','labHTTP','runtimeImage','publicOrigin','pgCASecret','pgCAKey','pgServerName'),
                         dataAPI=('enabled','labHTTP','verifyWriterTLS','gatewayImage','postgrestImage'))
             overlay={section:{key:expected[section][key] for key in keys} for section,keys in fields.items()}
@@ -139,17 +149,24 @@ class Activation(unittest.TestCase):
             binding={'values':overlay,'clientDNS':f'neon-control-api.{ns}.svc.neon.test.internal'}
             wanted=branch.relay_values(values,binding)
             self.assertEqual(wanted,expected)
-            chart=w/'control/charts/neon-control-plane'
+            chart = repository / 'control-plane-chart/neon-control-plane'
+            if not chart.is_dir():
+                chart = repository / 'charts/neon-control-plane'
+            helm = os.environ.get('HELM_BIN', 'helm')
+
             def render(v):
-                return subprocess.check_output([str(p/'bin/helm'),'template',release,str(chart),'-n',ns,'-f','-',
-                                                '--is-upgrade','--kube-version','1.36.0'],input=json.dumps(v).encode())
+                return subprocess.check_output([helm, 'template', release, str(chart), '-n', ns, '-f', '-',
+                                                '--is-upgrade', '--kube-version', '1.36.0'],
+                                               input=json.dumps(v).encode(), timeout=20)
             previous,candidate=render(values),render(wanted)
             meta=yaml.safe_load((chart/'Chart.yaml').read_bytes())
             chart_id=f"{meta['name']}-{meta['version']}"
             images=installed_images(values)
             catalog=values['dsga']['runtimeCatalogSecret']
             validate=lambda raw: branch.checked_branch_changes(previous,raw,ns,release,chart_id,images,catalog,binding,wanted)
-            self.assertEqual(validate(candidate)['objects'],23)
+            current_objects = objects(previous, ns)
+            self.assertIn(('apps/v1', 'Deployment', ns, f'{release}-api'), current_objects)
+            self.assertEqual(validate(candidate)['objects'], len(current_objects))
             for kind in ('api','role'):
                 docs=list(yaml.safe_load_all(candidate))
                 if kind=='api':

@@ -8,7 +8,8 @@ from standard_console import console_identity,install_console_certificate
 from standard_branch_relay import install_branch_trust,bind_branch
 from standard_branch_issuer import platform as branch_issuer_platform, verify_ready as verify_branch_issuer
 from standard_object_entries import preflight_entries
-from standard_object_tls import object_tls_mode,prepare_credentials as prepare_object_credentials
+from standard_object_tls import object_tls_mode,prepare_credentials as prepare_object_credentialsfrom standard_realtime import validate_site as validate_realtime_site
+
 
 def digest(data):return hashlib.sha256(data).hexdigest()
 def quantity(value):
@@ -140,7 +141,9 @@ class Site:
    elif isinstance(value,list):
     for item in value:collect(item)
    elif isinstance(value,str) and '@sha256:' in value:refs.add(value)
-  collect(self.values);catalog=json.loads((self.base/self.config['catalogTemplate']).read_text());collect(catalog);refs,deferred=preflight_image_references(self.config,self.values,catalog);self.report['nonSiteValueReferencesDeferredToRender']=deferred;self.checkImages(refs)
+  collect(self.values);catalog=json.loads((self.base/self.config['catalogTemplate']).read_text())
+  validate_realtime_site(self,catalog)
+  collect(catalog);refs,deferred=preflight_image_references(self.config,self.values,catalog);self.report['nonSiteValueReferencesDeferredToRender']=deferred;self.checkImages(refs)
   # 核验声明的入口和镜像后再核对已安装 CRD，仍须在任何新建资源前完成。
   from standard_neonvm_crd import supply,transition,VM
   package=pathlib.Path(__file__).resolve().parents[1]
@@ -208,7 +211,7 @@ class Site:
     entry=entries[role];identity=console_identity(entry['origin'],{'type':'NodePort','nodePort':entry['nodePort']},self.config['name'])
     identity['secret']=entry['tlsSecret']
     install_console_certificate(self,identity,purpose,role+'Access')
-  if 's3' in entries:
+  if control['backendCredentials']['enabled']:
    keyring={'active':'v1','keys':{'v1':base64.b64encode(secrets.token_bytes(32)).decode('ascii')}}
    self.secret(control['backendCredentials']['existingSecret'],{'keyring.json':json.dumps(keyring)},immutable=True)
  def checkImages(self,refs):

@@ -32,6 +32,11 @@ class Cleanup:
   self.contract=OperationContract(self.file,self.config,self.report,fresh=not self.receipt.exists());self.checkContract()
   self.exclusive=[self.ns[k] for k in ('workload','platform','vmSystem')]
   if len(set(self.exclusive))!=3 or any(n in ('default','kube-system','kube-public','kube-node-lease','cert-manager','neon-cert-manager') for n in self.exclusive):raise RuntimeError('Only explicit dedicated product/platform/NeonVM namespaces can be erased')
+  if 'realtime' in self.config:
+   name=self.ns['realtime']
+   if re.fullmatch('[a-z0-9]([-a-z0-9]*[a-z0-9])?',name) and len(name)<=63 and name not in self.exclusive and name not in (self.ns['agent'],'default','kube-public','kube-node-lease','cert-manager','neon-cert-manager'):
+    self.exclusive.append(name)
+   else:raise RuntimeError('Realtime credential namespace must be dedicated to the original site')
   if bool(args.incomplete_install_state)!=bool(args.original_operator_tools):raise RuntimeError('部分安装退出必须同时给出原安装状态和原操作工具目录')
   if self.report.get('partialInstallationSource') and not args.incomplete_install_state:raise RuntimeError('接续本次部分退出必须保持原来源参数')
   if args.incomplete_install_state:self.partial=PartialInstallation(self,args.incomplete_install_state,args.original_operator_tools)
@@ -100,15 +105,24 @@ class Cleanup:
    with path.open('xb') as file:file.write(output)
    self.report['metadataArchive']={'path':str(path),'sha256':sha(output),'bytes':len(output)};self.save();return
   if output.strip()!=b'0':raise RuntimeError('Active control-plane Operations must complete through their original workflow')
+ def originalInstall(self):
+  state=self.args.branch_issuer_install_state or self.args.incomplete_install_state
+  if not state:raise RuntimeError('Provide the original site --install-state')
+  source=private_state(state,readonly=True)
+  install=json.loads(safe_path(source/'receipt.json').read_bytes())
+  if install['inputSHA256']!=self.report['inputSHA256'] or install['clusterUID']!=self.report['clusterUID'] or install['site']!=self.config['name']:
+   raise RuntimeError('Install receipt is for a different installation')
+  return install
  def plan(self):
+  if 'realtime' in self.config:
+   name=self.ns['realtime']
+   uid=self.kube('get','namespace',name)['metadata']['uid']
+   install=self.originalInstall()
+   if not any(row['kind']=='Namespace' and row['name']==name and row['uid']==uid for row in install['createdResources']):
+    raise RuntimeError('Original Realtime credential namespace UID differs')
+   self.report['realtimeNamespace']={'name':name,'uid':uid}
   if self.config.get('branchServices',{}).get('certificateAutomation'):
-   if not self.args.branch_issuer_install_state:raise RuntimeError('Provide the original branch issuer install state')
-   source=private_state(self.args.branch_issuer_install_state,readonly=True)
-   install=json.loads(safe_path(source/'receipt.json').read_bytes())
-   cluster=self.kube('get','namespace','kube-system')['metadata']['uid']
-   if install['inputSHA256']!=self.report['inputSHA256'] or install['clusterUID']!=cluster or install['site']!=self.config['name']:
-    raise RuntimeError('Branch signing Secret receipt is for a different installation')
-   issuer=install.get('branchIssuer')
+   issuer=self.originalInstall().get('branchIssuer')
    if not issuer or not issuer.get('signingSecretUID') or issuer['signingNamespace']!=self.config['branchServices']['certificateAutomation']['clusterResourceNamespace']:
     raise RuntimeError('Original branch signing Secret UID is unavailable')
    for field in ('name','signingNamespace','signingSecret'):
@@ -389,7 +403,7 @@ printf '{"originalVolumeDataAbsent":true}\\n'
   self.verifyImage(self.config['toolsImage']);self.report.update(status='clean-and-verified',sharedPlatformPreserved=True,harborAvailable=True);self.save();print(json.dumps({'status':self.report['status'],'erasedVolumes':len(self.report['erasedVolumes']),'sharedPlatformPreserved':True}))
 
 def main():
- p=argparse.ArgumentParser();p.add_argument('action',choices=['plan','stop-host-writers','end-host-domains','handoff-ordinary','cleanup-host-artifacts','uninstall','erase-data','verify-empty','inspect']);p.add_argument('--site',required=True);p.add_argument('--state',required=True);p.add_argument('--confirm-site',required=True);p.add_argument('--host-check',default='host-decommission-check');p.add_argument('--erase-data',action='store_true');p.add_argument('--resume-phase',choices=['end-native-host-domains','verify-clean-empty-state']);p.add_argument('--incomplete-install-state');p.add_argument('--original-operator-tools');p.add_argument('--branch-issuer-install-state');args=p.parse_args();cleanup=Cleanup(args)
+ p=argparse.ArgumentParser();p.add_argument('action',choices=['plan','stop-host-writers','end-host-domains','handoff-ordinary','cleanup-host-artifacts','uninstall','erase-data','verify-empty','inspect']);p.add_argument('--site',required=True);p.add_argument('--state',required=True);p.add_argument('--confirm-site',required=True);p.add_argument('--host-check',default='host-decommission-check');p.add_argument('--erase-data',action='store_true');p.add_argument('--resume-phase',choices=['end-native-host-domains','verify-clean-empty-state']);p.add_argument('--incomplete-install-state');p.add_argument('--original-operator-tools');p.add_argument('--install-state','--branch-issuer-install-state',dest='branch_issuer_install_state');args=p.parse_args();cleanup=Cleanup(args)
  try:
   if args.action=='inspect':print(json.dumps(cleanup.report));return
   if args.action=='plan':cleanup.phase('inventory-and-original-scope',cleanup.plan);return

@@ -49,6 +49,22 @@ test('enabled Realtime binds both processes to isolated least privilege credenti
   }
 });
 
+test('site-owned credential namespace isolates otherwise identical chart names', () => {
+  for (const name of ['alpha-rtcred', 'beta-rtcred']) {
+    const docs = documents(render(merge(enabled, {realtime: {credentialNamespace: name}})).stdout);
+    assert(!docs.some(o => o.kind === 'Namespace'));
+    assert.equal(docs.filter(o => o.kind === 'Role' && o.metadata.namespace === name).length, 2);
+    assert.equal(docs.filter(o => o.kind === 'RoleBinding' && o.metadata.namespace === name).length, 2);
+    for (const object of docs.filter(o => o.kind === 'Deployment' && /-(api|worker)$/.test(o.metadata.name))) {
+      assert(object.spec.template.spec.containers[0].env.some(e =>
+        e.name === 'NEON_REALTIME_CREDENTIAL_NAMESPACE' && e.value === name));
+    }
+  }
+  for (const name of ['entry-ci', 'kube-system', 'cert-manager', 'INVALID']) {
+    assert.notEqual(render(merge(enabled, {realtime: {credentialNamespace: name}}), {allowFailure: true}).status, 0);
+  }
+});
+
 test('packaged NGINX routes SSE with isolated Console identity and rendered config rollout', () => {
   const docs = documents(render(enabled).stdout);
   const nginx = config(docs);

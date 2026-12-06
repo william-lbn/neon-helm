@@ -482,6 +482,63 @@
                 ],
                 "properties": {
                   "placement_floor_upgrade_mode": {"type": "string", "const": "original-ordinary-placement-snapshot-v1"},
+                  "stop_runtime": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "kubelet_executable",
+                      "kubelet_sha256",
+                      "kubelet_version",
+                      "node_kubelet_version",
+                      "runtime_executable",
+                      "runtime_sha256",
+                      "runtime_version",
+                      "cri_endpoint",
+                      "resolved_socket"
+                    ],
+                    "properties": {
+                      "kubelet_executable": {
+                        "type": "string",
+                        "pattern": "^/[^\\r\\n]+$",
+                        "maxLength": 4096
+                      },
+                      "kubelet_sha256": {
+                        "type": "string",
+                        "pattern": "^[a-f0-9]{64}$"
+                      },
+                      "kubelet_version": {
+                        "type": "string",
+                        "pattern": "^Kubernetes v[^ /\\r\\n]+$"
+                      },
+                      "node_kubelet_version": {
+                        "type": "string",
+                        "pattern": "^v[^ /\\r\\n]+$"
+                      },
+                      "runtime_executable": {
+                        "type": "string",
+                        "pattern": "^/[^\\r\\n]+$",
+                        "maxLength": 4096
+                      },
+                      "runtime_sha256": {
+                        "type": "string",
+                        "pattern": "^[a-f0-9]{64}$"
+                      },
+                      "runtime_version": {
+                        "type": "string",
+                        "pattern": "^[^ /\\r\\n]+$",
+                        "maxLength": 160
+                      },
+                      "cri_endpoint": {
+                        "type": "string",
+                        "pattern": "^unix:///[^\\r\\n]+$"
+                      },
+                      "resolved_socket": {
+                        "type": "string",
+                        "pattern": "^/[^\\r\\n]+$",
+                        "maxLength": 4096
+                      }
+                    }
+                  },
                   "cpu_accounting_upgrade_mode": {"type": "string", "const": "original-placement-snapshot-v1"},
                   "binding": {
                     "type": "object",

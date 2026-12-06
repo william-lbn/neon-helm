@@ -8,7 +8,8 @@ from standard_console import console_identity,install_console_certificate
 from standard_branch_relay import install_branch_trust,bind_branch
 from standard_branch_issuer import platform as branch_issuer_platform, verify_ready as verify_branch_issuer
 from standard_object_entries import preflight_entries
-from standard_object_tls import object_tls_mode,prepare_credentials as prepare_object_credentialsfrom standard_realtime import validate_site as validate_realtime_site
+from standard_object_tls import object_tls_mode,prepare_credentials as prepare_object_credentials
+from standard_realtime import validate_site as validate_realtime_site
 
 
 def digest(data):return hashlib.sha256(data).hexdigest()

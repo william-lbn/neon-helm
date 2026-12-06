@@ -70,13 +70,13 @@ def configure(control, config, catalog, request):
 
 
 def validate_site(site, catalog):
-    control = site.values['control']
-    values = control.get('realtime', {})
-    namespace = site.ns.get('realtime')
+    values = site.values.get('control', {}).get('realtime', {})
     if 'realtime' not in site.config:
-        if namespace or values.get('enabled'):
+        if site.config.get('namespaces', {}).get('realtime') or values.get('enabled'):
             raise ValueError('Realtime requires a corresponding standard site input')
         return
+    control = site.values['control']
+    namespace = site.ns.get('realtime')
     policy = limits(site.config['realtime'])
     trusted_control(control, site.config)
     keys = control['backendCredentials']

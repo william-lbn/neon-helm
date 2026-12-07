@@ -571,7 +571,8 @@ class ContinuousSQLProbe:
             end = min(start + _READ_BATCH, expected + 1)
             rows = read("SELECT sequence::text,payload,writer_pid,extract(epoch FROM writer_backend_start)::text,"
                         "extract(epoch FROM writer_postmaster_start)::text,writer_xid::text FROM " + self._table_sql +
-                        " WHERE sequence>=" + str(start) + " AND sequence<" + str(end) + " ORDER BY sequence")
+                        " AS original_row WHERE original_row.sequence>=" + str(start) + " AND original_row.sequence<" + str(end) +
+                        " ORDER BY original_row.sequence")
             if len(rows) != end - start:
                 raise ProbeError("independent_verification_rows_missing_or_truncated")
             for sequence, row in enumerate(rows, start):

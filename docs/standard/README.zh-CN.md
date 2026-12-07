@@ -180,3 +180,17 @@ python3 -B neon-standard/tools/standard-control-preview.py --site-operation "$or
 回执包含原集群、命名空间、release 修订、API/Worker/Web 的实际目标镜像与资源差异。需要同时轮换运行目录时，提供 `--catalog-file` 和已验证过站点接线的候选文件。预演记录该文件摘要与目标 Secret 引用。运行时资格、业务数据保全、正式升级和升级后的 SQL 读回各自保存回执。
 
 正式执行、原 SQL 对账及维护退出见[控制面升级事务](控制面升级事务.zh-CN.md)。
+
+## 已发布节点停止证明的读取权限
+
+受信站点发布者保存原不可变 ConfigMap 的 UID、证明 SHA256 和原 Node、Pod 身份后，可通过标准维护入口让当前 Scheduler 读取该证明。
+
+```sh
+python3 -B neon-standard/tools/standard-site.py authorize-node-stop \
+  --site "$original_site_input" --state "$original_site_state" \
+  --node-stop-reference "$trusted_source_reference"
+```
+
+引用文件用 `neon-dsga-node-stop-access/v1`。提供 `scope`、原集群 `clusterUID`、`node` 的 `name` 和 `uid`、`pod` 和 `claim` 的 `namespace`、`name` 和 `uid`，以及原证明的 `sha256`。领取证明前由原节点采集器完整验收物理状态。
+
+维护入口读取原站点状态和不可变证明。它只为 `kube-system` 中这一个名称创建 ConfigMap `get` 权限。Role 和 RoleBinding 绑定原 ConfigMap UID，重复执行会回读并沿用原资源。退役仍由 Scheduler 和原 Owner 校验原证明、节点和配额，原 Chart 的显式名单继续适用于旧部署。

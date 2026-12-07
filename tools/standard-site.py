@@ -9,6 +9,7 @@ from standard_branch_relay import install_branch_trust,bind_branch
 from standard_branch_issuer import platform as branch_issuer_platform, verify_ready as verify_branch_issuer
 from standard_object_entries import preflight_entries
 from standard_object_tls import object_tls_mode,prepare_credentials as prepare_object_credentials
+from standard_node_stop_access import authorize as authorize_node_stop
 
 def digest(data):return hashlib.sha256(data).hexdigest()
 def quantity(value):
@@ -374,13 +375,18 @@ class Site:
   self.report.update(status='installed',oldRuntimeLeaseOrServiceIdentityReused=False,existingPhysicalNodeUIDsObserved=True,businessE2E='NOT_RUN');self.save();print(json.dumps({'status':'installed','receipt':str(self.receipt),'businessE2E':'NOT_RUN'}))
 
 def main():
- parser=argparse.ArgumentParser();parser.add_argument('action',choices=['install','inspect','reconcile-helm','bind-branch']);parser.add_argument('--site',required=True);parser.add_argument('--state',required=True);parser.add_argument('--retry-phase');parser.add_argument('--release-id');parser.add_argument('--recovery-id');parser.add_argument('--branch-fixture');args=parser.parse_args()
+ parser=argparse.ArgumentParser();parser.add_argument('action',choices=['install','inspect','reconcile-helm','bind-branch','authorize-node-stop']);parser.add_argument('--site',required=True);parser.add_argument('--state',required=True);parser.add_argument('--retry-phase');parser.add_argument('--release-id');parser.add_argument('--recovery-id');parser.add_argument('--branch-fixture');parser.add_argument('--node-stop-reference');args=parser.parse_args()
  if bool(args.branch_fixture)!=(args.action=='bind-branch'):parser.error('bind-branch requires --branch-fixture')
+ if bool(args.node_stop_reference)!=(args.action=='authorize-node-stop'):parser.error('authorize-node-stop requires --node-stop-reference')
  site=Site(args)
  if args.action=='install':site.install()
  elif args.action=='reconcile-helm':site.reconcileRelease(args.release_id,args.recovery_id)
  elif args.action=='bind-branch':
   if site.report['status']!='installed' or 'branchServices' not in site.config:raise RuntimeError('Original site has no installed branch service contract')
   print(json.dumps(bind_branch(site,json.loads(safe_path(args.branch_fixture).read_text())),ensure_ascii=False))
+ elif args.action=='authorize-node-stop':
+  if site.report['status']!='installed':raise RuntimeError('Original site installation must be complete')
+  reference=json.loads(safe_path(args.node_stop_reference).read_text())
+  print(json.dumps(authorize_node_stop(site,reference),ensure_ascii=False))
  else:print(json.dumps({'status':site.report['status'],'steps':site.report['steps'],'receipt':str(site.receipt)},ensure_ascii=False))
 if __name__=='__main__':main()

@@ -87,6 +87,8 @@ const allowedPython = new Set([
   'tools/standard_host_cpu_preview_test.py',
   'tools/standard_neonvm_crd.py',
   'tools/standard_neonvm_crd_test.py',
+  'tools/standard_node_stop_access.py',
+  'tools/standard_node_stop_access_test.py',
   'tools/standard_object_entries.py',
   'tools/standard_object_entries_test.py',
   'tools/standard_object_tls.py',

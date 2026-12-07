@@ -65,11 +65,66 @@ class NoLoginRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def settled_console(install_file, installed, entry, kube, tls_name):
+    """Resolve an HTTPS migration recorded by the same standard installation."""
+    from standard_contract import private_state, safe_path
+
+    install = private_state(install_file.parent, readonly=True)
+    if install.name != 'install' or install_file.name != 'receipt.json' or installed.get('status') != 'installed':
+        raise RuntimeError('Expected the original standard installation receipt')
+    root = private_state(install.parent, readonly=True)
+    config_bytes = safe_path(root / 'config' / 'site.json').read_bytes()
+    site = json.loads(config_bytes)
+    ns, release = entry['namespace'], entry['release']
+    if (hashlib.sha256(config_bytes).hexdigest() != installed['inputSHA256'] or site['name'] != installed['site']
+            or any(site['releases']['control'][k] != entry[k] for k in ('release', 'namespace'))):
+        raise RuntimeError('Console migration does not belong to the original site')
+    cluster_uid = kube('get', 'namespace', 'kube-system')['metadata']['uid']
+    ns_uid = kube('get', 'namespace', ns)['metadata']['uid']
+    if (cluster_uid != installed['clusterUID'] or not any(r['kind'] == 'Namespace' and r['name'] == ns
+            and r['uid'] == ns_uid for r in installed['createdResources'])):
+        raise RuntimeError('Console migration refers to another cluster or namespace')
+    # Read only identity fields for the live certificate. Never copy its private key to a receipt.
+    secret = kube('-n', ns, 'get', 'secret', tls_name)
+    uid = secret['metadata']['uid']
+    if not secret.get('immutable') or secret['type'] != 'kubernetes.io/tls' or secret['metadata'].get('deletionTimestamp'):
+        raise RuntimeError('Migrated Console TLS Secret is no longer its original immutable object')
+    found = []
+    upgrades = private_state(root / 'control-upgrades', readonly=True)
+    for path in sorted(upgrades.glob(release + '-r*-r*/console/receipt.json')):
+        activation = json.loads(safe_path(path).read_bytes())
+        access = activation.get('consoleAccess', {})
+        if (access.get('secret'), access.get('secretUID')) != (tls_name, uid):
+            continue
+        operation = json.loads(safe_path(path.parents[1] / 'receipt.json').read_bytes())
+        original = operation['original']
+        if not (activation.get('apiVersion') == 'neon-console-migration/v1' and activation.get('status') == 'activated'
+                and activation['site'] == installed['site']
+                and activation['clusterUID'] == original['clusterUID'] == cluster_uid
+                and activation['namespaceUID'] == original['namespaceUID'] == ns_uid
+                and activation['release'] == original['release'] == release and original['namespace'] == ns
+                and activation['operation'] == operation['id'] and operation['stage'] == 'maintenance-exit-recorded'
+                and activation['revision'] == operation['targetRevision'] == operation['previousRevision'] + 1
+                and activation['previousRevision'] == operation['previousRevision']
+                and path.parents[1].name == f"{release}-r{operation['previousRevision']}-r{operation['targetRevision']}"
+                and activation['verifiedLogin'] and activation['verifiedLogin'] == operation['consoleVerified']
+                and activation['maintenanceExit'] == operation['exit']
+                and activation['manifestDigest'] == operation['verified']['manifestDigest']):
+            raise RuntimeError('Console migration or maintenance exit does not match the original operation')
+        found.append((path, activation))
+    if len(found) != 1:
+        raise RuntimeError('Expected one settled Console migration for the deployed TLS Secret')
+    return found[0]
+
+
 def console_client(receipt_file, values, entry, kube):
     receipt_file = pathlib.Path(receipt_file)
     receipt = json.loads(receipt_file.read_text())
     tls_secret = values['web'].get('tlsSecret')
     access = receipt.get('consoleAccess')
+    if tls_secret and receipt.get('status') == 'installed' and (not access or access['secret'] != tls_secret):
+        receipt_file, receipt = settled_console(receipt_file, receipt, entry, kube, tls_secret)
+        access = receipt['consoleAccess']
     jar = http.cookiejar.CookieJar()
     handlers = [urllib.request.ProxyHandler({}), NoLoginRedirect(), urllib.request.HTTPCookieProcessor(jar)]
     if access or tls_secret:

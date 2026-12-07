@@ -60,6 +60,8 @@ const allowedPython = new Set([
   'tools/standard-storage-maintenance.py',
   'tools/standard_b3_release.py',
   'tools/package-qualified-site-successor.py',
+  'tools/standard_acceptance_catalog.py',
+  'tools/standard_acceptance_catalog_test.py',
   'tools/standard_branch_activation.py',
   'tools/standard_branch_activation_test.py',
   'tools/standard_branch_issuer.py',

@@ -75,6 +75,51 @@ class ConsoleTLS(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'CA changed'):
             console_client(receipt, values, entry, kube)
 
+    def test_settled_https_uses_original_site_and_live_secret(self):
+        from standard_console import settled_console
+        from hashlib import sha256
+
+        entry = {'namespace': 'db', 'release': 'control'}
+        config = {'name': 'test', 'releases': {'control': entry}}
+        for folder in ('config', 'install', 'control-upgrades/control-r3-r4/console'):
+            (self.root / folder).mkdir(parents=True, exist_ok=True, mode=0o700)
+        upgrades = self.root / 'control-upgrades'
+        upgrades.chmod(0o700)
+        op = upgrades / 'control-r3-r4'
+        config_bytes = json.dumps(config).encode()
+        (self.root / 'config/site.json').write_bytes(config_bytes)
+        install_file = self.root / 'install/receipt.json'
+        installed = {'status': 'installed', 'clusterUID':'K', 'inputSHA256':sha256(config_bytes).hexdigest(),
+                     'site':'test', 'createdResources':[{'kind':'Namespace','name':'db','uid':'N'}]}
+        install_file.write_text(json.dumps(installed))
+        state = {'id':'op', 'stage':'maintenance-exit-recorded', 'original':{'clusterUID':'K', 'namespaceUID':'N',
+                 'namespace':'db','release':'control'}, 'targetRevision':4,'previousRevision':3,
+                 'consoleVerified':{'status':'passed'}, 'exit':{'sha256':'exit'}, 'verified':{'manifestDigest':'manifest'}}
+        activation = {'apiVersion':'neon-console-migration/v1','status':'activated','site':'test','clusterUID':'K',
+                      'namespaceUID':'N','release':'control','operation':'op','revision':4,'previousRevision':3,
+                      'verifiedLogin':state['consoleVerified'],'maintenanceExit':state['exit'],'manifestDigest':'manifest',
+                      'consoleAccess':{'secret':'site-tls','secretUID':'S'}}
+        proof = op / 'console/receipt.json'
+        proof.write_text(json.dumps(activation))
+        (op / 'receipt.json').write_text(json.dumps(state))
+        live = {('get','namespace','kube-system'):{'metadata':{'uid':'K'}},
+                ('get','namespace','db'):{'metadata':{'uid':'N'}},
+                ('-n','db','get','secret','site-tls'):{'metadata':{'uid':'S'},'immutable':True,'type':'kubernetes.io/tls'}}
+        kube = lambda *args: live[args]
+        self.assertEqual(settled_console(install_file, installed, entry, kube, 'site-tls'), (proof, activation))
+        for key, value in [('stage','verified-ready-to-exit'), ('id','different')]:
+            with self.subTest(key=key):
+                (op / 'receipt.json').write_text(json.dumps(state | {key:value}))
+                with self.assertRaisesRegex(RuntimeError, 'migration or maintenance exit'):
+                    settled_console(install_file, installed, entry, kube, 'site-tls')
+        (op / 'receipt.json').write_text(json.dumps(state))
+        live['-n','db','get','secret','site-tls']['metadata']['uid'] = 'replacement'
+        with self.assertRaisesRegex(RuntimeError, 'one settled'):
+            settled_console(install_file, installed, entry, kube, 'site-tls')
+        live['get','namespace','db']['metadata']['uid'] = 'different'
+        with self.assertRaisesRegex(RuntimeError, 'another cluster or namespace'):
+            settled_console(install_file, installed, entry, kube, 'site-tls')
+
     def test_legacy_site_uses_its_existing_internal_api(self):
         receipt = self.root / 'receipt.json'
         receipt.write_text('{}')

@@ -2,10 +2,33 @@
 import base64
 import hashlib
 import json
+from pathlib import Path
 import subprocess
 
-from standard_contract import private_state, safe_path
+from standard_contract import input_manifest, private_state, safe_path
 from standard_control_upgrade import manifest_digest
+
+
+def original_install_inputs(site_file, site, installed, package=None):
+    """Re-read the original release tools, values and Charts locked by this installation."""
+    original = installed['inputSet']
+    chart = safe_path(site_file.parent / site['releases']['control']['chart'])
+    local = Path(__file__).resolve().parents[1]
+    candidates = [safe_path(package)] if package is not None else [local, *chart.parents]
+    for root in dict.fromkeys(candidates):
+        tool = safe_path(root / 'tools/standard_contract.py')
+        if not tool.is_file():
+            continue
+        # Locate the right release cheaply before re-reading the full input set.
+        for name in ('SHA256SUMS', 'standard-source-lock.json'):
+            expected = original['files'].get('release/' + name)
+            path = safe_path(root / name)
+            if expected and (not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected):
+                break
+        else:
+            if input_manifest(site_file, site, tool) == original:
+                return root
+    raise RuntimeError('Original installation input set differs; provide --installed-package for the original release')
 
 
 def catalog_for_acceptance(receipt_file, installed, entry, catalog, namespace_uid, helm_read=None):

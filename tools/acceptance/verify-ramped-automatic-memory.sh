@@ -5,6 +5,9 @@ export KUBECONFIG=${KUBECONFIG:?Explicit kubeconfig required}
 export NEON_E2E_PG=${1:?Major required} NEON_E2E_CASE=${2:?Case required}
 python3 -B - <<'PY'
 import base64,concurrent.futures,datetime,decimal,http.cookiejar,json,math,os,pathlib,re,subprocess,time,urllib.error,urllib.parse,urllib.request,uuid,yaml
+from hashlib import sha256
+from memory_wal import WalProofError, bind_wal
+from memory_wal_receipt import kube as bounded_kube, raw, verify_committed_receipt, write_receipt
 from memory_app_probe import ContinuousSQLProbe
 from memory_cycle import check_journal_identity, next_settled_resize, policy_generation, read_journal, wal_position
 from standard_contract import verify_images
@@ -241,6 +244,16 @@ def query_rows(sql,timeout_seconds):
   raise RuntimeError('Independent SQL probe read refused or truncated')
  return body['rows']
 
+def original_writer_sql():
+ settings=('project_id','branch_id','endpoint_id','tenant_id','timeline_id','safekeepers')
+ fields=', '.join(f"current_setting('neon.{name}')" for name in settings)
+ sql=f"SELECT {fields}, current_setting('fsync'), current_setting('synchronous_standby_names'), current_setting('synchronous_commit'), pg_is_in_recovery()"
+ rows=query_rows(sql,35)
+ names=settings+('fsync','synchronous_standby_names','synchronous_commit','in_recovery')
+ if len(rows)!=1 or len(rows[0])!=len(names):
+  raise RuntimeError('Original Writer WAL routing was not observed through SQL')
+ return dict(zip(names,rows[0]))
+
 try:
  initialPolicy=public_policy()
  if initialPolicy is None:raise RuntimeError('Original public policy is not ready at baseline')
@@ -251,6 +264,19 @@ try:
  lastData=report['before']
  report['baselinePublicActual']=baselineActual
  confirm_load_idle('before-application-probe')
+ endpointCode,endpointRecord=query('',timeout=35)
+ if (endpointCode!=200 or endpointRecord['id']!=active['endpointID'] or
+     endpointRecord['project_id']!=business['projectID'] or not endpointRecord['branch_id']):
+  raise RuntimeError('Original public endpoint branch could not be confirmed')
+ writerSQL=original_writer_sql()
+ binding=bind_wal(bounded_kube,raw,entries['core']['namespace'],vm,writerSQL,
+                  project_id=business['projectID'],branch_id=endpointRecord['branch_id'],
+                  endpoint_id=active['endpointID'])
+ bindingFile=out/'wal-binding.private.json'
+ write_receipt(bindingFile,binding)
+ report['walBindingSHA256']=sha256(bindingFile.read_bytes()).hexdigest()
+ report['walEvidence']='WAITING_FOR_CONTINUOUS_SQL_COMPLETION'
+ save()
  runID=uuid.uuid4().hex
  app='neon-memory-app-'+runID
  path='/tmp/neon-memory-app-'+runID+'.ca.crt'
@@ -266,10 +292,24 @@ try:
  probeFinished=True
  if appResult['status']!='completed' or appResult['verification']['status']!='PASS':
   raise RuntimeError('The original continuous SQL session could not be independently verified')
- report['applicationProbe'].update(status='completed',committedSequence=appResult['committedSequence'])
+ if original_writer_sql()!=writerSQL:
+  raise RuntimeError('Original Writer and Timeline changed during the SQL load')
+ report['applicationProbe'].update(status='completed',committedSequence=appResult['committedSequence'],
+                                   receiptSHA256=sha256((out/'application-probe/receipt.json').read_bytes()).hexdigest())
  report.update(status='completed',automaticVmMemory='PASS',sqlLoadPassed=True,
                nativeGrowthConfirmed=True,nativeShrinkConfirmed=True,nativeRegrowthConfirmed=True,
-               nativeAutomaticReturnConfirmed=True,witnessScope='VM_RUNNER_PUBLIC_PG_AND_CONTINUOUS_SQL')
+               nativeAutomaticReturnConfirmed=True,witnessScope='VM_RUNNER_PUBLIC_PG_AND_CONTINUOUS_SQL',
+               walEvidence='PENDING_READBACK')
+ save()
+ try:
+  wal=verify_committed_receipt(out)
+ except WalProofError as error:
+  # 连续 SQL 和伸缩已独立完成。后续用原目录重读 WAL，保留原运行身份。
+  report.update(walEvidence='PENDING_READBACK',walReadCode=str(error))
+  save()
+  raise SystemExit(1) from None
+ report.update(walEvidence='PASS',walReadCode=None,walReceipt='wal-proof.json',
+               walCommitSequence=wal['commitSequence'])
  save()
  print(json.dumps(report),flush=True)
 except Exception as error:

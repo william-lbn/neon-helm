@@ -55,7 +55,9 @@ baselineJournal=read_journal(vm)
 if baselineJournal['active'] is not None or not baselineJournal.get('pg_instance'):
  raise RuntimeError('An idle original journal and established PG identity are required before load')
 cursor=int(baselineJournal['sequence'])
-birth=next(cm for cm in kube('-n',ns,'get','configmaps')['items'] if cm['metadata']['name'].startswith('dsga-b-') and any(o.get('uid')==vmUID for o in cm['metadata'].get('ownerReferences',[])));binding=json.loads(birth['data']['runner.json']);nativeRef=binding['state_claim']
+birth=next(cm for cm in kube('-n',ns,'get','configmaps')['items'] if cm['metadata']['name'].startswith('dsga-b-') and any(o.get('uid')==vmUID for o in cm['metadata'].get('ownerReferences',[])))
+runnerBinding=json.loads(birth['data']['runner.json'])
+nativeRef=runnerBinding['state_claim']
 threshold=(normalMax*int(policy['growThresholdPermille'])+999)//1000;perBytes=min(8<<20,max(1<<20,threshold//20));workers=8;rows=math.ceil(perBytes/1024);workMB=32
 if workers*perBytes>normalMax//2:raise RuntimeError('Bounded SQL load would exceed half the original normal budget')
 metadata=entries['metadata'];metadataDocs=[d for d in yaml.safe_load_all(run('helm','get','manifest',metadata['release'],'-n',metadata['namespace'])) if isinstance(d,dict)];metadataDeployment=next(d for d in metadataDocs if d.get('kind')=='Deployment');selector=','.join(k+'='+v for k,v in metadataDeployment['spec']['selector']['matchLabels'].items());clientPod=next(p for p in kube('-n',metadata['namespace'],'get','pods','-l',selector)['items'] if p['status']['phase']=='Running');clientContainer=next(c for c in clientPod['spec']['containers'] if c['name']==metadataDeployment['spec']['template']['spec']['containers'][0]['name'])
@@ -152,7 +154,7 @@ def observe_native():
      status.get('restartCount',0)!=restart or native['metadata']['uid']!=nativeRef['uid']):
   raise RuntimeError('Original Compute/Runner identity changed')
  nativeState=json.loads(native['data']['runner.json'])
- if nativeState['identity']!=binding['identity']:
+ if nativeState['identity']!=runnerBinding['identity']:
   raise RuntimeError('Original Runner birth and native state differ')
  model=read_journal(current)
  check_journal_identity(baselineJournal,model)
@@ -269,11 +271,11 @@ try:
      endpointRecord['project_id']!=business['projectID'] or not endpointRecord['branch_id']):
   raise RuntimeError('Original public endpoint branch could not be confirmed')
  writerSQL=original_writer_sql()
- binding=bind_wal(bounded_kube,raw,entries['core']['namespace'],vm,writerSQL,
+ walBinding=bind_wal(bounded_kube,raw,entries['core']['namespace'],vm,writerSQL,
                   project_id=business['projectID'],branch_id=endpointRecord['branch_id'],
                   endpoint_id=active['endpointID'])
  bindingFile=out/'wal-binding.private.json'
- write_receipt(bindingFile,binding)
+ write_receipt(bindingFile,walBinding)
  report['walBindingSHA256']=sha256(bindingFile.read_bytes()).hexdigest()
  report['walEvidence']='WAITING_FOR_CONTINUOUS_SQL_COMPLETION'
  save()

@@ -166,13 +166,36 @@ def observe_native():
   file.write(json.dumps(observation)+'\n')
  return model,observation
 
-def public_policy():
- code,body=query('/autoscaling',timeout=45)
+def public_policy(timeout=45,scope='settled-phase'):
+ started=time.monotonic()
+ try:
+  code,body=query('/autoscaling',timeout=timeout)
+ except TimeoutError:
+  code,body=None,{'code':'transport_timeout','retryable':scope=='baseline'}
+ observation={'scope':scope,'httpStatus':code,'errorCode':body.get('code') if code!=200 else None,
+              'retryable':body.get('retryable') is True,'requestTimeoutSeconds':timeout,
+              'latencySeconds':round(time.monotonic()-started,3),'body':body}
  with (out/'public-policy-observations.jsonl').open('a') as file:
-  file.write(json.dumps({'httpStatus':code,'body':body})+'\n')
- if code==503:return None
+  file.write(json.dumps(observation)+'\n')
+ if code in (503,None) and observation['retryable']:return None
  if code!=200:raise RuntimeError('Public policy read failed')
  return body
+
+def await_baseline_policy():
+ budget=145
+ report['baselinePolicyBudgetSeconds']=budget
+ started=time.monotonic()
+ try:
+  for attempt in range(3):
+   remaining=budget-(time.monotonic()-started)
+   if remaining<=0:break
+   view=public_policy(min(45,remaining),'baseline')
+   if view is not None:return view
+   if attempt<2:time.sleep(min(4,max(0,budget-(time.monotonic()-started))))
+  raise RuntimeError('Original public policy not confirmed within three read-only baseline observations')
+ finally:
+  report['baselinePolicyElapsedSeconds']=round(time.monotonic()-started,3)
+  save()
 
 def at_target(observation,target):
  return all(observation[field]==target for field in ('vmMemoryBytes','runnerActualBytes','runnerRequestedBytes'))
@@ -257,8 +280,7 @@ def original_writer_sql():
  return dict(zip(names,rows[0]))
 
 try:
- initialPolicy=public_policy()
- if initialPolicy is None:raise RuntimeError('Original public policy is not ready at baseline')
+ initialPolicy=await_baseline_policy()
  report['policyGeneration']=policy_generation(initialPolicy,pg,low,high)
  baselineActual=verify_public_actual(initialPolicy,low)
  capacity=int(baselineActual['capacity_generation'])

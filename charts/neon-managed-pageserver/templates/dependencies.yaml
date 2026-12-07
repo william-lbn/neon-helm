@@ -14,6 +14,15 @@ data:
     pg_distrib_dir='/usr/local/'
     listen_pg_addr='0.0.0.0:6400'
     listen_http_addr='0.0.0.0:9898'
+    {{- if .Values.prewarmService.enabled }}
+    listen_https_addr='0.0.0.0:{{ .Values.prewarmService.httpsPort }}'
+    pg_auth_type='NeonJWT'
+    http_auth_type='NeonJWT'
+    auth_validation_public_key_path='/run/neon/pageserver-jwt/public_key'
+    enable_tls_page_service_api=true
+    ssl_cert_file='/run/neon/pageserver-tls/tls.crt'
+    ssl_key_file='/run/neon/pageserver-tls/tls.key'
+    {{- end }}
     availability_zone='{{ .Values.config.availabilityZone }}'
     control_plane_api='{{ .Values.config.controllerEndpoint }}'
     {{- if .Values.config.upcallSecret }}

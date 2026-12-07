@@ -4,6 +4,12 @@
   "configMap": "pageserver-managed-config",
   "existingClaim": "pageserver-managed-cache",
   "objectStoreSecret": "neon-object-store",
+  "prewarmService": {
+    "enabled": false,
+    "httpsPort": 9943,
+    "tlsSecret": "",
+    "jwtPublicKeySecret": ""
+  },
   "resources": {
     "requests": {
       "cpu": "250m",

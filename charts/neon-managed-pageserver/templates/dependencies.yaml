@@ -15,11 +15,7 @@ data:
     listen_pg_addr='0.0.0.0:6400'
     listen_http_addr='0.0.0.0:9898'
     {{- if .Values.prewarmService.enabled }}
-    listen_https_addr='0.0.0.0:{{ .Values.prewarmService.httpsPort }}'
-    pg_auth_type='NeonJWT'
-    http_auth_type='NeonJWT'
-    auth_validation_public_key_path='/run/neon/pageserver-jwt/public_key'
-    enable_tls_page_service_api=true
+    prewarm_service={ listen_pg_addr='0.0.0.0:{{ .Values.prewarmService.pgPort }}', listen_https_addr='0.0.0.0:{{ .Values.prewarmService.httpsPort }}', worker_public_key_path='/run/neon/pageserver-prewarm-worker/public_key', management_public_key_path='/run/neon/pageserver-prewarm-management/public_key' }
     ssl_cert_file='/run/neon/pageserver-tls/tls.crt'
     ssl_key_file='/run/neon/pageserver-tls/tls.key'
     {{- end }}

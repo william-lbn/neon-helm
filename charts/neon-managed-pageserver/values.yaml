@@ -6,9 +6,11 @@
   "objectStoreSecret": "neon-object-store",
   "prewarmService": {
     "enabled": false,
+    "pgPort": 6401,
     "httpsPort": 9943,
     "tlsSecret": "",
-    "jwtPublicKeySecret": ""
+    "workerPublicKeySecret": "",
+    "managementPublicKeySecret": ""
   },
   "resources": {
     "requests": {

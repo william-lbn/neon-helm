@@ -6,7 +6,10 @@
 {{- if .Values.prewarmService.enabled -}}
 {{- if not .Values.config.create -}}{{ fail "authenticated prewarm requires chart-managed configuration" }}{{- end -}}
 {{- $_ := required "prewarmService.tlsSecret is required when prewarm is enabled" .Values.prewarmService.tlsSecret -}}
-{{- $_ := required "prewarmService.jwtPublicKeySecret is required when prewarm is enabled" .Values.prewarmService.jwtPublicKeySecret -}}
+{{- $workerKey := required "prewarmService.workerPublicKeySecret is required when prewarm is enabled" .Values.prewarmService.workerPublicKeySecret -}}
+{{- $managementKey := required "prewarmService.managementPublicKeySecret is required when prewarm is enabled" .Values.prewarmService.managementPublicKeySecret -}}
+{{- if eq $workerKey $managementKey -}}{{ fail "private prewarm requires separate worker and management Secrets" }}{{- end -}}
+{{- if eq (int .Values.prewarmService.pgPort) (int .Values.prewarmService.httpsPort) -}}{{ fail "private prewarm requires different PageStream and HTTPS ports" }}{{- end -}}
 {{- end -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -64,6 +67,7 @@ spec:
         - {name: pg, containerPort: 6400}
         - {name: http, containerPort: 9898}
         {{- if .Values.prewarmService.enabled }}
+        - {name: prewarm-pg, containerPort: {{ .Values.prewarmService.pgPort }}}
         - {name: prewarm-https, containerPort: {{ .Values.prewarmService.httpsPort }}}
         {{- end }}
         env:
@@ -78,7 +82,8 @@ spec:
         - {name: data, mountPath: /data}
         {{- if .Values.prewarmService.enabled }}
         - {name: prewarm-tls, mountPath: /run/neon/pageserver-tls, readOnly: true}
-        - {name: prewarm-jwt, mountPath: /run/neon/pageserver-jwt, readOnly: true}
+        - {name: prewarm-worker-key, mountPath: /run/neon/pageserver-prewarm-worker, readOnly: true}
+        - {name: prewarm-manager-key, mountPath: /run/neon/pageserver-prewarm-management, readOnly: true}
         {{- end }}
         {{- if .Values.config.upcallSecret }}
         - {name: storage-upcall, mountPath: /run/neon/storage-upcall/ca.crt, subPath: ca.crt, readOnly: true}
@@ -94,9 +99,15 @@ spec:
           items:
           - {key: tls.crt, path: tls.crt}
           - {key: tls.key, path: tls.key}
-      - name: prewarm-jwt
+      - name: prewarm-worker-key
         secret:
-          secretName: {{ .Values.prewarmService.jwtPublicKeySecret | quote }}
+          secretName: {{ .Values.prewarmService.workerPublicKeySecret | quote }}
+          defaultMode: 288
+          items:
+          - {key: public_key, path: public_key}
+      - name: prewarm-manager-key
+        secret:
+          secretName: {{ .Values.prewarmService.managementPublicKeySecret | quote }}
           defaultMode: 288
           items:
           - {key: public_key, path: public_key}
@@ -121,6 +132,17 @@ spec:
   ports:
   - {name: pg, port: 6400, targetPort: pg}
   - {name: http, port: 9898, targetPort: http}
-  {{- if .Values.prewarmService.enabled }}
+{{- if .Values.prewarmService.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pageserver-managed-prewarm
+  labels: {app: pageserver-managed, app.kubernetes.io/part-of: neon-control}
+spec:
+  type: ClusterIP
+  selector: {app: pageserver-managed}
+  ports:
+  - {name: prewarm-pg, port: {{ .Values.prewarmService.pgPort }}, targetPort: prewarm-pg}
   - {name: prewarm-https, port: {{ .Values.prewarmService.httpsPort }}, targetPort: prewarm-https}
-  {{- end }}
+{{- end }}

@@ -160,6 +160,16 @@
         "agentServiceAccount": {
           "type": "string"
         },
+          "privatePrewarm": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["enabled", "clientTLSSecret", "computeCAConfigMap"],
+            "properties": {
+              "enabled": {"type": "boolean"},
+              "clientTLSSecret": {"type": "string", "maxLength": 253},
+              "computeCAConfigMap": {"type": "string", "maxLength": 253}
+            }
+          },
         "pki": {
           "type": "object",
           "additionalProperties": false,

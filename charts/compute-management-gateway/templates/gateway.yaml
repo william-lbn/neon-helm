@@ -78,6 +78,9 @@ spec:
             - {name: NEON_DSGA_GATEWAY_CERT_FILE, value: /etc/neon-dsga/gateway/tls.crt}
             - {name: NEON_DSGA_GATEWAY_KEY_FILE, value: /etc/neon-dsga/gateway/tls.key}
             {{- end }}
+            {{- if .Values.dsga.privatePrewarm.enabled }}
+            - {name: NEON_DSG_GATEWAY_PREWARM_TLS_DIRECTORY, value: /etc/neon-dsga/prewarm-gateway}
+            {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           readinessProbe:
@@ -96,6 +99,9 @@ spec:
             {{- if .Values.dsga.enabled }}
             - {name: dsga-dedicated-tls, mountPath: /etc/neon-dsga/gateway, readOnly: true}
             {{- end }}
+            {{- if .Values.dsga.privatePrewarm.enabled }}
+            - {name: dsga-private-prewarm, mountPath: /etc/neon-dsga/prewarm-gateway, readOnly: true}
+            {{- end }}
           {{- end }}
       {{- if or (eq .Values.runtime.mode "host-binary") .Values.dsga.enabled }}
       volumes:
@@ -113,6 +119,21 @@ spec:
             items:
               - {key: tls.crt, path: tls.crt}
               - {key: tls.key, path: tls.key}
+        {{- end }}
+        {{- if .Values.dsga.privatePrewarm.enabled }}
+        - name: dsga-private-prewarm
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret:
+                  name: {{ .Values.dsga.privatePrewarm.clientTLSSecret | quote }}
+                  items:
+                    - {key: tls.crt, path: tls.crt}
+                    - {key: tls.key, path: tls.key}
+              - configMap:
+                  name: {{ .Values.dsga.privatePrewarm.computeCAConfigMap | quote }}
+                  items:
+                    - {key: ca.crt, path: compute-ca.crt}
         {{- end }}
       {{- end }}
 ---

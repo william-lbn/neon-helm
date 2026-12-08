@@ -4,3 +4,16 @@
 {{- end -}}
 {{- if ne .Values.runtime.mode "image" -}}{{- fail "DSGA requires the original immutable gateway image; no host-binary credential issuer" -}}{{- end -}}
 {{- end -}}
+{{- if .Values.dsga.privatePrewarm.enabled -}}
+{{- if not .Values.dsga.enabled -}}{{- fail "private prewarm requires the DSGA management gateway" -}}{{- end -}}
+{{- $objectName := "^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" -}}
+{{- if not (regexMatch $objectName .Values.dsga.privatePrewarm.clientTLSSecret) -}}
+{{- fail "dsga.privatePrewarm.clientTLSSecret requires the dedicated Gateway client TLS identity" -}}
+{{- end -}}
+{{- if not (regexMatch $objectName .Values.dsga.privatePrewarm.computeCAConfigMap) -}}
+{{- fail "dsga.privatePrewarm.computeCAConfigMap requires the original Compute server CA" -}}
+{{- end -}}
+{{- if eq .Values.dsga.privatePrewarm.clientTLSSecret .Values.dsga.tlsSecret -}}
+{{- fail "private prewarm requires a distinct Gateway client TLS Secret" -}}
+{{- end -}}
+{{- end -}}

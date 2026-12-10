@@ -4,6 +4,9 @@
 {{- end -}}
 {{- if ne .Values.runtime.mode "image" -}}{{- fail "DSGA requires the original immutable gateway image; no host-binary credential issuer" -}}{{- end -}}
 {{- end -}}
+{{- if and .Values.dsga.privatePrewarm.workerPublicKey (not .Values.dsga.privatePrewarm.enabled) -}}
+{{- fail "prewarm Worker trust requires the private Compute Gateway route" -}}
+{{- end -}}
 {{- if .Values.dsga.privatePrewarm.enabled -}}
 {{- if not .Values.dsga.enabled -}}{{- fail "private prewarm requires the DSGA management gateway" -}}{{- end -}}
 {{- $objectName := "^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" -}}

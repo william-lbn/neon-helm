@@ -166,6 +166,7 @@
             "required": ["enabled", "clientTLSSecret", "computeCAConfigMap"],
             "properties": {
               "enabled": {"type": "boolean"},
+              "workerPublicKey": {"type": "string", "pattern": "^$|^[A-Za-z0-9_-]{43}$"},
               "clientTLSSecret": {"type": "string", "maxLength": 253},
               "computeCAConfigMap": {"type": "string", "maxLength": 253}
             }

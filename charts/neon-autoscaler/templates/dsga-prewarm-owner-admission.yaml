@@ -1,0 +1,59 @@
+{{- $settings := .Values.dsga.agent.prewarmOwner -}}
+{{- if $settings.publicKey -}}
+{{- if not .Values.dsga.enabled -}}
+{{- fail "prewarm Owner transport requires the DSGA Agent" -}}
+{{- end -}}
+{{- if not (.Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy") -}}
+{{- fail "prewarm Owner transport requires admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy" -}}
+{{- end -}}
+{{- $worker := printf "system:serviceaccount:%s:%s" (required "prewarm Worker namespace is required" $settings.workerNamespace) (required "prewarm Worker service account is required" $settings.workerServiceAccount) -}}
+{{- $policy := printf "%.37s-%s-dsga-prewarm" .Release.Name (substr 0 7 (sha256sum .Values.dsga.vmNamespace)) -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $policy }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Values.dsga.vmNamespace | quote }}
+    resourceRules:
+      - apiGroups: ["vm.neon.tech"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["virtualmachines"]
+        scope: Namespaced
+  variables:
+    - name: previous
+      expression: "oldObject != null && has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+    - name: current
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: commandKey
+      expression: "'internal.autoscaling.neon.tech/dsga-prewarm-command-v1'"
+    - name: replyKey
+      expression: "'internal.autoscaling.neon.tech/dsga-prewarm-reply-v1'"
+  validations:
+    - expression: >-
+        (variables.commandKey in variables.previous ? variables.previous[variables.commandKey] : '') ==
+        (variables.commandKey in variables.current ? variables.current[variables.commandKey] : '') ||
+        (oldObject != null && has(object.spec.dsgaBootstrap) && object.spec.dsgaBootstrap.ready &&
+        request.userInfo.username == '{{ $worker }}' &&
+        (!(variables.commandKey in variables.current) || size(variables.current[variables.commandKey]) <= 4096))
+      message: "Only the selected Control Worker may change an original prewarm command"
+    - expression: >-
+        (variables.replyKey in variables.previous ? variables.previous[variables.replyKey] : '') ==
+        (variables.replyKey in variables.current ? variables.current[variables.replyKey] : '') ||
+        (oldObject != null && has(object.spec.dsgaBootstrap) && object.spec.dsgaBootstrap.ready &&
+        request.userInfo.username == 'system:serviceaccount:kube-system:autoscaler-agent' &&
+        variables.replyKey in variables.current && size(variables.current[variables.replyKey]) <= 8192)
+      message: "Only the current deployment's Agent may publish a prewarm reply"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $policy }}
+spec:
+  policyName: {{ $policy }}
+  validationActions: [Deny]
+{{- end }}

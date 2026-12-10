@@ -80,6 +80,9 @@ spec:
             {{- end }}
             {{- if .Values.dsga.privatePrewarm.enabled }}
             - {name: NEON_DSG_GATEWAY_PREWARM_TLS_DIRECTORY, value: /etc/neon-dsga/prewarm-gateway}
+            {{- if .Values.dsga.privatePrewarm.workerPublicKey }}
+            - {name: NEON_DSG_GATEWAY_PREWARM_WORKER_PUBLIC_KEY, value: {{ .Values.dsga.privatePrewarm.workerPublicKey | quote }}}
+            {{- end }}
             {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}

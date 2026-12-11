@@ -10,3 +10,8 @@ nodeReadClusterRole: neon-control-runtime-worker-nodes
 allowedNodes: []
 hostLeaseNamespace: neon
 hostLeaseNames: []
+fixedRunnerAccess:
+  enabled: false
+  hostReadRole: ''
+  agentServiceAccount: autoscaler-agent
+  schedulerServiceAccount: autoscale-scheduler

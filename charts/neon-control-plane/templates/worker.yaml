@@ -87,6 +87,7 @@ spec:
           resources: {{ toYaml .Values.worker.resources | nindent 12 }}
           env:
             - {name: NEON_CONTROL_PROCESS_ROLE, value: worker}
+            - {name: NEON_DSGA_COMPUTE_STARTUP_TIMEOUT_SECONDS, value: {{ .Values.worker.computeStartupTimeoutSeconds | int64 | quote }}}
             - {name: NEON_WORKER_BIND, value: ':8789'}
             {{- include "neonControl.runtimeEnv" . | nindent 12 }}
           volumeMounts:

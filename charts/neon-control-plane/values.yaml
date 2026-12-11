@@ -89,6 +89,8 @@ dataAPI:
   gatewayImage: ''
   postgrestImage: ''
 worker:
+  # Original Compute readiness budget for cold image pulls, initialization and Guest boot.
+  computeStartupTimeoutSeconds: 300
   # Upgrade from combined mode requires the documented stop/drain procedure.
   enabled: true
   replicaCount: 1

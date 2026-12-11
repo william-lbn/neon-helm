@@ -39,7 +39,6 @@
       "ordinaryStopSourceNames": [],
       "podProtectionNamespaces": [
         "kube-system",
-        "neon-control-runtime",
         "neonvm-system"
       ]
     },

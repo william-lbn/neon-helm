@@ -2,6 +2,7 @@
 """全新站点的有界初始化。Helm管理工作负载，原Controller/Owner管理运行身份与预算。"""
 import argparse,base64,copy,decimal,fcntl,hashlib,json,os,pathlib,re,secrets,subprocess,time,urllib.parse,urllib.request
 import yaml
+from standard_pod_protection import active_host_namespaces, check_pod_protection, pod_protection_namespaces
 from standard_contract import OperationContract,atomic_json,private_state,lock_state,safe_path,verify_images,preflight_image_references,ready_control_policy
 from standard_contract import require_node_port_free,require_sql_node_port_free,sql_certificate_san,validate_sql_service
 from standard_console import console_identity,install_console_certificate
@@ -66,7 +67,8 @@ class Site:
   for id in ('metadata','adapter','core','pageserver','gateway','control'):self.entries[id]['namespace']=ns
   self.entries['runtime-access']['namespace']=platform;auto['dsga']['vmNamespace']=ns;auto['dsga']['agent']['runtimeSelectionNamespace']=platform;gateway['dsga']['agentNamespace']=self.ns['agent'];access.update(workloadNamespace=ns,agentNamespace=self.ns['agent'],hostLeaseNamespace=ns)
   rawPrefix=platform+'-'+self.entries['runtime-access']['release'];prefix=rawPrefix if len(rawPrefix)<=48 else rawPrefix[:35].rstrip('-')+'-'+digest(rawPrefix.encode())[:12];access['nodeReadClusterRole']=prefix+'-nodes';control['dsga'].update(runtimeSelectionNamespace=platform,agentNamespace=self.ns['agent'],runtimeAccessRolePrefix=prefix,nodeReadClusterRole=access['nodeReadClusterRole']);control['api']['proxyHost']='proxy.'+ns+'.svc.'+self.domain;control['api']['computeControlHost']=self.entries['gateway']['release']+'.'+ns+'.svc';self.values['pageserver']['config']['clusterDomain']=self.domain
-  auto['dsga']['scheduler']['podProtectionNamespaces']=sorted({self.ns['agent'],self.ns['vmSystem'],platform})
+  scheduler=auto['dsga']['scheduler']
+  scheduler['podProtectionNamespaces']=pod_protection_namespaces(scheduler.get('podProtectionNamespaces', []), (self.ns['agent'],self.ns['vmSystem'],platform))
   core['proxy']['computeAddress']='compute.'+ns+'.svc.'+self.domain+':'+core['proxy']['computeAddress'].rsplit(':',1)[1]
   for value,key in [(control['api'],'computeGatewayURL'),(auto['dsga']['agent'],'gatewayURL')]:
    u=urllib.parse.urlsplit(value[key])
@@ -303,7 +305,10 @@ class Site:
   auto=self.values['autoscaler'];d=auto['dsga'];tool=(pathlib.Path(__file__).resolve().parent/'host-pod-preflight.mjs').as_uri();code='import fs from "node:fs";import {inspectHostPodLimits} from '+json.dumps(tool)+';let input=JSON.parse(fs.readFileSync(0,"utf8"));console.log(JSON.stringify(inspectHostPodLimits(input.pods,input.hosts)));';deadline=time.monotonic()+120
   while True:
    pods=self.kube('get','pods','-A');observed=json.loads(self.command(self.node,'--input-type=module','-e',code,input=json.dumps({'pods':pods,'hosts':sorted(d['hostIdentities'])}).encode()));self.private('host-hard-limits.json',observed)
-   if observed['ready']:break
+   if observed['ready']:
+    namespaces=active_host_namespaces(pods['items'],d['hostIdentities'])
+    check_pod_protection(namespaces | set(d['scheduler']['podProtectionNamespaces']) | {self.ns['workload']})
+    break
    self.private('host-preflight-history/'+str(time.time_ns())+'.json',observed)
    if time.monotonic()>deadline:raise RuntimeError('Original ordinary Pod hard limits or termination state are not confirmed; inspect host-hard-limits.json')
    time.sleep(3)

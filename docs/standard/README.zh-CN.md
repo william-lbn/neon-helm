@@ -180,3 +180,12 @@ python3 -B neon-standard/tools/standard-control-preview.py --site-operation "$or
 回执包含原集群、命名空间、release 修订、API/Worker/Web 的实际目标镜像与资源差异。需要同时轮换运行目录时，提供 `--catalog-file` 和已验证过站点接线的候选文件。预演记录该文件摘要与目标 Secret 引用。运行时资格、业务数据保全、正式升级和升级后的 SQL 读回各自保存回执。
 
 正式执行、原 SQL 对账及维护退出见[控制面升级事务](控制面升级事务.zh-CN.md)。
+
+
+## Scheduler 的 Pod 保护权限
+
+首次站点安装在 Host 账本激活前读取受管节点上的未结束 Pod，并用实际 Scheduler ServiceAccount 的 SubjectAccessReview 核对相关命名空间的 Pod `get` 和 `patch`。相同检查覆盖显式配置的命名空间和本次工作命名空间。缺少权限时会指出命名空间和操作，先补齐站点 Helm 配置再继续 Host 激活。
+
+为现有站点新增工作命名空间时，先由该站点的 Helm 发行创建命名空间。在共享 Autoscaler 发行的 `dsga.scheduler.podProtectionNamespaces` 保留既有命名空间并加入新命名空间，预览只增加对应的 Role 和 RoleBinding，再执行升级。发布工作负载前，使用站点 kubeconfig 执行 `python3 -B tools/standard_pod_protection.py --namespace <工作命名空间>`。参数可重复，用于同时验证多个命名空间。
+
+Scheduler 启动时会等待已有 Pod 和 Node 完成初始记账。启动超时的日志会列出尚未完成的对象种类、UID、命名空间和名称。授权失败时核对对应命名空间的实际 ServiceAccount 权限，再观察 Scheduler 就绪和一次真实调度。

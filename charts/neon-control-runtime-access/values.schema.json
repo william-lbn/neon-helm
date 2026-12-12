@@ -15,6 +15,17 @@
     "hostLeaseNames"
   ],
   "properties": {
+    "fixedRunnerAccess": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "hostReadRole", "agentServiceAccount", "schedulerServiceAccount"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "hostReadRole": {"type": "string", "maxLength": 63, "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$"},
+        "agentServiceAccount": {"type": "string", "maxLength": 63, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"},
+        "schedulerServiceAccount": {"type": "string", "maxLength": 63, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"}
+      }
+    },
     "workloadNamespace": {
       "type": "string",
       "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",

@@ -14,6 +14,8 @@ const allowedPython = new Set([
   'tools/standard_contract.py',
   'tools/standard_cache_capacity.py',
   'tools/standard_cache_capacity_test.py',
+  'tools/standard_guest_huge_pool.py',
+  'tools/standard_guest_huge_pool_test.py',
   'tools/standard_partial.py',
   'tools/standard_partial_test.py',
   'tools/standard_contract_test.py',

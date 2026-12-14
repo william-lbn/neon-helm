@@ -41,15 +41,15 @@ class GuestPools(unittest.TestCase):
         self.doc = dict(protocol_version=3, releases=[dict(creation=dict(flavor_id="standard")),
                         dict(creation=creation, bounds=dict(min_memory_mib=4096, max_memory_mib=8192))])
 
-    def render(self, raw=None):
+    def render(self, raw=None, **options):
         raw = raw or json.dumps(self.doc).encode()
         proof = json.dumps(dict(rows=[self.receipt])).encode()
-        return generate(raw, digest(raw), proof, digest(proof), "b"*40, self.floor)
+        return generate(raw, digest(raw), proof, digest(proof), "b"*40, self.floor, **options)
 
     def test_independent_hstate_peaks_and_idempotence(self):
         raw, report = self.render()
         self.assertEqual(self.render(raw), (raw, report))
-        self.assertEqual([r["basis"] for r in report[0]["targets"]], ["supplied-low-floor", "nominal-only"])
+        self.assertEqual([r["basis"] for r in report[0]["targets"]], ["supplied-low-floor"] * 2)
         self.assertEqual(self.limits["huge_pools"], pools(8, 1))
         self.limits["huge_pools"] = pools(4, 1)
         self.supply["huge_pool_ceiling"] = pools(8, 1)
@@ -64,15 +64,48 @@ class GuestPools(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.render()
 
-    def test_floor_and_nominal_target(self):
+    def test_low_and_high_targets_share_floor(self):
         self.floor = 3 << 30
         with self.assertRaises(ValueError):
             self.render()
-        self.floor += 8 << 20
+        self.floor += 16 << 20
         self.render()
-        self.targets[-1]["normal_memory_max_bytes"] = str(7 << 30)
-        with self.assertRaises(ValueError):
+        self.targets[-1]["normal_memory_max_bytes"] = str(3 << 30)
+        with self.assertRaisesRegex(ValueError, "target_budget_above_usable_memory"):
             self.render()
+
+    def test_transition_exact_and_one_byte_below(self):
+        self.floor = (3 << 30) + (16 << 20)
+        _, report = self.render()
+        peak, = report[0]["transitions"]
+        self.assertEqual(peak["spareBytes"], 0)
+        self.assertEqual(peak["requiredBytes"], self.floor)
+        self.floor -= 1
+        with self.assertRaisesRegex(ValueError, "transition_peak_above_usable_memory.*deficitBytes=1$"):
+            self.render()
+
+    def test_nonadjacent_transition(self):
+        # The intermediate target fits either endpoint independently.
+        self.targets.insert(1, dict(vm_memory_bytes=str(6 << 30),
+                                    normal_memory_max_bytes=str(1 << 30), huge_pools=pools(4, 0)))
+        self.supply["automatic"]["targets"].insert(1, dict(vmMemoryBytes=str(6 << 30), buffers=256))
+        self.floor = (3 << 30) + (8 << 20)
+        with self.assertRaisesRegex(ValueError, f"transition_peak_above_usable_memory.*{self.low}.*{2*self.low}"):
+            self.render()
+
+    def test_normal_peak_can_differ_from_hstate_peak(self):
+        self.targets[-1]["normal_memory_max_bytes"] = str((1 << 30) + (32 << 20))
+        self.floor = (3 << 30) + (16 << 20)
+        with self.assertRaisesRegex(ValueError, "transition_peak_above_usable_memory.*deficitBytes=33554432"):
+            self.render()
+
+    def test_fixed_single_target_has_no_transition(self):
+        self.targets.pop()
+        self.supply["automatic"]["targets"].pop()
+        self.doc["releases"][1]["bounds"]["max_memory_mib"] = 4096
+        self.limits["huge_pools"] = pools(4, 1)
+        _, report = self.render()
+        self.assertEqual(report[0]["transitions"], [])
 
     def test_untrusted_input(self):
         with self.assertRaises(ValueError):
@@ -98,6 +131,60 @@ class GuestPools(unittest.TestCase):
             self.targets[0]["huge_pools"] = bad
             with self.assertRaises(ValueError):
                 self.render()
+
+
+    def variant(self):
+        row = self.doc["releases"][1]
+        row["default_flavor"] = False
+        c = row["creation"]
+        c["budget"].update(bootstrap_buffer_bytes=256*8192, maximum_buffer_bytes=4096*8192)
+        native = c["vm"]["generic_guest"]["policy_templates"]["templates"][0]["policy"]
+        native["max_buffers"] = 4096
+        self.targets[0]["huge_pools"] = self.limits["huge_pools"] = pools(4, 0)
+        self.targets[1]["huge_pools"] = self.supply["huge_pool_ceiling"] = pools(19, 0)
+        self.targets[1]["normal_memory_max_bytes"] = str(3 << 30)
+        return dict(auto_flavor="huge-auto", auto_max_buffers=1024, auto_normal_bytes=1 << 30,
+                    minimum_normal_bytes=(1 << 30)-4096, outside_total_bytes=1 << 30)
+
+    def test_variant_preserves_source_and_reports_failed_source(self):
+        args = self.variant()
+        raw, reports = self.render(**args)
+        doc = json.loads(raw)
+        self.assertEqual(doc["releases"][:-1], self.doc["releases"])
+        row = doc["releases"][-1]
+        self.assertFalse(row["default_flavor"])
+        c = row["creation"]
+        self.assertEqual(c["flavor_id"], args["auto_flavor"])
+        self.assertEqual(c["budget"]["maximum_buffer_bytes"], 1024*8192)
+        guest = c["vm"]["generic_guest"]
+        self.assertEqual(guest["policy_templates"]["templates"][0]["policy"]["max_buffers"], 1024)
+        self.assertEqual(guest["supply"]["huge_pool_ceiling"], pools(7, 0))
+        self.assertEqual(guest["supply"]["targets"][0]["huge_pools"], pools(4, 0))
+        self.assertTrue(reports[0]["retainedSourceBudget"].startswith("target_budget_above_usable_memory"))
+        self.assertEqual(reports[0]["transitions"][0]["requiredBytes"], (2 << 30) + (14 << 20))
+        with self.assertRaises(ValueError):
+            self.render(raw, **args)
+
+    def test_variant_needs_explicit_capacity_and_valid_evidence(self):
+        args = self.variant()
+        for key, value in (("auto_flavor", "guest-hugetlb"), ("auto_flavor", "Bad_ID"),
+                           ("auto_flavor", None), ("auto_max_buffers", 2048), ("auto_max_buffers", 512),
+                           ("auto_normal_bytes", 1 << 29), ("minimum_normal_bytes", 1 << 30),
+                           ("minimum_normal_bytes", None), ("outside_total_bytes", (1 << 30)+1)):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                self.render(**{**args, key: value})
+
+    def test_variant_rejects_invalid_manual_source(self):
+        args = self.variant()
+        self.targets[1]["huge_pools"] = self.supply["huge_pool_ceiling"] = pools(18, 0)
+        with self.assertRaisesRegex(ValueError, "source maximum not covered"):
+            self.render(**args)
+
+    def test_variant_still_checks_conservative_floor(self):
+        args = self.variant()
+        self.floor = (2 << 30) + (14 << 20) - 1
+        with self.assertRaisesRegex(ValueError, "deficitBytes=1"):
+            self.render(**args)
 
 
 if __name__ == "__main__":

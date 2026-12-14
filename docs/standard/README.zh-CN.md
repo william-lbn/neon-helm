@@ -125,3 +125,26 @@ Root 资源读取未确认时关闭准入仍是正确选择。已修复已结清
 镜像构建早于最终 Git 提交，其已记录的基线加补丁不能改称为后来提交 SHA 的完整可重现认证。全量镜像与源码发行重新对齐按用户要求后续进行；当前实际所需制品已先发布 Harbor、精确摘要预检后才使用。
 
 权限边界补充：placement.allowedNodeNames 只是放置筛选，开放筛选不能代表全局 Node 写授权。Agent 的 Node GET 与 Scheduler 的 Node GET/PATCH 都由本次可信 dsga.hostIdentities 的完整键集合生成非空 resourceNames；空可信集合直接拒绝。新增 Node 必须先完成可信登记和相应发行更新，不能借空列表扩大全局权限。本次 1、5、16 Host 渲染回归及实际 Kubernetes SubjectAccessReview 均核验该边界；Agent 始终无 Node PATCH 权限。
+
+## Guest HugeTLB 目录预检
+
+用 `tools/standard_guest_huge_pool.py` 检查版本 3 目录中的 `guest-hugetlb` 行。准备独立核验的目录摘要、Guest 构建回执与摘要、支持 v2 供给协议的 Guard 提交，以及最低档真实启动时采集的可用内存下界。所有内存输入均以字节计。输出路径必须尚不存在。
+
+```sh
+python3 -IB tools/standard_guest_huge_pool.py "$catalog" \
+  --sha256 "$catalog_sha" --receipts "$receipts" --receipts-sha256 "$receipts_sha" \
+  --v2-guard-commit "$guard_commit" --low-memtotal-floor "$memtotal_floor" \
+  --out "$new_catalog"
+```
+
+默认模式保留各档预算，将启动池设为首档向量，逐页型冻结上限。每档和任意两档之间的过渡都必须落在首档实测下界内。过渡按普通页较大值、外部预留上界和各页型较大值之和计算。若超出预算，检查报错中的目标与缺口，保留原始证据。
+
+如需从已分离启动池与上限的非默认来源另建自动规格，向同一命令同时传入以下五项。工具先核对原生最大容量及对应页池，再按自动策略和启动数组逐型计算新规格。
+
+- `--auto-flavor` 指定未占用的新规格 ID。
+- `--auto-max-buffers` 必须等于自动策略的最大缓冲区数量，且低于原生最大数量。
+- `--auto-normal-bytes` 为各档统一的普通页上限，按 64 KiB 对齐，至少保留原首档额度并严格高于实测最低要求。
+- `--minimum-normal-bytes` 取自资格采集的普通页最低要求。
+- `--outside-total-bytes` 取自资格采集的外部总量，不能超过来源预留上界。
+
+自动模式保留原行并追加非默认规格。检查标准输出的 `retainedSourceBudget`。原行可能仍无法通过首次资格采集，应在对外开放前排除未通过的规格。静态预检不能代替各版本实际启动、Host 归属与运行时资格验证。

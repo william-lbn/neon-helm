@@ -18,6 +18,29 @@
     "objectStoreSecret": {
       "type": "string"
     },
+    "prewarmService": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "pgPort", "httpsPort", "tlsSecret", "workerPublicKeySecret", "managementPublicKeySecret"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "pgPort": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65535,
+          "not": {"enum": [6400, 9898]}
+        },
+        "httpsPort": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65535,
+          "not": {"enum": [6400, 9898]}
+        },
+        "tlsSecret": {"type": "string", "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"},
+        "workerPublicKeySecret": {"type": "string", "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"},
+        "managementPublicKeySecret": {"type": "string", "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"}
+      }
+    },
     "resources": {
       "type": "object",
       "additionalProperties": false,

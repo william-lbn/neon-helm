@@ -1,0 +1,83 @@
+{{- if .Values.fixedRunnerAccess.enabled -}}
+{{- $hostRole := required "fixedRunnerAccess.hostReadRole is required" .Values.fixedRunnerAccess.hostReadRole -}}
+{{- $ns := .Release.Namespace -}}
+{{- $raw := printf "%s-%s" $ns .Release.Name -}}
+{{- $prefix := $raw -}}
+{{- if gt (len $raw) 48 -}}{{ $prefix = printf "%s-%s" ($raw | trunc 35 | trimSuffix "-") ($raw | sha256sum | trunc 12) }}{{- end -}}
+{{- if eq $hostRole (printf "%s-host-read" $prefix) -}}{{ fail "fixed Runner role must be separate from the static Host observer role" }}{{- end -}}
+{{- /* 原 Runner ServiceAccount 依附启动实例；固定 Binding 则由 Worker 按 UID/RV 回读并维护。 */ -}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: {{ .Values.nodeReadClusterRole | quote }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ .Values.nodeReadClusterRole | quote }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: {{ $hostRole | quote }}, namespace: {{ .Values.hostLeaseNamespace | quote }}}
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: {{ toJson .Values.hostLeaseNames }}
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: {{ $hostRole | quote }}, namespace: {{ .Values.hostLeaseNamespace | quote }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $hostRole | quote }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: {{ printf "%s-fixed-host-grant" $prefix | quote }}, namespace: {{ .Values.hostLeaseNamespace | quote }}}
+rules:
+  - {apiGroups: [rbac.authorization.k8s.io], resources: [roles], resourceNames: [{{ $hostRole | quote }}], verbs: [get]}
+  - {apiGroups: [rbac.authorization.k8s.io], resources: [rolebindings], resourceNames: [{{ $hostRole | quote }}], verbs: [get, update]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: {{ printf "%s-fixed-host-grant" $prefix | quote }}, namespace: {{ .Values.hostLeaseNamespace | quote }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ printf "%s-fixed-host-grant" $prefix | quote }}}
+subjects:
+  - {kind: ServiceAccount, name: {{ .Values.workerServiceAccount | quote }}, namespace: {{ .Values.workloadNamespace | quote }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: {{ printf "%s-tenant-agent" $prefix | quote }}, namespace: {{ .Values.workloadNamespace | quote }}}
+rules:
+  - {apiGroups: [coordination.k8s.io], resources: [leases], verbs: [get, create, update]}
+  - {apiGroups: [''], resources: [configmaps], verbs: [get, create]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: {{ printf "%s-tenant-agent" $prefix | quote }}, namespace: {{ .Values.workloadNamespace | quote }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ printf "%s-tenant-agent" $prefix | quote }}}
+subjects:
+  - {kind: ServiceAccount, name: {{ .Values.fixedRunnerAccess.agentServiceAccount | quote }}, namespace: {{ .Values.agentNamespace | quote }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: {{ printf "%s-policy-reader" $prefix | quote }}, namespace: {{ $ns | quote }}}
+rules:
+  - {apiGroups: [''], resources: [configmaps], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: {{ printf "%s-policy-reader" $prefix | quote }}, namespace: {{ $ns | quote }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ printf "%s-policy-reader" $prefix | quote }}}
+subjects:
+  - {kind: ServiceAccount, name: {{ .Values.fixedRunnerAccess.agentServiceAccount | quote }}, namespace: {{ .Values.agentNamespace | quote }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: {{ printf "%s-tenant-scheduler" $prefix | quote }}, namespace: {{ .Values.workloadNamespace | quote }}}
+rules:
+  - {apiGroups: [coordination.k8s.io], resources: [leases], verbs: [get]}
+  - {apiGroups: [''], resources: [configmaps], verbs: [get, list, create, patch, delete]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: {{ printf "%s-tenant-scheduler" $prefix | quote }}, namespace: {{ .Values.workloadNamespace | quote }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ printf "%s-tenant-scheduler" $prefix | quote }}}
+subjects:
+  - {kind: ServiceAccount, name: {{ .Values.fixedRunnerAccess.schedulerServiceAccount | quote }}, namespace: {{ .Values.agentNamespace | quote }}}
+{{- end }}

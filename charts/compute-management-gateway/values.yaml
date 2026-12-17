@@ -29,6 +29,11 @@ dsga:
   agentNamespace: kube-system
   agentServiceAccount: autoscaler-agent
   tlsSecret: ''
+  privatePrewarm:
+    enabled: false
+    clientTLSSecret: ''
+    computeCAConfigMap: ''
+    workerPublicKey: ''
   # 可选的专用cert-manager信任链。外部PKI可继续使用现有tlsSecret。
   pki:
     enabled: false

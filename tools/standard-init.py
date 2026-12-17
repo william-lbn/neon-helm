@@ -7,11 +7,13 @@ import os
 import pathlib
 import re
 from standard_contract import atomic_json, registry_options, safe_path, validate_sql_service
+from standard_contract import configure_compute_startup
 from standard_console import console_identity
 from standard_branch_relay import configure_branch_services
 from standard_object_tls import bind_values as bind_object_tls,object_tls_mode
 from standard_object_entries import configure_control, entries_for_site
 from standard_compute_profiles import select_profiles
+from standard_realtime import configure as configure_realtime
 
 
 def generate(settings, output, profile=None, qualification=None):
@@ -112,6 +114,16 @@ def generate(settings, output, profile=None, qualification=None):
     if qualification is not None:
         from standard_compute_candidate import qualification_catalog
         template,config['computeQualification']=qualification_catalog(template,settings,qualification)
+    configure_control(control_values, entries, config.get("consolePublicOrigin"), core_values["minio"]["productStorage"])
+    control_values["service"].update(console)
+    if console_tls:
+        control_values["web"]["tlsSecret"] = console_tls["secret"]
+        control_values["service"]["port"] = 443
+        control_values["api"]["cookieSecure"] = True
+    configure_branch_services(control_values, config, settings, prefix)
+    configure_compute_startup(settings, control_values)
+    if "realtime" in settings:
+        configure_realtime(control_values, config, template, settings["realtime"])
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     try:
         for file in [profile / config['catalogTemplate']] + [profile / entry['values'] for entry in config['releases'].values()]:
@@ -127,13 +139,6 @@ def generate(settings, output, profile=None, qualification=None):
                     value['minio']['browserRedirectURL'] = entries['minioConsole']['origin']
             elif file.name=='pageserver.json':value['config'].update(availabilityZone=settings.get('availabilityZone',settings['region']),objectStoreRegion=settings['objectStoreRegion'])
             elif file.name=='control.json':
-                value['service'].update(console)
-                if console_tls:
-                    value['web']['tlsSecret'] = console_tls['secret']
-                    value['service']['port'] = 443
-                    value['api']['cookieSecure'] = True
-                configure_control(value, entries, config.get('consolePublicOrigin'), core_values['minio']['productStorage'])
-                configure_branch_services(value, config, settings, prefix)
                 value['api'].update(publicProxyHost=sql.get('host', ''), publicProxyPort=sql.get('nodePort', proxy['port']))
             atomic_json(output / file.relative_to(profile), value)
         for entry in config['releases'].values():

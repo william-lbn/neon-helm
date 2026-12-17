@@ -452,6 +452,26 @@
               },
               "description": "独立完整Owner管理UDS，默认关闭。仅/run/neon-dsga-*私有目录，与resourceReadSocket目录不可相同或嵌套；不新增网络服务。"
             },
+            "prewarmOwner": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "publicKey": {
+                  "type": "string",
+                  "pattern": "^$|^[A-Za-z0-9_-]{43}$"
+                },
+                "workerNamespace": {
+                  "type": "string",
+                  "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+                  "maxLength": 63
+                },
+                "workerServiceAccount": {
+                  "type": "string",
+                  "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+                  "maxLength": 63
+                }
+              }
+            },
             "runtimeSelectionCreateNamespace": {
               "type": "boolean"
             },

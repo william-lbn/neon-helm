@@ -194,3 +194,40 @@ python3 -B neon-standard/tools/standard-site.py authorize-node-stop \
 引用文件用 `neon-dsga-node-stop-access/v1`。提供 `scope`、原集群 `clusterUID`、`node` 的 `name` 和 `uid`、`pod` 和 `claim` 的 `namespace`、`name` 和 `uid`，以及原证明的 `sha256`。领取证明前由原节点采集器完整验收物理状态。
 
 维护入口读取原站点状态和不可变证明。它只为 `kube-system` 中这一个名称创建 ConfigMap `get` 权限。Role 和 RoleBinding 绑定原 ConfigMap UID，重复执行会回读并沿用原资源。退役仍由 Scheduler 和原 Owner 校验原证明、节点和配额，原 Chart 的显式名单继续适用于旧部署。
+
+## Scheduler 的 Pod 保护权限
+
+首次站点安装在 Host 账本激活前读取受管节点上的未结束 Pod，并用实际 Scheduler ServiceAccount 的 SubjectAccessReview 核对相关命名空间的 Pod `get` 和 `patch`。相同检查覆盖显式配置的命名空间和本次工作命名空间。缺少权限时会指出命名空间和操作，先补齐站点 Helm 配置再继续 Host 激活。
+
+为现有站点新增工作命名空间时，先由该站点的 Helm 发行创建命名空间。在共享 Autoscaler 发行的 `dsga.scheduler.podProtectionNamespaces` 保留既有命名空间并加入新命名空间，预览只增加对应的 Role 和 RoleBinding，再执行升级。发布工作负载前，使用站点 kubeconfig 执行 `python3 -B tools/standard_pod_protection.py --namespace <工作命名空间>`。参数可重复，用于同时验证多个命名空间。
+
+Scheduler 启动时会等待已有 Pod 和 Node 完成初始记账。启动超时的日志会列出尚未完成的对象种类、UID、命名空间和名称。授权失败时核对对应命名空间的实际 ServiceAccount 权限，再观察 Scheduler 就绪和一次真实调度。
+
+## Guest HugeTLB 目录预检
+
+用 `tools/standard_guest_huge_pool.py` 检查版本 3 目录中的 `guest-hugetlb` 行。准备独立核验的目录摘要、Guest 构建回执与摘要、支持 v2 供给协议的 Guard 提交，以及最低档真实启动时采集的可用内存下界。所有内存输入均以字节计。输出路径必须尚不存在。
+
+```sh
+python3 -IB tools/standard_guest_huge_pool.py "$catalog" \
+  --sha256 "$catalog_sha" --receipts "$receipts" --receipts-sha256 "$receipts_sha" \
+  --v2-guard-commit "$guard_commit" --low-memtotal-floor "$memtotal_floor" \
+  --out "$new_catalog"
+```
+
+默认模式保留各档预算，将启动池设为首档向量，逐页型冻结上限。每档和任意两档之间的过渡都必须落在首档实测下界内。过渡按普通页较大值、外部预留上界和各页型较大值之和计算。若超出预算，检查报错中的目标与缺口，保留原始证据。
+
+如需从已分离启动池与上限的非默认来源另建自动规格，向同一命令同时传入以下五项。工具先核对原生最大容量及对应页池，再按自动策略和启动数组逐型计算新规格。
+
+- `--auto-flavor` 指定未占用的新规格 ID。
+- `--auto-max-buffers` 必须等于自动策略的最大缓冲区数量，且低于原生最大数量。
+- `--auto-normal-bytes` 为各档统一的普通页上限，按 64 KiB 对齐，至少保留原首档额度并严格高于实测最低要求。
+- `--minimum-normal-bytes` 取自资格采集的普通页最低要求。
+- `--outside-total-bytes` 取自资格采集的外部总量，不能超过来源预留上界。
+
+自动模式保留原行并追加非默认规格。检查标准输出的 `retainedSourceBudget`。原行可能仍无法通过首次资格采集，应在对外开放前排除未通过的规格。静态预检不能代替各版本实际启动、Host 归属与运行时资格验证。
+
+## 站点 Compute 冷启动预算
+
+在标准站点输入 JSON 中可加入 "worker": {"computeStartupTimeoutSeconds": 720}。720 仅为示例。按实际站点冷拉镜像、初始化容器、Guest 和 Runner 的启动耗时选择秒数。只接受 1 到 2147483647 之间的整数。省略 worker 时沿用发行配置，当前 Chart 默认 300 秒。站点输入不能通过该对象覆盖节点选择、资源或进程模式。
+
+生成后核对 values/control.json 中的 worker.computeStartupTimeoutSeconds 和站点指向的控制面 Chart。独立 Worker 启用时仅 Worker 接收该环境变量。合并进程时由角色为 all 的 API 接收。存储、资格签发、路由、首次 SQL 和故障恢复各自计时。仍须按原订单与 Owner 核对，禁止超时后另发订单。

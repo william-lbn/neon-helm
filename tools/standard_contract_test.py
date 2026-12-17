@@ -16,6 +16,140 @@ from unittest.mock import patch
 from standard_contract import OperationContract, atomic_json, input_manifest, lock_state, private_state, verify_images, preflight_image_references
 
 
+from standard_contract import configure_compute_startup, verify_packaged_control_charts
+
+
+class PackagedControlCharts(unittest.TestCase):
+    """两个对象库互相不可见。分别模拟源码和 tar 内文件，不需要凭据、集群或网络。"""
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = pathlib.Path(temp.name)
+        self.site = self.root / 'profiles/standard-site/site.json'
+        self.site.parent.mkdir(parents=True)
+        self.site.write_text('{"releases":{"control":{"chart":"../../control-plane-chart/neon-control-plane"}}}')
+        self.trees = {'helm': 'a' * 40, 'cp': 'b' * 40}
+        self.dirs = {'helm': self.root / 'charts/neon-control-plane',
+                     'cp': self.root / 'control-plane-chart/neon-control-plane'}
+        self.files = {}
+        for repo, directory in self.dirs.items():
+            (directory / 'templates').mkdir(parents=True)
+            self.files[repo] = {'Chart.yaml': b'name: neon-control-plane\nversion: ' + repo.encode() + b'\n',
+                                'values.yaml': b'worker: {}\n', 'values.schema.json': b'{}',
+                                'templates/api.yaml': b'api', 'templates/worker.yaml': b'worker',
+                                'templates/realtime-credentials.yaml': b'realtime'}
+            if repo == 'helm':
+                self.files[repo].update({'README.md': b'docs', '.helmignore': b'*.bak'})
+            for name, raw in self.files[repo].items():
+                (directory / name).write_bytes(raw)
+
+    def git(self, repo, *args):
+        tree = self.trees[repo]
+        files = self.files[repo]
+        if args == ('rev-parse', 'HEAD:charts/neon-control-plane'):
+            return tree.encode() + b'\n'
+        if args == ('show', tree + ':Chart.yaml'):
+            return files['Chart.yaml']
+        self.assertEqual(args, ('ls-tree', '-rz', tree))
+        def entry(name, data):
+            digest = hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()
+            return f'100644 blob {digest}\t{name}\0'.encode()
+        return b''.join(entry(k, v) for k, v in files.items())
+
+    def check_bundle(self):
+        verify_packaged_control_charts(self.root, self.git, 'helm', 'cp', 'a' * 40, 'b' * 40)
+
+    def test_separate_repositories_and_catalog_metadata(self):
+        self.check_bundle()
+
+    def test_wrong_chart_path(self):
+        self.site.write_bytes(self.site.read_bytes().replace(b'control-plane-chart', b'charts'))
+        with self.assertRaises(RuntimeError):
+            self.check_bundle()
+
+    def test_duplicate_chart(self):
+        self.site.write_bytes(self.site.read_bytes().replace(b'"chart":', b'"chart":"x","chart":'))
+        with self.assertRaises(RuntimeError):
+            self.check_bundle()
+
+    def test_source_runtime_drift(self):
+        for name in self.files['cp'].keys() - {'Chart.yaml'}:
+            old = self.files['cp'][name]
+            path = self.dirs['cp'] / name
+            self.files['cp'][name] = b'old'
+            path.write_bytes(b'old')
+            with self.subTest(path=name), self.assertRaisesRegex(RuntimeError, 'runtime differs'):
+                self.check_bundle()
+            self.files['cp'][name] = old
+            path.write_bytes(old)
+
+    def test_changed_app_version(self):
+        self.files['cp']['Chart.yaml'] += b'appVersion: custom\n'
+        with self.assertRaisesRegex(RuntimeError, 'runtime differs'):
+            self.check_bundle()
+
+    def test_stale_in_both_packaged_copies(self):
+        for directory in self.dirs.values():
+            (directory / 'templates/worker.yaml').write_bytes(b'old')
+        with self.assertRaisesRegex(RuntimeError, 'differs from source'):
+            self.check_bundle()
+
+    def test_missing_template(self):
+        (self.dirs['cp'] / 'templates/api.yaml').unlink()
+        with self.assertRaises(RuntimeError):
+            self.check_bundle()
+
+    def test_extra_runtime_template(self):
+        (self.dirs['cp'] / 'templates/extra.yaml').write_bytes(b'extra')
+        with self.assertRaises(RuntimeError):
+            self.check_bundle()
+
+    def test_mode_drift(self):
+        (self.dirs['cp'] / 'values.yaml').chmod(0o755)
+        with self.assertRaises(RuntimeError):
+            self.check_bundle()
+
+    def test_link_in_actual_chart(self):
+        path = self.dirs['cp'] / 'values.yaml'
+        path.unlink()
+        path.symlink_to(self.dirs['helm'] / 'values.yaml')
+        with self.assertRaises(RuntimeError):
+            self.check_bundle()
+
+    def test_old_tree(self):
+        for repo in self.trees:
+            old = self.trees[repo]
+            self.trees[repo] = 'c' * 40
+            with self.subTest(repo=repo), self.assertRaises(RuntimeError):
+                self.check_bundle()
+            self.trees[repo] = old
+
+
+class SiteStartupBudget(unittest.TestCase):
+    def test_no_override_preserves_release(self):
+        for worker in ({}, {'computeStartupTimeoutSeconds': 312}):
+            original = dict(worker)
+            configure_compute_startup({}, {'worker': worker})
+            self.assertEqual(worker, original)
+
+    def test_budget_keeps_role_and_node_selector(self):
+        for enabled in (False, True):
+            for value in (1, 300, 720, 2147483647):
+                original = {'enabled': enabled, 'nodeSelector': {'pool': 'a'}}
+                control = {'worker': dict(original)}
+                configure_compute_startup({'worker': {'computeStartupTimeoutSeconds': value}}, control)
+                self.assertEqual(control['worker'], dict(original, computeStartupTimeoutSeconds=value))
+
+    def test_invalid_worker_does_not_change_release(self):
+        bad = [None, False, {}, [], {'enabled': False}, {'computeStartupTimeoutSeconds': 1, 'nodeSelector': {}}]
+        bad.extend({'computeStartupTimeoutSeconds': v} for v in (None, True, '300', 1.0, 1.5, 0, -1, 2147483648))
+        for worker in bad:
+            control = {'worker': {'enabled': True}}
+            with self.subTest(worker=worker), self.assertRaises(RuntimeError):
+                configure_compute_startup({'worker': worker}, control)
+            self.assertEqual(control, {'worker': {'enabled': True}})
+
+
 def load(name):
     spec = importlib.util.spec_from_file_location(name.replace('-', '_'), pathlib.Path(__file__).with_name(name + '.py'))
     module = importlib.util.module_from_spec(spec)
@@ -208,6 +342,30 @@ class RegistryContract(unittest.TestCase):
 
 
 class SiteGeneration(unittest.TestCase):
+    def test_site_budget_reaches_only_control_values(self):
+        module = load('standard-init')
+        source = pathlib.Path(__file__).resolve().parents[1] / 'profiles/standard-site'
+        settings = json.loads((source / 'site-input.example.json').read_text())
+        settings.update(name='site-1', registry='registry-1.invalid:5000', storageClass='storage-1',
+                        workloadNamespace='product-1', platformNamespace='neon-control-1',
+                        computeNodeSelector={'example/pool': '1'}, allowLabHTTPObjectStorage=True)
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            baseline = module.generate(settings, root / 'baseline')
+            settings['worker'] = {'computeStartupTimeoutSeconds': 720}
+            target = module.generate(settings, root / 'target')
+            config = json.loads(target.read_bytes())
+            self.assertEqual(config, json.loads(baseline.read_bytes()))
+            for name, entry in config['releases'].items():
+                expected = json.loads((baseline.parent / entry['values']).read_bytes())
+                if name == 'control':
+                    expected['worker']['computeStartupTimeoutSeconds'] = 720
+                self.assertEqual(expected, json.loads((target.parent / entry['values']).read_bytes()))
+            settings['worker'] = {'computeStartupTimeoutSeconds': True}
+            with self.assertRaisesRegex(RuntimeError, 'computeStartupTimeoutSeconds'):
+                module.generate(settings, root / 'invalid')
+            self.assertFalse((root / 'invalid').exists())
+
     def test_two_independent_sites_preserve_digest_and_do_not_reuse_addresses(self):
         module = load('standard-init')
         original = pathlib.Path(__file__).resolve().parents[1] / 'profiles/standard-site'
@@ -303,6 +461,774 @@ class EffectiveImageInventory(unittest.TestCase):
         self.assertEqual(deferred,0);self.assertIn(external,refs)
         with patch('urllib.request.build_opener') as opener,self.assertRaises(RuntimeError):verify_images(config,refs)
         opener.return_value.open.assert_not_called()
+
+
+class StandardArchiveReadback(unittest.TestCase):
+    """首包与后继包共用同一组自包含输入，测试不调用真实控制面。"""
+    def setUp(self):
+        from standard_contract import standard_archive_members, verify_standard_archive
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = pathlib.Path(temp.name)
+        self.root = base / 'neon-standard'
+        self.archive = base / 'neon-standard.tgz'
+        (self.root / 'bin').mkdir(parents=True)
+        self.pin = b'{"helmCommit": "example"}\n'
+        (self.root / 'standard-source-lock.json').write_bytes(self.pin)
+        for name in ('helm', 'node', 'host-decommission-check'):
+            file = self.root / 'bin' / name
+            file.write_bytes(name.encode())
+            file.chmod(0o555)
+        self.doc = self.root / '标准站点说明.md'
+        self.doc.write_text('原始内容\n', encoding='utf-8')
+        self.sums = self.root / 'SHA256SUMS'
+        self.inventory = ''.join(
+            f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(self.root).as_posix()}\n'
+            for p in sorted(self.root.rglob('*')) if p.is_file()).encode()
+        self.sums.write_bytes(self.inventory)
+        self.snapshot = standard_archive_members
+        self.verify = verify_standard_archive
+        self.expected = self.snapshot(self.root, self.inventory, self.pin)
+
+    def pack(self, omit=None, repeat=False):
+        import tarfile
+        def normalize(member):
+            if member.name == omit:
+                return None
+            member.uid = member.gid = member.mtime = 0
+            member.uname = member.gname = ''
+            return member
+        with tarfile.open(self.archive, 'w:gz') as tar:
+            tar.add(self.root, arcname='neon-standard', filter=normalize)
+            if repeat:
+                tar.add(self.sums, arcname='neon-standard/SHA256SUMS', filter=normalize)
+
+    def test_valid_complete_private_bundle(self):
+        self.pack()
+        self.assertEqual(self.verify(self.archive, self.expected),
+                         hashlib.sha256(self.archive.read_bytes()).hexdigest())
+
+    def test_staging_changes(self):
+        for path in (self.doc, self.sums, self.root / 'standard-source-lock.json'):
+            with self.subTest(path=path):
+                raw = path.read_bytes()
+                path.write_bytes(raw + b' ')
+                with self.assertRaises(RuntimeError):
+                    self.snapshot(self.root, self.inventory, self.pin)
+                path.write_bytes(raw)
+
+    def test_changed_content_same_length(self):
+        self.doc.write_bytes(b'x' * self.doc.stat().st_size)
+        self.pack()
+        with self.assertRaisesRegex(RuntimeError, 'member differs'):
+            self.verify(self.archive, self.expected)
+
+    def test_runtime_must_stay_executable(self):
+        (self.root / 'bin/helm').chmod(0o444)
+        with self.assertRaisesRegex(RuntimeError, 'executable'):
+            self.snapshot(self.root, self.inventory, self.pin)
+        self.pack()
+        with self.assertRaisesRegex(RuntimeError, 'metadata'):
+            self.verify(self.archive, self.expected)
+
+    def test_omitted_duplicate_and_extra_member(self):
+        self.pack(omit='neon-standard/bin/node')
+        with self.assertRaisesRegex(RuntimeError, 'Incomplete'):
+            self.verify(self.archive, self.expected)
+        self.pack(repeat=True)
+        with self.assertRaisesRegex(RuntimeError, 'repeated'):
+            self.verify(self.archive, self.expected)
+        (self.root / 'unlisted').write_bytes(b'unexpected')
+        self.pack()
+        with self.assertRaisesRegex(RuntimeError, 'Unexpected'):
+            self.verify(self.archive, self.expected)
+
+    def test_no_symlink_in_place_of_content(self):
+        self.doc.unlink()
+        self.doc.symlink_to(self.sums)
+        self.pack()
+        with self.assertRaises(RuntimeError):
+            self.verify(self.archive, self.expected)
+        with self.assertRaises(RuntimeError):
+            self.snapshot(self.root, self.inventory, self.pin)
+
+    def test_truncated_gzip(self):
+        self.pack()
+        self.archive.write_bytes(self.archive.read_bytes()[:-4])
+        with self.assertRaises((OSError, EOFError, RuntimeError)):
+            self.verify(self.archive, self.expected)
+
+    def test_data_after_tar_end(self):
+        import gzip
+        self.pack()
+        with gzip.open(self.archive, 'ab') as stream:
+            stream.write(b'unlisted payload')
+        with self.assertRaisesRegex(RuntimeError, 'trailer'):
+            self.verify(self.archive, self.expected)
+
+
+class MigrationEvidence(unittest.TestCase):
+    """Real, local SHA-1 Git objects only. No platform repository or database."""
+    def setUp(self):
+        base = pathlib.Path(__file__).resolve().parent
+        spec = importlib.util.spec_from_file_location('tested_site_successor', base / 'package-qualified-site-successor.py')
+        self.seal = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.seal)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = pathlib.Path(temp.name)
+        self.repo = self.root / 'objects'
+        self.repo.mkdir()
+        self.env = {'PATH': os.environ['PATH'], 'HOME': str(self.root), 'LC_ALL': 'C',
+                    'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_ALLOW_PROTOCOL': ''}
+        self.run_git('init', '--quiet', '--bare', '--object-format=sha1')
+        self.helper = self.seal.load_packaging()
+        self.source = self.helper.base
+        self.one = {'001_original.sql': b'SELECT 1;\n'}
+
+    def run_git(self, *args, data=b''):
+        # Avoid developer config, hooks, credential helpers and signing keys.
+        return subprocess.check_output(
+            ['git', '-C', str(self.repo), '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+             *args], env=self.env, input=data)
+
+    def commit(self, files, parent=None, mode='100644'):
+        entries = []
+        for name, body in sorted(files.items()):
+            blob = self.run_git('hash-object', '-w', '--stdin', data=body).strip().decode()
+            entries.append(f'{mode} blob {blob}\t{name}\n')
+        tree = self.run_git('mktree', data=''.join(entries).encode()).strip().decode()
+        for name in reversed(self.seal.MIGRATIONS.split('/')):
+            tree = self.run_git('mktree', data=f'040000 tree {tree}\t{name}\n'.encode()).strip().decode()
+        args = ['-p', parent] if parent else []
+        return self.run_git('commit-tree', tree, *args, '-m', 'local contract fixture').decode().strip()
+
+    def delta(self, old, new):
+        self.package = pathlib.Path(tempfile.mkdtemp(dir=self.root))
+        self.prefix = pathlib.Path('docs/standard/evidence') / ('site-control-' + new[:12])
+        self.proof = self.helper.Evidence(self.package / self.prefix)
+        with patch.dict(os.environ, self.env, clear=True):
+            return self.seal.migration_delta(self.source, self.repo, old, new, self.proof)
+
+    def check_export(self, commit, rows):
+        root = self.package
+        descriptor = dict(controlPlaneCommit=commit, migrationFiles=rows,
+                          forwardMigrations=[row['version'] for row in rows])
+        if not rows:
+            descriptor['unchangedMigrationsSHA256'] = self.proof.sums[self.seal.UNCHANGED_PROOF]
+        recipe = self.seal.encode(descriptor)
+        (root / self.seal.RECIPE).parent.mkdir(exist_ok=True, parents=True)
+        (root / self.seal.RECIPE).write_bytes(recipe)
+        descriptor['evidenceSHA256'] = self.proof.sums
+        release = self.seal.encode(descriptor)
+        (self.proof.directory / 'release.json').write_bytes(release)
+        hashes = {(self.prefix / key).as_posix(): value for key, value in self.proof.sums.items()}
+        dual = dict(manifestSHA256=hashlib.sha256(release).hexdigest(), evidenceSHA256=hashes)
+        lock = dict(controlPlaneCommit=commit, controlRelease=descriptor, dualFlavorRelease=dual)
+        (root / 'standard-source-lock.json').write_bytes(self.seal.encode(lock))
+        self.seal.verify_migration_seal(root, recipe, descriptor)
+        with self.assertRaisesRegex(ValueError, 'recipe'):
+            self.seal.verify_migration_seal(root, recipe + b' ', descriptor)
+        # An export under docs/standard can overwrite the just-sealed proof.
+        # The rebuilt inventory alone would still verify those replaced bytes.
+        target = self.proof.directory / next(iter(self.proof.sums))
+        target.write_bytes(b'overwritten by docs export')
+        listing = ''.join(f'{self.seal.digest(p)}  {p.relative_to(root).as_posix()}\n'
+                          for p in sorted(root.rglob('*')) if p.is_file())
+        (root / 'SHA256SUMS').write_text(listing)
+        self.helper.base.verified_files(root)
+        with self.assertRaisesRegex(ValueError, 'evidence bytes'):
+            self.seal.verify_migration_seal(root, recipe, descriptor)
+
+    def test_identical_sql_trees_are_bound(self):
+        old = self.commit(self.one)
+        new = self.commit(self.one, old)
+        self.assertEqual(self.delta(old, new), [])
+        key = 'metadata/unchanged-migrations.json'
+        raw = (self.proof.directory / key).read_bytes()
+        self.assertEqual(self.proof.sums, {key: hashlib.sha256(raw).hexdigest()})
+        doc = json.loads(raw)
+        tree = self.run_git('rev-parse', old + ':' + self.seal.MIGRATIONS).decode().strip()
+        self.assertEqual((doc['parentCommit'], doc['controlPlaneCommit']), (old, new))
+        self.assertEqual((doc['parentTree'], doc['controlTree']), (tree, tree))
+        self.assertEqual(doc['versions'], [1])
+        path = self.seal.MIGRATIONS + '/001_original.sql'
+        blob = self.run_git('rev-parse', new + ':' + path).decode().strip()
+        self.assertEqual(doc['files'], [{'path': path, 'version': 1, 'blob': blob,
+                                        'sha256': hashlib.sha256(self.one['001_original.sql']).hexdigest()}])
+        self.assertEqual(self.seal.migration_registry(self.seal.HISTORICAL_058), [58, 900000059])
+        with patch.dict(os.environ, self.env, clear=True), self.assertRaises(ValueError):
+            self.seal.migration_delta(self.source, self.repo, old, new, self.proof)
+        self.assertEqual((self.proof.directory / key).read_bytes(), raw)
+        self.check_export(new, [])
+
+    def test_invalid_sql_trees_are_rejected(self):
+        for files, mode in [({}, '100644'), ({'001_empty.sql': b''}, '100644'),
+                            ({'000_zero.sql': b'x'}, '100644'), ({'README': b'x'}, '100644'),
+                            (self.one, '120000'), (self.one, '100755'),
+                            ({**self.one, '001_shadow.sql': b'x'}, '100644'),
+                            ({name: b'changed' for name in self.seal.HISTORICAL_058}, '100644')]:
+            with self.subTest(names=list(files), mode=mode), self.assertRaises(ValueError):
+                old = self.commit(files, mode=mode)
+                self.delta(old, self.commit(files, old, mode))
+            self.assertEqual(self.proof.sums, {})
+        missing_join = {k: v for k, v in self.seal.HISTORICAL_058.items() if k.startswith('058_')}
+        with self.assertRaises(ValueError):
+            self.seal.migration_registry(missing_join)
+
+    def test_empty_diff_cannot_hide_drift(self):
+        old = self.commit(self.one)
+        changed = self.commit({'001_original.sql': b'SELECT 2;\n'}, old)
+        same = self.commit(self.one, old)
+        text = self.source.text
+        self.source.text = lambda repo, *args: '' if args[0] == 'diff' else text(repo, *args)
+        with self.assertRaisesRegex(ValueError, 'trees differ'):
+            self.delta(old, changed)
+        self.assertEqual(self.proof.sums, {})
+        original = self.source.git
+        for field in ['blob', 'tree']:
+            def corrupted(repo, *args):
+                raw = original(repo, *args)
+                if field == 'blob' and args[:2] == ('cat-file', 'blob'):
+                    return raw + b'changed'
+                if field == 'tree' and args[0] == 'ls-tree':
+                    return raw.replace(b'001_original.sql', b'001_other.sql')
+                return raw
+            self.source.git = corrupted
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.delta(old, same)
+            self.assertEqual(self.proof.sums, {})
+
+    def test_forward_additions_remain_strict(self):
+        old = self.commit(self.one)
+        added = {'002_new.sql': b'SELECT 2;\n', '003_later.sql': b'SELECT 3;\n'}
+        new = self.commit({**self.one, **added}, old)
+        rows = self.delta(old, new)
+        self.assertEqual(rows, [{'version': i, 'path': self.seal.MIGRATIONS + '/' + name,
+                                 'sha256': hashlib.sha256(body).hexdigest()}
+                                for i, (name, body) in enumerate(added.items(), 2)])
+        self.assertEqual(self.proof.sums, {'metadata/' + k: hashlib.sha256(v).hexdigest() for k, v in added.items()})
+        self.check_export(new, rows)
+        for files in [{}, {'001_original.sql': b'changed'}, {**self.one, '002_empty.sql': b''},
+                      {**self.one, **added, '002_duplicate.sql': b'x'}, {**self.one, 'bad.txt': b'x'}]:
+            with self.subTest(names=list(files)), self.assertRaises(ValueError):
+                self.delta(old, self.commit(files, old))
+
+
+class SchedulerForward(unittest.TestCase):
+    """Bind one retained Scheduler to its real parent without copying the r20 site."""
+    ROLE = 'dsga403-scheduler'
+    # Independent historical observations. Never build the expected lock from
+    # constants in the tool under test or from the caller's image receipt.
+    ORIGINAL = {
+        'baseManifest': 'sha256:1ed1b8175e1f585c81b44caaba4862d8e4a64096dff0f6b826fcf5d05c089e8c',
+        'baseSourceCommit': '43f9ec1185bc1ff85673082c57ef4ec2ad703aa1',
+        'config': 'sha256:44c9246748defca7d550e17fed825ab5446d6ec32933c6b98f84c5cc182dad66',
+        'elfSHA256': 'cf0aa5d4c1096b2a61f141f79e1b525e886decb5f82ffd743f1679db0177433f',
+        'reference': 'registry.invalid/neon/dsga403-scheduler@sha256:bbc836f24ea25e312d55c3c128972eebae3a3d7be615475cf0e280aa0382fd5d',
+        'sourceCommit': '3ba7f6ea7ec6d114330c8804a31cccebac115a9a',
+        'sourceParent': 'db7fa6465579e97e989b40081eb70013eeb3bcad',
+        'sourceTree': '9eda50ac2bc44023c5fde4ab7516b21283a5d055'
+    }
+    STALE = {
+        'baseManifest': 'sha256:4eddae804dc5227a37d552318f4d9129fcdd6bffedf495dfb390de564c475e91',
+        'config': 'sha256:4d25db907ba03a45927d7c63e5c00618103ac51128637eefdd00c21a8238612c',
+        'elfSHA256': '6ab4a2899d9ed2dd2593fddf8abce1dd5151031e2858875fd1f7c4a67bbbc6e8',
+        'reference': 'registry.invalid/neon/dsga403-scheduler@sha256:3b468e6939442c278de1c946d60e56557877058792ce329ca1765e4c36ea02da',
+        'sourceCommit': '1e7c7b06049ad6d7ae05c8e8d956b727676212d6',
+        'sourceParent': '38c0139d0f5cc8e1822a81095e6e3de12c4120b8'
+    }
+    RELEASE = {
+        'helmCommit': '40b2ce568e6a8c4ea92aeec53a8bc4c9e2aee26c',
+        'helmParent': 'd9366a001d2a47d1ec4a64f0d89786df62f1022c',
+        'helmTree': '104e546cafec977772f69e38b73035c2019a9e61',
+        'imageProof': 'docs/standard/evidence/scheduler-pod-protection-40b2ce56/scheduler.harbor.json',
+        'imageProofSHA256': '0d8fae5b74f1378ee5dcd7c08a9aae5edcdbbc8f4c499fab733c38f0019e394b',
+        'scheduler': {
+            'baseManifest': 'sha256:bbc836f24ea25e312d55c3c128972eebae3a3d7be615475cf0e280aa0382fd5d',
+            'baseSourceCommit': '3ba7f6ea7ec6d114330c8804a31cccebac115a9a',
+            'config': 'sha256:dcc08bfb0bec05f9007fc9d5334e32826f900de78858a36cabd4846738341a7b',
+            'elfSHA256': '80e20ea5df349ac7a90b5db64f720210686f92d9810bcb18af06f5830939ab50',
+            'reference': 'registry.invalid/neon/dsga403-scheduler@sha256:723b5f2c8f22b9bd21d80f60d6e7c439d9d7909fbc7f4348cff6b4753bf7321d',
+            'sourceCommit': '33fb101b515387c49ea512c91af8d9231b851081',
+            'sourceParent': '084116d6e0c61d75b7a357027dc60ee235fde68d',
+            'sourceTree': 'c98095ae174b3a5797b9cf8d28b72b47cf4db37d'
+        },
+        'packagedHelmBase': '06e79f5a8ab47c6fdece6f7c6ea0b5b69e8f63db',
+        'parentArchiveSHA256': '15e5fbfef6bb4d5bf74b582f7866c21bd0a28fad38d043ab7dcc16d3a21da743'
+    }
+
+    def setUp(self):
+        from copy import deepcopy
+
+        path = pathlib.Path(__file__).resolve().parent / 'package-qualified-site-successor.py'
+        spec = importlib.util.spec_from_file_location('tested_scheduler_successor', path)
+        self.seal = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.seal)
+        self.clone = deepcopy
+        self.lock = {
+            'helmCommit': '06e79f5a8ab47c6fdece6f7c6ea0b5b69e8f63db',
+            'controlPlaneCommit': 'a60f59e68d04bc944ef2a4016d338f74ffe40c66',
+            'sharedPlatformRelease': {'images': {'scheduler': deepcopy(self.ORIGINAL)}},
+            'dualFlavorRelease': {'assets': {self.ROLE: deepcopy(self.STALE)}},
+        }
+        self.autoscaler = {
+            'images': {'scheduler': self.ORIGINAL['reference']},
+            'dsga': {'scheduler': {'podProtectionNamespaces': ['kube-system', 'neon-control-runtime', 'neonvm-system']}},
+        }
+        self.provenance = {'images': {self.ROLE: deepcopy(self.ORIGINAL)}}
+        self.image = {
+            'role': 'scheduler', 'status': 'PUBLISHED_AND_INDEPENDENT_BLOB_READBACK',
+            'source': '33fb101b515387c49ea512c91af8d9231b851081',
+            'tree': 'c98095ae174b3a5797b9cf8d28b72b47cf4db37d',
+            'base': 'sha256:bbc836f24ea25e312d55c3c128972eebae3a3d7be615475cf0e280aa0382fd5d',
+            'config': 'sha256:dcc08bfb0bec05f9007fc9d5334e32826f900de78858a36cabd4846738341a7b',
+            'elfSHA256': 'sha256:80e20ea5df349ac7a90b5db64f720210686f92d9810bcb18af06f5830939ab50',
+            'manifest': 'sha256:723b5f2c8f22b9bd21d80f60d6e7c439d9d7909fbc7f4348cff6b4753bf7321d',
+            'image': 'harbor.example.invalid:5000/neon/dsga403-scheduler@sha256:723b5f2c8f22b9bd21d80f60d6e7c439d9d7909fbc7f4348cff6b4753bf7321d',
+            'clusterWrites': 0, 'verifiedDescriptors': 22, 'verifiedBytes': 614378759,
+        }
+
+    def inputs(self):
+        return self.lock, self.autoscaler, self.provenance, self.image
+
+    def reject(self, args):
+        before = json.dumps(args)
+        with self.assertRaises(ValueError):
+            self.seal.scheduler_update(*args)
+        self.assertEqual(json.dumps(args), before, 'a rejected update modified its inputs')
+
+    def test_exact_binding_preserves_other_releases(self):
+        agent = {'sourceCommit': 'b' * 40, 'reference': 'registry.invalid/neon/autoscaler-agent@sha256:' + 'c' * 64}
+        self.lock['dualFlavorRelease']['assets']['autoscaler-agent'] = self.clone(agent)
+        self.lock['sharedPlatformRelease']['images']['agent'] = self.clone(agent)
+        self.autoscaler['images']['agent'] = agent['reference']
+        self.autoscaler['dsga']['scheduler']['retainFixture'] = ['unchanged']
+        self.provenance['images']['autoscaler-agent'] = self.clone(agent)
+        before = json.dumps(self.inputs())
+        lock, autoscaler, provenance, _ = self.clone(self.inputs())
+        lock['schedulerPodProtectionRelease'] = self.clone(self.RELEASE)
+        lock['dualFlavorRelease']['assets'][self.ROLE] = self.clone(self.RELEASE['scheduler'])
+        autoscaler['images']['scheduler'] = self.RELEASE['scheduler']['reference']
+        autoscaler['dsga']['scheduler']['podProtectionNamespaces'] = ['kube-system', 'neonvm-system']
+        provenance['images'][self.ROLE] = self.clone(self.RELEASE['scheduler'])
+        actual = self.seal.scheduler_update(*self.inputs())
+        self.assertEqual(actual, (lock, autoscaler, provenance))
+        self.assertEqual(json.dumps(self.inputs()), before)
+        # A retained parent is also used when comparing the prepared and frozen recipes.
+        actual[0]['sharedPlatformRelease']['images']['agent']['sourceCommit'] = 'd' * 40
+        actual[1]['dsga']['scheduler']['retainFixture'].clear()
+        actual[2]['images']['autoscaler-agent'].clear()
+        self.assertEqual(json.dumps(self.inputs()), before)
+
+    def test_rejects_parent_and_effective_mapping_drift(self):
+        for section, field, replacement in [
+            ('lock', 'helmCommit', self.RELEASE['helmCommit']),
+            ('lock', 'controlPlaneCommit', 'a' * 40),
+            ('shared', 'sourceCommit', 'b' * 40),
+            ('shared', 'reference', self.STALE['reference']),
+            ('assets', 'sourceCommit', self.ORIGINAL['sourceCommit']),
+            ('assets', 'reference', self.ORIGINAL['reference']),
+            ('provenance', 'config', self.RELEASE['scheduler']['config']),
+            ('provenance', 'reference', self.STALE['reference']),
+            ('profile', 'scheduler', self.RELEASE['scheduler']['reference']),
+        ]:
+            with self.subTest(section=section, field=field):
+                args = self.clone(self.inputs())
+                lock, autoscaler, provenance, _ = args
+                locations = {
+                    'lock': lock, 'shared': lock['sharedPlatformRelease']['images']['scheduler'],
+                    'assets': lock['dualFlavorRelease']['assets'][self.ROLE],
+                    'provenance': provenance['images'][self.ROLE], 'profile': autoscaler['images'],
+                }
+                locations[section][field] = replacement
+                self.reject(args)
+
+    def test_rejects_consistent_but_unapproved_parent(self):
+        lock, autoscaler, provenance, image = self.clone(self.inputs())
+        changed = 'sha256:' + 'e' * 64
+        image['base'] = changed
+        ref = 'registry.invalid/neon/dsga403-scheduler@' + changed
+        lock['sharedPlatformRelease']['images']['scheduler']['reference'] = ref
+        autoscaler['images']['scheduler'] = ref
+        provenance['images'][self.ROLE]['reference'] = ref
+        self.reject((lock, autoscaler, provenance, image))
+
+    def test_rejects_source_manifest_config_and_binary_drift(self):
+        other = 'sha256:' + 'f' * 64
+        for changes in [
+            {'role': 'agent'}, {'status': 'PUBLISHED_VERIFIED'},
+            {'source': self.ORIGINAL['sourceCommit']}, {'tree': self.ORIGINAL['sourceTree']},
+            {'base': other}, {'config': other}, {'elfSHA256': other},
+            {'manifest': other}, {'image': self.image['image'].replace('dsga403-scheduler', 'autoscaler-agent')},
+            {'image': self.image['image'].split('@')[0] + '@' + other},
+            {'manifest': other, 'image': self.image['image'].split('@')[0] + '@' + other},
+        ]:
+            with self.subTest(fields=sorted(changes)):
+                args = self.clone(self.inputs())
+                args[3].update(changes)
+                self.reject(args)
+
+    def test_rejects_partial_or_ill_typed_harbor_verification(self):
+        for field, value in [('clusterWrites', 1), ('clusterWrites', False),
+                             ('verifiedDescriptors', 21), ('verifiedDescriptors', 22.0),
+                             ('verifiedBytes', 614378758), ('verifiedBytes', 614378759.0)]:
+            with self.subTest(field=field, value=value):
+                args = self.clone(self.inputs())
+                args[3][field] = value
+                self.reject(args)
+
+    def test_rejects_unexpected_protection_namespaces(self):
+        for names in [[], ['kube-system', 'neonvm-system'], ['*'], 'kube-system',
+                      ['kube-system', 'neon-control-runtime', 'neonvm-system', 'tenant-late']]:
+            with self.subTest(names=names):
+                args = self.clone(self.inputs())
+                args[1]['dsga']['scheduler']['podProtectionNamespaces'] = names
+                self.reject(args)
+
+    def test_rejects_preexisting_release_and_replay(self):
+        for existing in [{}, self.RELEASE]:
+            with self.subTest(empty=not existing):
+                args = self.clone(self.inputs())
+                args[0]['schedulerPodProtectionRelease'] = self.clone(existing)
+                self.reject(args)
+        updated = self.seal.scheduler_update(*self.inputs())
+        self.reject((*updated, self.image))
+
+    def publication(self):
+        registry = 'harbor.example.invalid:5000'
+        manifest = 'sha256:' + '1' * 64
+        code = 'd' * 40
+        tree = '9ca69368b9d491c29622a33e81aa026c1c1b850c'
+        parents = ['e' * 40, 'f' * 40, 'b' * 40]
+        image = dict(self.image, source=code, tree=tree, base=self.image['manifest'], manifest=manifest,
+                     image=registry + '/neon/' + self.ROLE + '@' + manifest, targetELF='usr/bin/kube-scheduler',
+                     config='sha256:' + '3' * 64, elfSHA256='sha256:' + '4' * 64)
+        return image, registry, code, tree, parents, self.clone(self.RELEASE)
+
+    def test_current_scheduler_keeps_full_git_and_oci_lineage(self):
+        data = self.publication()
+        asset = self.seal.current_scheduler(*data)
+        self.assertEqual(asset['sourceParents'], data[4])
+        self.assertEqual(asset['sourceParent'], data[4][0])
+        self.assertEqual(asset['baseManifest'], self.image['manifest'])
+        self.assertEqual(asset['baseSourceCommit'], self.image['source'])
+        self.assertEqual(asset['sourceCommit'], data[2])
+        self.assertEqual(asset['reference'], 'registry.invalid/neon/' + self.ROLE + '@' + data[0]['manifest'])
+
+    def test_carrier_cannot_replace_current_scheduler(self):
+        _, registry, code, tree, parents, original = self.publication()
+        for commit, target in [(code, tree), (self.image['source'], self.image['tree'])]:
+            with self.assertRaises(ValueError):
+                self.seal.current_scheduler(dict(self.image, targetELF='usr/bin/kube-scheduler'),
+                                            registry, commit, target, parents, original)
+
+    def test_current_scheduler_rejects_other_sources_or_roles(self):
+        for key, value in [('source', '8' * 40), ('tree', self.image['tree']), ('role', 'agent'),
+                           ('base', self.image['base']), ('targetELF', 'usr/bin/other'),
+                           ('manifest', self.image['manifest']), ('image', self.image['image']),
+                           ('elfSHA256', 'sha256:' + '0' * 64), ('status', 'BUILT'),
+                           ('clusterWrites', False), ('verifiedBytes', 0), ('verifiedDescriptors', 1.5)]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                args = self.publication()
+                args[0][key] = value
+                self.seal.current_scheduler(*args)
+
+    def test_current_scheduler_rejects_unrelated_registry_and_parent(self):
+        image, registry, code, tree, parents, original = self.publication()
+        for source, ancestry, previous in [
+            ('other.example.invalid', parents, original), (registry, parents * 2, original),
+            (registry, [], original), (registry, parents, dict(original, packagedHelmBase='7' * 40)),
+        ]:
+            with self.assertRaises(ValueError):
+                self.seal.current_scheduler(image, source, code, tree, ancestry, previous)
+
+
+class GatewayForward(unittest.TestCase):
+    """只在内存检查发行条件，所有示例值都只用于测试，不产生现场回执。"""
+    ROLE = 'neon-compute-management-gateway'
+    ELF = 'opt/neon-control/compute-gateway'
+    REGISTRY = 'gateway-fixture.invalid'
+
+    def setUp(self):
+        from copy import deepcopy
+        self.clone = deepcopy
+        path = pathlib.Path(__file__).resolve().parent / 'package-qualified-site-successor.py'
+        spec = importlib.util.spec_from_file_location('tested_gateway_successor', path)
+        self.tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.tool)
+        self.old = '1' * 40
+        self.prior = '2' * 40
+        self.head = '3' * 40
+        self.source = '4' * 40
+        self.tree = '5' * 40
+        self.receipt = '6' * 64
+        self.parent = 'sha256:' + '7' * 64
+        self.image = self.REGISTRY + '/neon/' + self.ROLE + '@sha256:' + '8' * 64
+        self.asset = dict(reference='registry.invalid/neon/' + self.ROLE + '@' + self.parent,
+                          sourceCommit=self.old, sourceTree=self.source, baseManifest='sha256:' + '9' * 64,
+                          config='sha256:' + 'a' * 64, elfSHA256='b' * 64, chartVersion='0.1.32')
+        material = dict(asset=self.asset, listeners=[8443, 8444], chart='charts/compute-management-gateway',
+                        clientCASecret='fixture-ca')
+        self.lock = dict(managementGateway=material, controlPlaneCommit=self.prior,
+                         controlRelease=dict(managementGateway=deepcopy(material)),
+                         dualFlavorRelease=dict(assets={self.ROLE: deepcopy(self.asset)},
+                                                evidenceSHA256={'previous/gateway-harbor.json': self.receipt}))
+        self.provenance = {'images': {self.ROLE: deepcopy(self.asset)}}
+        self.autoscaler = dict(dsga=dict(agent=dict(managementCASecret='fixture-ca')))
+        self.gateway = dict(image=dict(reference=self.asset['reference']),
+                            dsga=dict(enabled=True, pki=dict(enabled=True, agentCASecret='fixture-ca')))
+        self.pub = dict(status='PUBLISHED_VERIFIED', build_receipt_sha256='c' * 64, verified_descriptors=9,
+                        image=self.image, source_commit=self.head, source_tree=self.tree, source_parents=[self.prior],
+                        base_manifest=self.parent, original_elf={self.ELF: 'b' * 64}, config='sha256:' + 'd' * 64,
+                        elf={self.ELF: 'e' * 64})
+        self.site = {'schema': 'neon-management-gateway-rollout/v1', 'status': 'verified',
+                     'release': self.ROLE, 'namespace': 'tenant-site-a', 'chartName': 'compute-management-gateway',
+                     'image': self.image, 'runtimeImageID': self.image, 'chartVersion': '0.1.32',
+                     'from': 8, 'to': 9, 'harborReceiptSHA256': self.receipt, 'chartSHA256': '1' * 64,
+                     'targetManifestSHA256': '2' * 64, 'clusterUID': 'fixture', 'deploymentUID': 'fixture',
+                     'podUID': 'fixture'}
+        self.diff = ''
+        self.reverse = False
+
+    def text(self, repo, *args):
+        self.assertEqual(repo, 'control')
+        if args == ('rev-parse', 'HEAD'):
+            return self.head
+        if args[0] == 'rev-parse':
+            return {self.old: self.source, self.head: self.tree, 'a' * 40: 'b' * 40}[args[1][:40]]
+        if args[0] == 'show':
+            return self.prior if args[-1] == self.head else 'a' * 40
+        if args[0] == 'merge-base':
+            return 'a' * 40 if self.reverse and args[1:] == (self.head, self.old) else args[-1]
+        if args[0] == 'diff':
+            return self.diff
+        self.fail(args)
+
+    def check_asset(self, namespace='tenant-site-a', cluster_uid='fixture'):
+        return self.tool.gateway_asset(self, 'control', self.lock, self.gateway, self.autoscaler, self.provenance,
+                                       self.pub, self.site, self.receipt, self.REGISTRY, '0.1.32',
+                                       namespace, cluster_uid)
+
+    def test_rollout_identity_comes_from_the_selected_site(self):
+        for namespace, uid in [('blue', 'first-cluster'), ('green-2', 'second-cluster'), ('a' * 63, 'third')]:
+            with self.subTest(namespace=namespace), patch.dict(self.site, namespace=namespace, clusterUID=uid):
+                self.assertEqual(self.check_asset(namespace, uid)['sourceCommit'], self.head)
+                with self.assertRaisesRegex(ValueError, 'rollout'):
+                    self.check_asset('another-site', uid)
+                with self.assertRaisesRegex(ValueError, 'rollout'):
+                    self.check_asset(namespace, 'another-cluster')
+
+    def test_invalid_rollout_scope_is_rejected_even_when_both_inputs_match(self):
+        for namespace in ['', '-lab', 'lab-', 'namespace.dev', 'a' * 64, 'UPPER', '*', None]:
+            with self.subTest(namespace=namespace), patch.dict(self.site, namespace=namespace), self.assertRaises(ValueError):
+                self.check_asset(namespace)
+        for uid in ['', ' ', ' trailing', False, None]:
+            with self.subTest(uid=uid), patch.dict(self.site, clusterUID=uid), self.assertRaises(ValueError):
+                self.check_asset(cluster_uid=uid)
+
+    def test_gateway_field_receipt_must_be_independently_pinned(self):
+        import types
+        helper = self.tool.load_packaging()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            data = json.dumps(self.site).encode()
+            (root / 'gateway-field.json').write_bytes(data)
+            (root / 'gateway-harbor.json').write_text(json.dumps({self.ROLE: self.pub}), encoding='utf-8')
+            for idx, expected in enumerate([None, '0' * 64, hashlib.sha256(data + b' ').hexdigest()]):
+                settings = types.SimpleNamespace(gateway_field_sha256=expected)
+                proof = helper.Evidence(root / ('copy-' + str(idx)))
+                with self.subTest(idx=idx), self.assertRaisesRegex(ValueError, 'digest'):
+                    self.tool.qualified_gateway(self, 'control', self.lock, self.gateway, self.autoscaler,
+                                                self.provenance, proof, root, self.REGISTRY, selection=settings)
+                self.assertNotIn(self.tool.GATEWAY_FIELD, proof.sums)
+
+    def test_new_gateway_requires_git_and_oci_parent(self):
+        self.assertEqual(self.check_asset()['sourceCommit'], self.head)
+        self.reverse = True
+        with self.assertRaisesRegex(ValueError, 'ancestry'):
+            self.check_asset()
+        self.reverse = False
+        for key, value in (('base_manifest', self.asset['baseManifest']), ('original_elf', {self.ELF: '9' * 64}),
+                           ('source_parents', [self.old]), ('source_tree', self.source)):
+            with self.subTest(key=key), patch.dict(self.pub, {key: value}), self.assertRaises(ValueError):
+                self.check_asset()
+
+    def test_older_matching_publication_and_site_rejected(self):
+        # 同时替换站点和发布证明仍不得把旧祖先当成新网关。
+        image = self.REGISTRY + '/neon/' + self.ROLE + '@' + self.asset['baseManifest']
+        self.pub.update(image=image, source_commit='a' * 40, source_tree='b' * 40, source_parents=['a' * 40])
+        self.site.update(image=image, runtimeImageID=image)
+        with self.assertRaises(ValueError):
+            self.check_asset()
+
+    def test_site_publication_and_asset_must_match(self):
+        for key, value in (('status', 'pending'), ('release', 'other'), ('namespace', 'other'),
+                           ('runtimeImageID', self.asset['reference']), ('harborReceiptSHA256', 'f' * 64),
+                           ('chartVersion', '0.1.31'), ('to', True)):
+            with self.subTest(key=key), patch.dict(self.site, {key: value}), self.assertRaises(ValueError):
+                self.check_asset()
+        for key, value in (('verified_descriptors', True), ('elf', {'wrong': 'c' * 64}),
+                           ('status', 'staged'), ('config', 'sha256:bad')):
+            with self.subTest(key=key), patch.dict(self.pub, {key: value}), self.assertRaises(ValueError):
+                self.check_asset()
+        self.provenance['images'][self.ROLE]['sourceCommit'] = self.head
+        with self.assertRaisesRegex(ValueError, 'parent'):
+            self.check_asset()
+
+    def test_retained_gateway_needs_original_asset_and_unchanged_inputs(self):
+        image = self.REGISTRY + '/neon/' + self.ROLE + '@' + self.parent
+        self.pub.update(image=image, source_commit=self.old, source_tree=self.source, source_parents=['a' * 40],
+                        base_manifest=self.asset['baseManifest'], config=self.asset['config'],
+                        elf={self.ELF: self.asset['elfSHA256']})
+        self.site.update(image=image, runtimeImageID=image)
+        self.assertEqual(self.check_asset(), self.asset)
+        with patch.dict(self.pub, config='sha256:' + 'f' * 64), self.assertRaisesRegex(ValueError, 'retained'):
+            self.check_asset()
+        self.diff = 'api/internal/control/dsga_proxy.go'
+        with self.assertRaisesRegex(ValueError, 'inputs changed'):
+            self.check_asset()
+
+
+class AgentForward(unittest.TestCase):
+    """合成数据只在内存中使用。各反例分别覆盖原生验收、实际提交及镜像来源。"""
+    def setUp(self):
+        from copy import deepcopy
+        self.clone = deepcopy
+        path = pathlib.Path(__file__).resolve().parent / 'package-qualified-site-successor.py'
+        spec = importlib.util.spec_from_file_location('tested_agent_successor', path)
+        self.tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.tool)
+        self.registry = 'agent-fixture.invalid'
+        self.commit = '1' * 40
+        ref = self.tool.AGENT_REFS['autoscaling']
+        self.identity = self.commit, ref['tree'], self.clone(ref['orderedParents'])
+        self.harbor = '2' * 64
+        self.build = dict(status='LINUX_INCREMENTAL_TESTS_AND_HARBOR_AGENT_VERIFIED',
+                          sourceCommit=self.commit, sourceTree=ref['tree'], sourceParent=ref['orderedParents'][0],
+                          latestMaintenanceBase=ref['maintenance'], sourceBundleSHA256='3' * 64,
+                          linuxAgentELFSHA256='4' * 64, harborImageSHA256='5' * 64, harborReceiptSHA256=self.harbor,
+                          tested=['fixture-only'], deployedOn228=False)
+        self.image = dict(status='PUBLISHED_AND_INDEPENDENT_BLOB_READBACK', source=self.commit, tree=ref['tree'],
+                          role='agent', targetELF='usr/bin/autoscaler-agent', base=self.tool.AGENT_CHAIN[-1]['manifest'],
+                          image=self.registry + '/neon/autoscaler-agent@sha256:' + '5' * 64, clusterWrites=0,
+                          config='sha256:' + '6' * 64, manifest='sha256:' + '5' * 64, elfSHA256='sha256:' + '4' * 64,
+                          verifiedDescriptors=12, verifiedBytes=9000)
+
+    def publication(self):
+        return self.tool.agent_current(self.identity, self.build, self.image, self.harbor, self.registry)
+
+    def test_oci_base_is_not_git_parent(self):
+        asset = self.publication()
+        self.assertEqual(asset['sourceParents'], self.identity[2])
+        self.assertEqual(asset['sourceParent'], self.identity[2][0])
+        self.assertEqual(asset['baseSourceCommit'], self.tool.AGENT_CHAIN[-1]['commit'])
+        self.assertNotEqual(asset['sourceParent'], asset['baseSourceCommit'])
+        self.assertEqual(asset['baseManifest'], self.image['base'])
+
+    def test_legacy_agent_cannot_substitute_current_build(self):
+        for layer in self.tool.AGENT_CHAIN:
+            with self.subTest(commit=layer['commit']), patch.dict(self.image, source=layer['commit']), self.assertRaises(ValueError):
+                self.publication()
+        for key, value in [('base', self.tool.AGENT_CHAIN[1]['manifest']), ('clusterWrites', False),
+                           ('verifiedDescriptors', 0), ('verifiedBytes', 0), ('role', 'scheduler'),
+                           ('targetELF', 'usr/bin/kube-scheduler'), ('status', 'PUBLISHED_VERIFIED')]:
+            with self.subTest(key=key), patch.dict(self.image, {key: value}), self.assertRaises(ValueError):
+                self.publication()
+
+    def test_build_and_native_commit_binding(self):
+        for key, value in [('sourceTree', 'a' * 40), ('sourceParent', self.tool.AGENT_CHAIN[-1]['commit']),
+                           ('harborReceiptSHA256', 'b' * 64), ('linuxAgentELFSHA256', 'a' * 64),
+                           ('deployedOn228', True), ('tested', [])]:
+            with self.subTest(key=key), patch.dict(self.build, {key: value}), self.assertRaises(ValueError):
+                self.publication()
+        self.identity[2].reverse()
+        with self.assertRaises(ValueError):
+            self.publication()
+
+    def receipts(self):
+        # 仅用内存夹具覆盖先前批次的独立摘要，产品路径没有替换入口。
+        from unittest.mock import patch
+        tool = self.tool
+        def h(k):
+            return hashlib.sha256(('fixture-' + k).encode()).hexdigest()
+        rows = {k: dict(requestSHA256=h('request-' + k), intentSHA256=h('intent-' + k),
+                        receiptSHA256=h('receipt-' + k)) for k in tool.AGENT_STEPS}
+        done = dict(scope=tool.agent_scope(), receipts={k: h(k) for k in (*tool.AGENT_RETAINED, 'control-plane')},
+                    retained=list(tool.AGENT_RETAINED), new=['control-plane'], change=tool.AGENT_CHANGE,
+                    resources={k: h(k) for k in tool.agent_samples()},
+                    **{k: h(k) for k in ('tools', 'preGo', 'stopped', 'originalFailed', 'fixture', 'sdk', 'intent')})
+        native = dict(state='LOGS_MATCHED', manifest=tool.AGENT_MANIFEST, suite=tool.AGENT_SUITE,
+                      trees=self.clone(tool.AGENT_REFS), originals=rows, submitted=len(rows), productTests=198,
+                      pythonTotal=134, committed=False, releaseQualified=False)
+        self.enterContext(patch.object(tool, 'AGENT_PRIOR', tool.agent_prior_digest(rows, done)))
+        return native, done, self.seal_summary(native, done)
+
+    def seal_summary(self, native, done):
+        digest = self.tool.agent_digest(done)
+        for key in ('tests', 'result'):
+            native['originals'][key]['summarySHA256'] = digest
+        return digest
+
+    def test_native_acceptance_is_for_uncommitted_stage(self):
+        native, done, raw = self.receipts()
+        self.tool.agent_tests(native, done, raw)
+        for key, value in [('committed', True), ('releaseQualified', True), ('pythonTotal', 119),
+                           ('productTests', 75), ('productTests', 114), ('productTests', 198.0),
+                           ('manifest', '043babcbdd03f38172a99504062728748c3ae3ea5008608a8d2f1fe170293059'), ('suite', 'f09043b5c8f4d2cb7463c68b5913503cefe67a461764b34096e9ee5794f4bdc5')]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.tool.agent_tests({**native, key: value}, done, raw)
+
+    def test_native_slot_and_archive_replay_rejected(self):
+        native, done, raw = self.receipts()
+        for field in ('requestSHA256', 'intentSHA256', 'receiptSHA256'):
+            altered = self.clone(native)
+            altered['originals']['result'][field] = altered['originals']['tests'][field]
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.tool.agent_tests(altered, done, raw)
+        for key in self.tool.AGENT_STEPS:
+            altered = self.clone(native)
+            row = altered['originals'][key]
+            row['summarySHA256' if key in ('tests', 'result') else 'receiptSHA256'] = 'f' * 64
+            with self.subTest(step=key), self.assertRaises(ValueError):
+                self.tool.agent_tests(altered, done, raw)
+        with self.assertRaises(ValueError):
+            self.tool.agent_tests(native, done, 'e' * 64)
+
+    def test_altered_tests_or_parent_order_not_requalified(self):
+        native, done, raw = self.receipts()
+        for component in self.tool.AGENT_REFS:
+            bad = self.clone(native)
+            bad['trees'][component]['tree'] = 'e' * 40
+            with self.subTest(repo=component), self.assertRaises(ValueError):
+                self.tool.agent_tests(bad, done, raw)
+        native['trees']['autoscaling']['orderedParents'].reverse()
+        with self.assertRaises(ValueError):
+            self.tool.agent_tests(native, done, raw)
+
+    def test_merged_scope_cannot_hide_skips_or_lost_processes(self):
+        native, done, _ = self.receipts()
+        for path, value in [(('scope', 'qualified'), True), (('scope', 'nativeExecutionVerified'), True),
+                            (('scope', 'matched', 'rust'), 72.0), (('scope', 'matched', 'node'), 11),
+                            (('scope', 'library', 'ignored'), 0), (('scope', 'pendingNativeCases'), []),
+                            (('scope', 'extraGuardLog'), 12), (('scope', 'literalCases'), 49),
+                            (('change',), 'a' * 64), (('new',), []), (('originalFailed',), 'd' * 64),
+                            (('preGo',), done['tools']), (('sdk',), '0' * 64),
+                            (('receipts', 'autoscaling'), 'b' * 64),
+                            (('receipts', 'control-plane'), done['originalFailed'])]:
+            bad = self.clone(done)
+            node = bad
+            for key in path[:-1]:
+                node = node[key]
+            node[path[-1]] = value
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.tool.agent_tests(native, bad, self.seal_summary(native, bad))
+        for group in ('receipts', 'resources'):
+            for key in done[group]:
+                bad = self.clone(done)
+                del bad[group][key]
+                with self.subTest(group=group, key=key), self.assertRaises(ValueError):
+                    self.tool.agent_tests(native, bad, self.seal_summary(native, bad))
 
 
 if __name__ == '__main__':

@@ -11,7 +11,13 @@ for(const name of tracked)if(/(^|\/)node_modules(\/|$)|\.pyc$|\.private\./.test(
 // Runtime Proxy/Storage remain compiled Go; new Python requires explicit review.
 const allowedPython = new Set([
   'tools/standard-site.py',
+  'tools/standard_pod_protection.py',
+  'tools/standard_pod_protection_test.py',
   'tools/standard_contract.py',
+  'tools/standard_cache_capacity.py',
+  'tools/standard_cache_capacity_test.py',
+  'tools/standard_guest_huge_pool.py',
+  'tools/standard_guest_huge_pool_test.py',
   'tools/standard_partial.py',
   'tools/standard_partial_test.py',
   'tools/standard_contract_test.py',
@@ -100,6 +106,8 @@ const allowedPython = new Set([
   'tools/standard_object_tls.py',
   'tools/standard_object_tls_test.py',
   'tools/standard_pitr_test.py',
+  'tools/standard_realtime.py',
+  'tools/standard_realtime_test.py',
   'tools/standard_release_profile.py',
   'tools/standard_sql_service_test.py',
   'tools/standard_storage_maintenance_test.py',

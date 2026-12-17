@@ -17,6 +17,11 @@ data:
     pg_distrib_dir='/usr/local/'
     listen_pg_addr='0.0.0.0:6400'
     listen_http_addr='0.0.0.0:9898'
+    {{- if .Values.prewarmService.enabled }}
+    prewarm_service={ listen_pg_addr='0.0.0.0:{{ .Values.prewarmService.pgPort }}', listen_https_addr='0.0.0.0:{{ .Values.prewarmService.httpsPort }}', worker_public_key_path='/run/neon/pageserver-prewarm-worker/public_key', management_public_key_path='/run/neon/pageserver-prewarm-management/public_key' }
+    ssl_cert_file='/run/neon/pageserver-tls/tls.crt'
+    ssl_key_file='/run/neon/pageserver-tls/tls.key'
+    {{- end }}
     availability_zone='{{ .Values.config.availabilityZone }}'
     control_plane_api='{{ .Values.config.controllerEndpoint }}'
     {{- if .Values.config.upcallSecret }}

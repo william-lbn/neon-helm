@@ -2,6 +2,7 @@
 """全新站点的有界初始化。Helm管理工作负载，原Controller/Owner管理运行身份与预算。"""
 import argparse,base64,copy,decimal,fcntl,hashlib,json,os,pathlib,re,secrets,subprocess,time,urllib.parse,urllib.request
 import yaml
+from standard_pod_protection import active_host_namespaces, check_pod_protection, pod_protection_namespaces
 from standard_contract import OperationContract,atomic_json,private_state,lock_state,safe_path,verify_images,preflight_image_references,ready_control_policy
 from standard_contract import require_node_port_free,require_sql_node_port_free,sql_certificate_san,validate_sql_service
 from standard_console import console_identity,install_console_certificate
@@ -10,6 +11,8 @@ from standard_branch_issuer import platform as branch_issuer_platform, verify_re
 from standard_object_entries import preflight_entries
 from standard_object_tls import object_tls_mode,prepare_credentials as prepare_object_credentials
 from standard_node_stop_access import authorize as authorize_node_stop
+from standard_realtime import validate_site as validate_realtime_site
+
 
 def digest(data):return hashlib.sha256(data).hexdigest()
 def quantity(value):
@@ -67,7 +70,8 @@ class Site:
   for id in ('metadata','adapter','core','pageserver','gateway','control'):self.entries[id]['namespace']=ns
   self.entries['runtime-access']['namespace']=platform;auto['dsga']['vmNamespace']=ns;auto['dsga']['agent']['runtimeSelectionNamespace']=platform;gateway['dsga']['agentNamespace']=self.ns['agent'];access.update(workloadNamespace=ns,agentNamespace=self.ns['agent'],hostLeaseNamespace=ns)
   rawPrefix=platform+'-'+self.entries['runtime-access']['release'];prefix=rawPrefix if len(rawPrefix)<=48 else rawPrefix[:35].rstrip('-')+'-'+digest(rawPrefix.encode())[:12];access['nodeReadClusterRole']=prefix+'-nodes';control['dsga'].update(runtimeSelectionNamespace=platform,agentNamespace=self.ns['agent'],runtimeAccessRolePrefix=prefix,nodeReadClusterRole=access['nodeReadClusterRole']);control['api']['proxyHost']='proxy.'+ns+'.svc.'+self.domain;control['api']['computeControlHost']=self.entries['gateway']['release']+'.'+ns+'.svc';self.values['pageserver']['config']['clusterDomain']=self.domain
-  auto['dsga']['scheduler']['podProtectionNamespaces']=sorted({self.ns['agent'],self.ns['vmSystem'],platform})
+  scheduler=auto['dsga']['scheduler']
+  scheduler['podProtectionNamespaces']=pod_protection_namespaces(scheduler.get('podProtectionNamespaces', []), (self.ns['agent'],self.ns['vmSystem'],platform))
   core['proxy']['computeAddress']='compute.'+ns+'.svc.'+self.domain+':'+core['proxy']['computeAddress'].rsplit(':',1)[1]
   for value,key in [(control['api'],'computeGatewayURL'),(auto['dsga']['agent'],'gatewayURL')]:
    u=urllib.parse.urlsplit(value[key])
@@ -141,7 +145,9 @@ class Site:
    elif isinstance(value,list):
     for item in value:collect(item)
    elif isinstance(value,str) and '@sha256:' in value:refs.add(value)
-  collect(self.values);catalog=json.loads((self.base/self.config['catalogTemplate']).read_text());collect(catalog);refs,deferred=preflight_image_references(self.config,self.values,catalog);self.report['nonSiteValueReferencesDeferredToRender']=deferred;self.checkImages(refs)
+  collect(self.values);catalog=json.loads((self.base/self.config['catalogTemplate']).read_text())
+  validate_realtime_site(self,catalog)
+  collect(catalog);refs,deferred=preflight_image_references(self.config,self.values,catalog);self.report['nonSiteValueReferencesDeferredToRender']=deferred;self.checkImages(refs)
   # 核验声明的入口和镜像后再核对已安装 CRD，仍须在任何新建资源前完成。
   from standard_neonvm_crd import supply,transition,VM
   package=pathlib.Path(__file__).resolve().parents[1]
@@ -209,7 +215,7 @@ class Site:
     entry=entries[role];identity=console_identity(entry['origin'],{'type':'NodePort','nodePort':entry['nodePort']},self.config['name'])
     identity['secret']=entry['tlsSecret']
     install_console_certificate(self,identity,purpose,role+'Access')
-  if 's3' in entries:
+  if control['backendCredentials']['enabled']:
    keyring={'active':'v1','keys':{'v1':base64.b64encode(secrets.token_bytes(32)).decode('ascii')}}
    self.secret(control['backendCredentials']['existingSecret'],{'keyring.json':json.dumps(keyring)},immutable=True)
  def checkImages(self,refs):
@@ -291,7 +297,7 @@ class Site:
   for n in selected:
    m=n['metadata'];name=m['name'];uid=m['uid'];lease=self.create({'apiVersion':'coordination.k8s.io/v1','kind':'Lease','metadata':{'name':'neon-dsga-host-'+name,'namespace':self.ns['workload'],'annotations':{'internal.autoscaling.neon.tech/dsga-host-lease-v1':'1:'+uid+':'+name},'ownerReferences':[{'apiVersion':'v1','kind':'Node','name':name,'uid':uid,'controller':True}]},'spec':{}})
    binding={'node_name':name,'node_uid':uid,'namespace':self.ns['workload'],'lease_name':lease['metadata']['name'],'lease_uid':lease['metadata']['uid']};rows.append(host_bootstrap_row(n,binding,profile,policy['systemBytes']));identities[name]=uid
-  d['hostIdentities']=identities;d['scheduler']['nodes']=rows;d['scheduler']['enabled']=False;pods=self.kube('get','pods','-A')['items'];d['scheduler']['podProtectionNamespaces']=sorted({self.ns['platform']}|{p['metadata']['namespace'] for p in pods if p['spec'].get('nodeName') in identities and p['metadata']['namespace']!=self.ns['workload'] and p['status']['phase'] not in ('Succeeded','Failed')});access=self.values['runtime-access'];access.update(allowedNodes=sorted(identities),hostLeaseNamespace=self.ns['workload'],hostLeaseNames=[r['binding']['lease_name'] for r in rows]);self.private('hosts.private.json',{'autoscaler':auto,'runtime-access':access});self.report['selectedHosts']=[{'name':n['metadata']['name'],'uid':n['metadata']['uid']} for n in selected];self.save()
+  d['hostIdentities']=identities;d['scheduler']['nodes']=rows;d['scheduler']['enabled']=False;pods=self.kube('get','pods','-A')['items'];d['scheduler']['podProtectionNamespaces']=pod_protection_namespaces(d['scheduler']['podProtectionNamespaces'], active_host_namespaces(pods, identities) - {self.ns['workload']});access=self.values['runtime-access'];access.update(allowedNodes=sorted(identities),hostLeaseNamespace=self.ns['workload'],hostLeaseNames=[r['binding']['lease_name'] for r in rows]);self.private('hosts.private.json',{'autoscaler':auto,'runtime-access':access});self.report['selectedHosts']=[{'name':n['metadata']['name'],'uid':n['metadata']['uid']} for n in selected];self.save()
  def prepareSockets(self):
   auto=self.values['autoscaler'];directories=[v['hostDirectory'] for v in [auto['dsga']['agent']['resourceReadSocket'],auto['dsga']['agent']['controlSocket']] if v['enabled']]
   if any(not re.fullmatch('/run/[a-zA-Z0-9_.-]+',p) for p in directories):raise RuntimeError('Socket bootstrap is limited to explicit private directories directly under /run')
@@ -304,7 +310,10 @@ class Site:
   auto=self.values['autoscaler'];d=auto['dsga'];tool=(pathlib.Path(__file__).resolve().parent/'host-pod-preflight.mjs').as_uri();code='import fs from "node:fs";import {inspectHostPodLimits} from '+json.dumps(tool)+';let input=JSON.parse(fs.readFileSync(0,"utf8"));console.log(JSON.stringify(inspectHostPodLimits(input.pods,input.hosts)));';deadline=time.monotonic()+120
   while True:
    pods=self.kube('get','pods','-A');observed=json.loads(self.command(self.node,'--input-type=module','-e',code,input=json.dumps({'pods':pods,'hosts':sorted(d['hostIdentities'])}).encode()));self.private('host-hard-limits.json',observed)
-   if observed['ready']:break
+   if observed['ready']:
+    namespaces=active_host_namespaces(pods['items'],d['hostIdentities'])
+    check_pod_protection(namespaces | set(d['scheduler']['podProtectionNamespaces']) | {self.ns['workload']})
+    break
    self.private('host-preflight-history/'+str(time.time_ns())+'.json',observed)
    if time.monotonic()>deadline:raise RuntimeError('Original ordinary Pod hard limits or termination state are not confirmed; inspect host-hard-limits.json')
    time.sleep(3)

@@ -288,3 +288,196 @@ def preflight_image_references(config, values, catalog):
     site_values = {ref for ref in configured if ref.startswith(config['registry'] + '/')}
     mandatory = collect(catalog) | {config['toolsImage']}
     return site_values | mandatory, len(configured - site_values)
+
+
+def configure_compute_startup(settings, control):
+    """只下发站点实测的等待预算，不允许用站点输入覆盖其他 Worker 发行参数。"""
+    if 'worker' not in settings:
+        return
+    key = 'computeStartupTimeoutSeconds'
+    worker = settings['worker']
+    if (not isinstance(worker, dict) or set(worker) != {key}
+            or type(worker[key]) is not int or not 1 <= worker[key] <= 2147483647):
+        raise RuntimeError('worker 只接受 1 到 2147483647 之间的整数 computeStartupTimeoutSeconds')
+    control['worker'][key] = worker[key]
+
+
+def control_chart_sources(git, helm, control, control_tree):
+    """两个仓库独立枚举，不要求 Helm 对象库碰巧拥有控制面仓的新树。"""
+    import yaml
+
+    def entries(repo, tree):
+        if not re.fullmatch('[0-9a-f]{40}', tree):
+            raise RuntimeError('Control Chart tree identity required')
+        rows = git(repo, 'ls-tree', '-rz', tree).split(b'\0')
+        if rows.pop() != b'':
+            raise RuntimeError('Truncated Control Chart inventory')
+        files = {}
+        for row in rows:
+            header, path = row.decode().split('\t', 1)
+            mode, kind, oid = header.split()
+            if (kind != 'blob' or mode not in ('100644', '100755') or not re.fullmatch('[0-9a-f]{40}', oid)
+                    or path in files or '\\' in path or {'', '.', '..'} & set(path.split('/'))):
+                raise RuntimeError('Invalid Control Chart entry')
+            files[path] = (mode, oid)
+        required = {'Chart.yaml', 'values.yaml', 'values.schema.json', 'templates/api.yaml',
+                    'templates/worker.yaml', 'templates/realtime-credentials.yaml'}
+        if not required <= files.keys():
+            raise RuntimeError('Incomplete Control Chart')
+        return files
+
+    def metadata(repo, tree):
+        value = yaml.safe_load(git(repo, 'show', tree + ':Chart.yaml'))
+        if not isinstance(value, dict) or value.get('name') != 'neon-control-plane':
+            raise RuntimeError('Unexpected Control Chart identity')
+        return {k: v for k, v in value.items() if k not in {'version', 'home', 'sources', 'maintainers', 'keywords'}}
+
+    maintained = git(helm, 'rev-parse', 'HEAD:charts/neon-control-plane').decode().strip()
+    left, right = entries(helm, maintained), entries(control, control_tree)
+    # 只沿用资格包入口允许的目录元数据例外。其他发行路径已有的整树相等要求继续生效。
+    diff = {k for k in left.keys() | right.keys() if left.get(k) != right.get(k)}
+    if (diff - {'Chart.yaml', '.helmignore', 'README.md'}
+            or metadata(helm, maintained) != metadata(control, control_tree)):
+        raise RuntimeError('Control Chart runtime differs between Helm and control-plane')
+    return maintained, left, right
+
+
+def verify_packaged_control_charts(bundle, git, helm, control, expected_helm, expected_control):
+    """最终封包前复核两个实际目录和安装入口，不能仅检查源端模板。"""
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise RuntimeError('Duplicate standard site field')
+        return obj
+
+    def regular(path, directory=False):
+        if path.is_symlink() or not (path.is_dir() if directory else path.is_file()):
+            raise RuntimeError('Invalid packaged Control Chart path')
+
+    def walk(root):
+        result = {}
+        for path in root.iterdir():
+            if path.is_symlink():
+                raise RuntimeError('Unexpected Control Chart link')
+            if path.is_dir():
+                for key, entry in walk(path).items():
+                    result[path.name + '/' + key] = entry
+            else:
+                regular(path)
+                data = path.read_bytes()
+                oid = hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()
+                result[path.name] = ('100755' if path.stat().st_mode & 0o111 else '100644', oid)
+        return result
+
+    regular(bundle, True)
+    for directory in ('profiles', 'profiles/standard-site', 'charts', 'control-plane-chart',
+                      'charts/neon-control-plane', 'control-plane-chart/neon-control-plane'):
+        regular(bundle / directory, True)
+    profile = bundle / 'profiles/standard-site/site.json'
+    regular(profile)
+    site = json.loads(profile.read_bytes(), object_pairs_hook=unique)
+    if site['releases']['control']['chart'] != '../../control-plane-chart/neon-control-plane':
+        raise RuntimeError('Unexpected standard Control Chart selection')
+    if git(control, 'rev-parse', 'HEAD:charts/neon-control-plane').decode().strip() != expected_control:
+        raise RuntimeError('Control Chart source changed')
+    maintained, left, right = control_chart_sources(git, helm, control, expected_control)
+    if (expected_helm != maintained or walk(bundle / 'charts/neon-control-plane') != left
+            or walk(bundle / 'control-plane-chart/neon-control-plane') != right):
+        raise RuntimeError('Packaged Control Chart differs from source')
+
+
+def _standard_hash(stream):
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def standard_archive_members(root, inventory, source_lock):
+    """从本次清单与源码锁复算包内成员。目录和权限也要核对，避免丢失 Helm 执行位。"""
+    def regular(path):
+        identity = path.lstat()
+        if not stat.S_ISREG(identity.st_mode) or identity.st_nlink != 1:
+            raise RuntimeError('Standard package requires distinct regular files')
+        return identity
+
+    if not stat.S_ISDIR(root.lstat().st_mode):
+        raise RuntimeError('Invalid standard package directory')
+    for path, expected in ((root / 'SHA256SUMS', inventory), (root / 'standard-source-lock.json', source_lock)):
+        regular(path)
+        if path.read_bytes() != expected:
+            raise RuntimeError('Standard package inventory or source lock changed')
+
+    def directory(path):
+        return ('directory', stat.S_IMODE(path.lstat().st_mode), 0, None)
+
+    members = {'neon-standard': directory(root)}
+    computed = []
+    for path in sorted(root.rglob('*')):
+        relative = path.relative_to(root).as_posix()
+        if any(c in relative for c in ('\n', '\r', '\\')):
+            raise RuntimeError('Invalid standard package member name')
+        name = 'neon-standard/' + relative
+        if stat.S_ISDIR(path.lstat().st_mode):
+            members[name] = directory(path)
+            continue
+        entry = regular(path)
+        with path.open('rb') as stream:
+            value = _standard_hash(stream)
+        members[name] = ('file', stat.S_IMODE(entry.st_mode), entry.st_size, value)
+        if relative != 'SHA256SUMS':
+            computed.append(f'{value}  {relative}\n')
+    if (''.join(computed).encode('utf-8') != inventory or
+            members['neon-standard/SHA256SUMS'][3] != hashlib.sha256(inventory).hexdigest() or
+            members['neon-standard/standard-source-lock.json'][3] != hashlib.sha256(source_lock).hexdigest()):
+        raise RuntimeError('Standard package bytes differ from inventory')
+    for name in ('helm', 'node', 'host-decommission-check'):
+        item = members.get('neon-standard/bin/' + name)
+        if not item or item[0] != 'file' or not item[1] & 0o111:
+            raise RuntimeError('Missing executable standard runtime')
+    return members
+
+
+def verify_standard_archive(path, members):
+    """独立重开压缩包并逐件验收。不解包或运行。只有通过检查的那一份字节可用于回执。"""
+    import gzip
+    import tarfile
+
+    def identity(st):
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise RuntimeError('Invalid standard archive file')
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    original = identity(path.lstat())
+    seen = set()
+    with path.open('rb') as stream:
+        if original != identity(os.fstat(stream.fileno())):
+            raise RuntimeError('Standard archive replaced')
+        digest = _standard_hash(stream)
+        stream.seek(0)
+        with gzip.GzipFile(fileobj=stream, mode='rb') as plain:
+            with tarfile.open(fileobj=plain, mode='r:') as packed:
+                for item in packed:
+                    if item.name not in members or item.name in seen or item.linkname or item.sparse is not None:
+                        raise RuntimeError('Unexpected or repeated standard archive member')
+                    kind, mode, size, expected = members[item.name]
+                    required = tarfile.DIRTYPE if kind == 'directory' else tarfile.REGTYPE
+                    if (item.type != required or item.size != size or item.mode != mode or
+                            item.uid != 0 or item.gid != 0 or item.mtime != 0 or item.uname or item.gname):
+                        raise RuntimeError('Standard archive metadata changed')
+                    if kind == 'file':
+                        with packed.extractfile(item) as body:
+                            if _standard_hash(body) != expected:
+                                raise RuntimeError('Standard archive member differs from inventory')
+                    seen.add(item.name)
+                end = packed.offset
+            if seen != set(members):
+                raise RuntimeError('Incomplete standard archive')
+            # tarfile 在首个空块即停止。再读到 gzip 尾部，检查零填充和 CRC。
+            plain.seek(end)
+            padding = plain.read(tarfile.RECORDSIZE + 2 * tarfile.BLOCKSIZE)
+            if len(padding) < 2 * tarfile.BLOCKSIZE or any(padding) or plain.read(1):
+                raise RuntimeError('Invalid standard archive trailer')
+        if original != identity(os.fstat(stream.fileno())) or original != identity(path.lstat()):
+            raise RuntimeError('Standard archive changed during verification')
+    return digest

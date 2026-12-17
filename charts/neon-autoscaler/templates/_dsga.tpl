@@ -3,6 +3,9 @@
 {{- if .Values.dsga.enabled -}}
 {{- $a := .Values.dsga.agent -}}
 {{- $dsga := dict "gatewayURL" $a.gatewayURL "managementCAFile" "/etc/neon-dsga/management/ca.crt" "projectedTokenFile" "/var/run/secrets/neon-dsga/token" "requestTimeoutSeconds" $a.requestTimeoutSeconds "computeTimeoutSeconds" $a.computeTimeoutSeconds "pollIntervalSeconds" $a.pollIntervalSeconds "prepareQualifications" $a.prepareQualifications "automaticMemory" $a.automaticMemory -}}
+{{- if $a.prewarmOwner.publicKey -}}
+{{- $_ := set $dsga "prewarmOwnerPublicKey" $a.prewarmOwner.publicKey -}}
+{{- end -}}
 {{- if $a.cacheShadow -}}
 {{- $_ := set $dsga "cacheShadow" $a.cacheShadow -}}
 {{- end -}}

@@ -1,6 +1,9 @@
-{{- if ne .Values.hostLeaseNamespace .Values.workloadNamespace -}}{{ fail "Host leases must share the managed workload namespace for scoped delegation" }}{{- end -}}
+{{- $fixed := .Values.fixedRunnerAccess.enabled -}}
+{{- if and (not $fixed) (ne .Values.hostLeaseNamespace .Values.workloadNamespace) -}}{{ fail "Host leases must share the managed workload namespace for scoped delegation" }}{{- end -}}
+{{- if and $fixed (or (eq .Values.hostLeaseNamespace .Values.workloadNamespace) (eq .Values.hostLeaseNamespace .Release.Namespace)) -}}{{ fail "fixed runner access requires distinct Host, control runtime and workload namespaces" }}{{- end -}}
 {{- if or (not (hasPrefix "neon-control-" .Release.Namespace)) (eq .Release.Namespace .Values.workloadNamespace) -}}{{ fail "dedicated neon-control-* namespace must differ from workload namespace" }}{{- end -}}
 {{- $ns := .Release.Namespace -}}
+{{- $controlNS := ternary .Values.workloadNamespace $ns $fixed -}}
 {{/* 长名称保留来源摘要，避免不同站点截断后得到相同的集群级角色名。 */}}
 {{- $rawPrefix := printf "%s-%s" $ns .Release.Name -}}
 {{- $prefix := $rawPrefix -}}
@@ -23,7 +26,9 @@
 {{- $_ := set $seen $lease true -}}
 {{- end -}}
 {{- if ne (len $seen) (len $expected) -}}{{- fail "hostLeaseNames must match the complete derived Node Lease set exactly once" -}}{{- end -}}
-{{- range $account := list .Values.apiServiceAccount .Values.workerServiceAccount .Values.qualifierServiceAccount }}
+{{- $accounts := list .Values.qualifierServiceAccount -}}
+{{- if not $fixed -}}{{ $accounts = prepend (prepend $accounts .Values.workerServiceAccount) .Values.apiServiceAccount }}{{- end -}}
+{{- range $account := $accounts }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -45,9 +50,10 @@ kind: ClusterRoleBinding
 metadata: {name: {{ printf "%s-node-read" $prefix | quote }}}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ .Values.nodeReadClusterRole | quote }}}
 subjects:
-{{- range $account := list .Values.apiServiceAccount .Values.workerServiceAccount .Values.qualifierServiceAccount }}
-  - {kind: ServiceAccount, name: {{ $account | quote }}, namespace: {{ $ns | quote }}}
+{{- range $account := list .Values.apiServiceAccount .Values.workerServiceAccount }}
+  - {kind: ServiceAccount, name: {{ $account | quote }}, namespace: {{ $controlNS | quote }}}
 {{- end }}
+  - {kind: ServiceAccount, name: {{ .Values.qualifierServiceAccount | quote }}, namespace: {{ $ns | quote }}}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -67,15 +73,22 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata: {name: {{ printf "%s-runner-delegation" $prefix | quote }}}
 rules:
+  {{- if $fixed }}
+  # Worker 持有相同的精确只读权限，由 Kubernetes 防提权校验原固定对象。
+  - {apiGroups: [rbac.authorization.k8s.io], resources: [clusterroles], resourceNames: [{{ .Values.nodeReadClusterRole | quote }}], verbs: [get]}
+  - {apiGroups: [rbac.authorization.k8s.io], resources: [clusterrolebindings], resourceNames: [{{ .Values.nodeReadClusterRole | quote }}], verbs: [get, update]}
+  - {apiGroups: [''], resources: [namespaces], resourceNames: [{{ .Values.workloadNamespace | quote }}, {{ .Values.hostLeaseNamespace | quote }}], verbs: [get]}
+  {{- else }}
   # 不授bind/escalate；Kubernetes继续核Worker是否已持有被委派的原Node读取权限。
   - {apiGroups: [rbac.authorization.k8s.io], resources: [clusterrolebindings], verbs: [get, create]}
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata: {name: {{ printf "%s-runner-delegation" $prefix | quote }}}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ printf "%s-runner-delegation" $prefix | quote }}}
 subjects:
-  - {kind: ServiceAccount, name: {{ .Values.workerServiceAccount | quote }}, namespace: {{ $ns | quote }}}
+  - {kind: ServiceAccount, name: {{ .Values.workerServiceAccount | quote }}, namespace: {{ $controlNS | quote }}}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -90,7 +103,7 @@ kind: RoleBinding
 metadata: {name: {{ printf "%s-api" $prefix | quote }}, namespace: {{ .Values.workloadNamespace | quote }}}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ printf "%s-api" $prefix | quote }}}
 subjects:
-  - {kind: ServiceAccount, name: {{ .Values.apiServiceAccount | quote }}, namespace: {{ $ns | quote }}}
+  - {kind: ServiceAccount, name: {{ .Values.apiServiceAccount | quote }}, namespace: {{ $controlNS | quote }}}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -109,7 +122,7 @@ kind: RoleBinding
 metadata: {name: {{ printf "%s-worker" $prefix | quote }}, namespace: {{ .Values.workloadNamespace | quote }}}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ printf "%s-worker" $prefix | quote }}}
 subjects:
-  - {kind: ServiceAccount, name: {{ .Values.workerServiceAccount | quote }}, namespace: {{ $ns | quote }}}
+  - {kind: ServiceAccount, name: {{ .Values.workerServiceAccount | quote }}, namespace: {{ $controlNS | quote }}}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -126,6 +139,9 @@ metadata: {name: {{ printf "%s-host-read" $prefix | quote }}, namespace: {{ .Val
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ printf "%s-host-read" $prefix | quote }}}
 subjects:
   - {kind: ServiceAccount, name: {{ .Values.qualifierServiceAccount | quote }}, namespace: {{ $ns | quote }}}
+  {{- if $fixed }}
+  - {kind: ServiceAccount, name: {{ .Values.workerServiceAccount | quote }}, namespace: {{ $controlNS | quote }}}
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -141,7 +157,7 @@ kind: RoleBinding
 metadata: {name: {{ printf "%s-platform-worker" $prefix | quote }}, namespace: {{ $ns | quote }}}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ printf "%s-platform-worker" $prefix | quote }}}
 subjects:
-  - {kind: ServiceAccount, name: {{ .Values.workerServiceAccount | quote }}, namespace: {{ $ns | quote }}}
+  - {kind: ServiceAccount, name: {{ .Values.workerServiceAccount | quote }}, namespace: {{ $controlNS | quote }}}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -154,7 +170,7 @@ kind: RoleBinding
 metadata: {name: {{ printf "%s-platform-api" $prefix | quote }}, namespace: {{ $ns | quote }}}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ printf "%s-platform-api" $prefix | quote }}}
 subjects:
-  - {kind: ServiceAccount, name: {{ .Values.apiServiceAccount | quote }}, namespace: {{ $ns | quote }}}
+  - {kind: ServiceAccount, name: {{ .Values.apiServiceAccount | quote }}, namespace: {{ $controlNS | quote }}}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -173,5 +189,5 @@ kind: RoleBinding
 metadata: {name: {{ printf "%s-agent-observation" $prefix | quote }}, namespace: {{ .Values.agentNamespace | quote }}}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ printf "%s-agent-observation" $prefix | quote }}}
 subjects:
-  - {kind: ServiceAccount, name: {{ .Values.apiServiceAccount | quote }}, namespace: {{ $ns | quote }}}
-  - {kind: ServiceAccount, name: {{ .Values.workerServiceAccount | quote }}, namespace: {{ $ns | quote }}}
+  - {kind: ServiceAccount, name: {{ .Values.apiServiceAccount | quote }}, namespace: {{ $controlNS | quote }}}
+  - {kind: ServiceAccount, name: {{ .Values.workerServiceAccount | quote }}, namespace: {{ $controlNS | quote }}}

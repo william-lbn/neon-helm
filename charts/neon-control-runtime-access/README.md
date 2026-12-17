@@ -7,3 +7,7 @@ API在业务namespace保留新建凭据并只读运行事实；Worker复用原�
 Worker具有业务namespace的CM更新权，是为原每VM State角色的合法委派；生产代码不把它用作预算写入口。跨namespace Pod list和kube-system pods/proxy GET的RBAC不能限定fieldSelector/动态Pod名，平台HTTP客户端仍固定原DaemonSet UID、节点、Pod身份、端口与GET。普通用户没有这些SA，不向浏览器传Token。
 
 2026-11-08：21个权限对象渲染与真实server dry-run通过；master节点、错误Host对象及跨namespaceHost拒绝通过。日志在118 /data/neon-control-plane/runs/20261107-控制面重新启动/runtime-access-3b9106d1。此项不代表真实新项目/内存策略验收。
+
+`fixedRunnerAccess.enabled` 用于 Host 与工作负载分属不同命名空间的站点。API 和 Worker 复用业务命名空间的现有身份。运行时命名空间单独创建 Qualifier 身份，节点名和 Host Lease 仍须精确匹配。Worker 只读取指定命名空间和 Role，并更新两个固定绑定。Runner 使用与 VM UID 和启动代际绑定的 ServiceAccount，获取相同的 Node 和 Host Lease 只读权限。Control 发行目录须引用安装后读回的 Role、绑定及两个命名空间 UID。
+
+Agent 按租户命名空间管理 Owner Lease，并从专用运行时命名空间按名读取 Runtime Selection。Scheduler 在私有业务命名空间核验 Owner 和原调度记录。应用新发行或卸载前，按原业务入口完成本发行所属 VM 的退出、Owner 结算和验证，再撤销固定绑定。

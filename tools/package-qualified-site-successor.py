@@ -305,7 +305,7 @@ SCHEDULER_TREE = '9ca69368b9d491c29622a33e81aa026c1c1b850c'
 CURRENT_PROOF = 'foundations/scheduler-current.harbor.json'
 
 
-def current_scheduler(image, registry, commit, tree, parents, original):
+def current_scheduler(image, registry, commit, tree, parents, original, *, build=None):
     """Accept only a fresh publication for the exact integrated autoscaling source."""
     def valid_digest(value):
         return isinstance(value, str) and re.fullmatch(r'sha256:[0-9a-f]{64}', value) and int(value[7:], 16)
@@ -317,7 +317,14 @@ def current_scheduler(image, registry, commit, tree, parents, original):
     parent_digest = prior['reference'].rsplit('@', 1)[1]
     require(original == dict(SCHEDULER_SOURCE, parentArchiveSHA256=SCHEDULER_BASE,
                              packagedHelmBase=SCHEDULER_OLD_HELM), 'Scheduler carrier changed')
-    require(tree == image['tree'] == SCHEDULER_TREE and object_id(commit) and commit == image['source']
+    if tree == SCHEDULER_TREE:
+        require(build is None and commit not in {c for c, _, _ in AUTOSCALING_LINE[1:]},
+                'Mixed Scheduler baseline and successor')
+    else:
+        verify_agent_increment((commit, tree, parents), build)
+        require(image['elfSHA256'] == 'sha256:' + build['linuxSchedulerELFSHA256']
+                and image['elfSHA256'] != 'sha256:' + prior['elfSHA256'], 'Scheduler Linux binary differs')
+    require(tree == image['tree'] and object_id(commit) and commit == image['source']
             and commit != prior['sourceCommit'] and parents and all(object_id(x) for x in parents)
             and len(set(parents)) == len(parents) and commit not in parents, 'Scheduler source differs')
     require(image['role'] == 'scheduler' and image['status'] == 'PUBLISHED_AND_INDEPENDENT_BLOB_READBACK'
@@ -346,6 +353,12 @@ def scheduler_source(base, directory):
     parents = base.text(repo, 'show', '-s', '--format=%P', commit).split()
     for ancestor in ('dc681346bad32d50cfffb606d93b990dadb7dd53', 'c83be6c068f9886d12ef1ae5c6f67c6c178089b1', '33fb101b515387c49ea512c91af8d9231b851081'):
         require(base.text(repo, 'merge-base', commit, ancestor) == ancestor, 'Missing autoscaling input history')
+    if tree == SCHEDULER_TREE:
+        require(parents == AGENT_REFS['autoscaling']['orderedParents']
+                and commit not in {c for c, _, _ in AUTOSCALING_LINE[1:]}, 'Mixed autoscaling baseline')
+    else:
+        require(current_autoscaling(commit, tree, parents), 'Unreviewed autoscaling revision')
+        verify_autoscaling_line(base, repo)
     return commit, tree, parents
 
 
@@ -353,7 +366,10 @@ def bind_current_scheduler(args, base, lock, evidence, autoscaler, provenance, r
     original = lock['schedulerPodProtectionRelease']
     publication = evidence.read(CURRENT_PROOF, args.foundations / 'scheduler-current.harbor.json')
     identity = scheduler_source(base, args.autoscaling)
-    asset = current_scheduler(publication, registry, *identity, original)
+    build = None
+    if identity[1] != SCHEDULER_TREE:
+        build, _ = document(evidence.directory / AGENT_PROOFS['buildSHA256'], args.agent_build_sha256)
+    asset = current_scheduler(publication, registry, *identity, original, build=build)
     release = lock['dualFlavorRelease']
     release['assets'][SCHEDULER] = provenance['images'][SCHEDULER] = asset
     autoscaler['images']['scheduler'] = asset['reference']
@@ -377,8 +393,11 @@ def verify_scheduler_seal(root, expected, descriptor):
             == release['evidenceSHA256'][proof], 'Scheduler release or evidence index differs')
     document(root / SCHEDULER_SOURCE['imageProof'], SCHEDULER_SOURCE['imageProofSHA256'])
     image, _ = document(root / proof, protected['imageProofSHA256'])
+    build = None
+    if asset['sourceTree'] != SCHEDULER_TREE:
+        build, _ = document(root / (prefix + AGENT_PROOFS['buildSHA256']), descriptor['ownerAgent']['buildSHA256'])
     require(current_scheduler(image, image['image'].split('/', 1)[0], asset['sourceCommit'], asset['sourceTree'],
-                              asset['sourceParents'], protected['carrierRelease']) == asset,
+                              asset['sourceParents'], protected['carrierRelease'], build=build) == asset,
             'Scheduler runtime asset differs')
     values, _ = document(root / AUTOSCALER_VALUES, release['profileSHA256'][AUTOSCALER_VALUES])
     images, _ = document(root / PROVENANCE, release['profileSHA256'][PROVENANCE])
@@ -644,14 +663,78 @@ def agent_carrier(base, repo, origins, registry, head):
     return {'originsSHA256': list(AGENT_PINS), 'layers': AGENT_CHAIN}
 
 
+# Native r10 logs cover only the original integrated tree. The four private
+# increments retain their own tested trees, including the last reuse decision.
+AUTOSCALING_LINE = [
+    ('cbd664ac3924375ebbf4307f5be16caea843f397', '9ca69368b9d491c29622a33e81aa026c1c1b850c', None),
+    ('6fcec55a9252496539cf0a99bad548fcff4100f1', 'f98fb3ffe80aaeb5ecb6c55c10f9adba2a732a3e', 'cbd664ac3924375ebbf4307f5be16caea843f397'),
+    ('a7b4b9505b72a9107b84744aaa1b52b7aadff8ca', '9c1fad2154c9cc7ab8775568d47ad42948c17b02', '6fcec55a9252496539cf0a99bad548fcff4100f1'),
+    ('b2d691da562d657e7db8a5f491148f2ce03fd4d8', '5d5ba866c088a9892b18b785ed270185624481f7', 'a7b4b9505b72a9107b84744aaa1b52b7aadff8ca'),
+    ('e5840738cdcd5ab233659475c5a2995514d8588d', '6e4310cb228723373de1acc9f81b0b3eee2701e2', 'b2d691da562d657e7db8a5f491148f2ce03fd4d8'),
+]
+AUTOSCALING_EVIDENCE = 'e45f796daad1a874255fc3e3107ca53affcf827ced329037a2bd2268973d123e'
+AUTOSCALING_BUNDLES = [
+    'bd0dd60cebd2074f9499bc0bfaa3df85b4274588f178444a300a698fc937ca4b',
+    'f4cdad17e4fc30121df3c1ab81137272c3854234055ecb06889e71dcb49e76a0',
+    '067865ded4a248301dfb5b5bd479b11f153d082812cac11e52c8638aff62aacc',
+    'e7c76f4d3aefb60d3531797c171786e749382bcf77355a60b3b2eab823729163',
+]
+
+
+def current_autoscaling(commit, tree, parents):
+    head, expected, parent = AUTOSCALING_LINE[-1]
+    return (commit, tree, parents) == (head, expected, [parent])
+
+
+def verify_autoscaling_line(base, repo):
+    # A merge could keep the same ancestors while replacing untested material.
+    for commit, tree, parent in AUTOSCALING_LINE:
+        ordered = [parent] if parent else AGENT_REFS['autoscaling']['orderedParents']
+        require(base.text(repo, 'rev-parse', commit + '^{tree}') == tree
+                and base.text(repo, 'show', '-s', '--format=%P', commit).split() == ordered,
+                'Unexpected autoscaling source or parent order')
+
+
+def verify_agent_increment(identity, build):
+    from standard_release_profile import pinned
+    commit, tree, parents = identity
+    ref = AGENT_REFS['autoscaling']
+    require(isinstance(build, dict), 'Missing Agent build')
+    if tree == SCHEDULER_TREE:
+        require(tree == ref['tree'] and parents == ref['orderedParents']
+                and commit not in {c for c, _, _ in AUTOSCALING_LINE[1:]}
+                and 'sourceIncrements' not in build and 'linuxSchedulerELFSHA256' not in build
+                and build.get('sourceBundleSHA256') not in AUTOSCALING_BUNDLES,
+                'Agent baseline identity differs')
+        return
+    require(current_autoscaling(commit, tree, parents)
+            and build.get('sourceCommit') == commit and build.get('sourceTree') == tree
+            and build.get('sourceParent') == parents[0] and build.get('latestMaintenanceBase') == ref['maintenance'],
+            'Unreviewed autoscaling successor')
+    records = build.get('sourceIncrements')
+    require(isinstance(records, dict) and agent_digest(records) == AUTOSCALING_EVIDENCE,
+            'Missing or altered autoscaling incremental evidence')
+    baseline = dict(commit=AUTOSCALING_LINE[0][0], tree=SCHEDULER_TREE, productTests=198, scope='LOG_CONTENT_ONLY')
+    changes = records['deltas']
+    require(records['baseline'] == baseline and records['releaseQualified'] is False
+            and [(d['commit'], d['tree'], d['parent']) for d in changes] == AUTOSCALING_LINE[1:]
+            and [d['bundleSHA256'] for d in changes] == AUTOSCALING_BUNDLES
+            and changes[-1]['bundleSHA256'] == build.get('sourceBundleSHA256')
+            and build.get('tested') == [d['scope'] for d in changes],
+            'Autoscaling source bundles or test scopes differ')
+    require(pinned(build.get('linuxAgentELFSHA256')) and pinned(build.get('linuxSchedulerELFSHA256'))
+            and build['linuxAgentELFSHA256'] != build['linuxSchedulerELFSHA256'],
+            'Expected two distinct Linux binaries')
+
+
 def agent_current(identity, build, image, harbor_sha, registry):
     """暂存测试约束树。实际构建、实际提交和发布回执还须逐项相符。"""
     from standard_release_profile import digest as oci_digest, pinned
     ref = AGENT_REFS['autoscaling']
     commit, tree, parents = identity
+    verify_agent_increment(identity, build)
     prior = AGENT_CHAIN[-1]
     require(pinned(commit, 40) and commit not in {x['commit'] for x in AGENT_CHAIN} | set(ref['orderedParents'])
-            and tree == ref['tree'] == SCHEDULER_TREE and parents == ref['orderedParents']
             and commit == build['sourceCommit'] == image['source']
             and tree == build['sourceTree'] == image['tree'] and parents[0] == build['sourceParent']
             and build['latestMaintenanceBase'] == ref['maintenance'], 'Agent integrated Git identity differs')

@@ -715,6 +715,23 @@ class MigrationEvidence(unittest.TestCase):
                 self.delta(old, self.commit(files, old))
 
 
+def incremental_fixture(case, tool, previous):
+    # Only in-memory values. The real records and native request IDs stay private.
+    line = tool.AUTOSCALING_LINE
+    bundles = [str(i) * 64 for i in range(5, 9)]
+    deltas = [dict(commit=c, tree=t, parent=p, scope='fixture-' + str(i), bundleSHA256=bundles[i],
+                   testedTree=t if i < 3 else 'e' * 40, executedOnTree=i < 3)
+              for i, (c, t, p) in enumerate(line[1:])]
+    baseline = dict(commit=line[0][0], tree=line[0][1], productTests=198, scope='LOG_CONTENT_ONLY')
+    record = dict(baseline=baseline, deltas=deltas, releaseQualified=False)
+    case.enterContext(patch.object(tool, 'AUTOSCALING_EVIDENCE', tool.agent_digest(record)))
+    case.enterContext(patch.object(tool, 'AUTOSCALING_BUNDLES', bundles))
+    commit, tree, parent = line[-1]
+    return dict(previous, sourceIncrements=record, sourceCommit=commit, sourceParent=parent, sourceTree=tree,
+                sourceBundleSHA256=bundles[-1], latestMaintenanceBase=tool.AGENT_REFS['autoscaling']['maintenance'],
+                tested=[d['scope'] for d in deltas], linuxSchedulerELFSHA256='9' * 64)
+
+
 class SchedulerForward(unittest.TestCase):
     """Bind one retained Scheduler to its real parent without copying the r20 site."""
     ROLE = 'dsga403-scheduler'
@@ -905,6 +922,27 @@ class SchedulerForward(unittest.TestCase):
                      image=registry + '/neon/' + self.ROLE + '@' + manifest, targetELF='usr/bin/kube-scheduler',
                      config='sha256:' + '3' * 64, elfSHA256='sha256:' + '4' * 64)
         return image, registry, code, tree, parents, self.clone(self.RELEASE)
+
+    def test_scheduler_uses_the_same_incremental_source(self):
+        image, registry, _, _, _, original = self.publication()
+        commit, tree, parent = self.seal.AUTOSCALING_LINE[-1]
+        image.update(source=commit, tree=tree)
+        build = incremental_fixture(self, self.seal, dict(linuxAgentELFSHA256='8' * 64))
+        build['linuxSchedulerELFSHA256'] = image['elfSHA256'][7:]
+
+        def verify(parents, data=build):
+            return self.seal.current_scheduler(image, registry, commit, tree, parents, original, build=data)
+
+        self.assertEqual(verify([parent])['sourceParents'], [parent])
+        for parents in ([], [self.seal.AUTOSCALING_LINE[0][0]], [parent, parent]):
+            with self.subTest(parents=parents), self.assertRaises(ValueError):
+                verify(parents)
+        for data in (None, dict(build, sourceIncrements={}), dict(build, sourceParent=commit),
+                     dict(build, linuxSchedulerELFSHA256='9' * 64)):
+            with self.assertRaises(ValueError):
+                verify([parent], data)
+        with self.assertRaises(ValueError):
+            self.seal.current_scheduler(*self.publication(), build=build)
 
     def test_current_scheduler_keeps_full_git_and_oci_lineage(self):
         data = self.publication()
@@ -1117,6 +1155,34 @@ class AgentForward(unittest.TestCase):
 
     def publication(self):
         return self.tool.agent_current(self.identity, self.build, self.image, self.harbor, self.registry)
+
+    def test_incremental_source_and_bundle(self):
+        commit, tree, parent = self.tool.AUTOSCALING_LINE[-1]
+        identity = (commit, tree, [parent])
+        updated = incremental_fixture(self, self.tool, self.build)
+        image = dict(self.image, source=commit, tree=tree)
+
+        def verify(data, source=identity):
+            return self.tool.agent_current(source, data, image, self.harbor, self.registry)
+
+        self.assertEqual(verify(updated)['sourceCommit'], commit)
+        for field, replacement in [('sourceBundleSHA256', '2' * 64), ('sourceIncrements', None),
+                                   ('sourceParent', self.commit), ('tested', ['198']),
+                                   ('linuxSchedulerELFSHA256', self.build['linuxAgentELFSHA256'])]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verify(dict(updated, **{field: replacement}))
+        with self.assertRaises(ValueError):
+            verify(updated, (commit, tree, [parent, self.commit]))
+        stale = self.clone(updated['sourceIncrements'])
+        stale['deltas'][-1]['executedOnTree'] = True
+        with self.assertRaises(ValueError):
+            verify(dict(updated, sourceIncrements=stale))
+        with self.assertRaises(ValueError):
+            self.tool.verify_agent_increment(self.identity, updated)
+        with self.assertRaises(ValueError):
+            self.tool.verify_agent_increment(self.identity, dict(self.build, sourceBundleSHA256=updated['sourceBundleSHA256']))
+        with self.assertRaises(ValueError):
+            self.tool.verify_agent_increment((commit, *self.identity[1:]), self.build)
 
     def test_oci_base_is_not_git_parent(self):
         asset = self.publication()

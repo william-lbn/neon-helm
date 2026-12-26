@@ -109,6 +109,7 @@ const allowedPython = new Set([
   'tools/standard_realtime.py',
   'tools/standard_realtime_test.py',
   'tools/standard_release_profile.py',
+  'tools/standard_sql_publication_test.py',
   'tools/standard_sql_service_test.py',
   'tools/standard_storage_maintenance_test.py',
   'tools/standard_storage_material.py',

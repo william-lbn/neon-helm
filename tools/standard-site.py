@@ -4,7 +4,7 @@ import argparse,base64,copy,decimal,fcntl,hashlib,json,os,pathlib,re,secrets,sub
 import yaml
 from standard_pod_protection import active_host_namespaces, check_pod_protection, pod_protection_namespaces
 from standard_contract import OperationContract,atomic_json,private_state,lock_state,safe_path,verify_images,preflight_image_references,ready_control_policy
-from standard_contract import require_node_port_free,require_sql_node_port_free,sql_certificate_san,validate_sql_service
+from standard_contract import require_external_sql_host,verify_sql_publication,require_node_port_free,require_sql_node_port_free,sql_certificate_san,validate_sql_service
 from standard_console import console_identity,install_console_certificate
 from standard_branch_relay import install_branch_trust,bind_branch
 from standard_branch_issuer import platform as branch_issuer_platform, verify_ready as verify_branch_issuer
@@ -135,7 +135,9 @@ class Site:
    api=control['api']
    if (public['enabled'],public['type'],public.get('nodePort'),api['publicProxyHost'],api['publicProxyPort'],api['pgTLSMode']) != (external,sql['type'],sql.get('nodePort'),sql.get('host',''),sql.get('nodePort',proxy['port']),'verify-full'):
     raise RuntimeError('SQL Service、控制面连接信息、TLS 模式与原站点输入不一致')
-   if external:require_sql_node_port_free(sql['nodePort'],self.kube('get','services','-A')['items'])
+   if external:
+    require_external_sql_host(sql,self.config['namespaces']['workload'],self.config['clusterDomain'],proxy)
+    require_sql_node_port_free(sql['nodePort'],self.kube('get','services','-A')['items'])
   refs=set();storageClasses=set()
   def collect(value):
    if isinstance(value,dict):
@@ -204,7 +206,12 @@ class Site:
   sql=self.config.get('sqlService',{})
   if sql.get('type')=='NodePort':sans.append(sql_certificate_san(sql['host']))
   ext.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName='+','.join(dict.fromkeys(sans))+'\n')
-  self.command('openssl','req','-new','-newkey','rsa:2048','-nodes','-subj','/CN='+host,'-keyout',str(key),'-out',str(csr));self.command('openssl','x509','-req','-in',str(csr),'-CA',str(proxyRoot),'-CAkey',str(proxyKey),'-CAcreateserial','-days','365','-extfile',str(ext),'-out',str(cert));self.secret(core['proxy']['tlsSecret'],{'tls.key':key.read_text(),'tls.crt':cert.read_text(),'ca.crt':proxyRoot.read_text()},type='kubernetes.io/tls');self.secret(control['api']['pgCASecret'],{'ca.crt':proxyRoot.read_text()})
+  self.command('openssl','req','-new','-newkey','rsa:2048','-nodes','-subj','/CN='+host,'-keyout',str(key),'-out',str(csr));self.command('openssl','x509','-req','-in',str(csr),'-CA',str(proxyRoot),'-CAkey',str(proxyKey),'-CAcreateserial','-days','365','-extfile',str(ext),'-out',str(cert))
+  if sql.get('type')=='NodePort':
+   kind=sql_certificate_san(sql['host']).split(':',1)[0]
+   flag='-verify_ip' if kind=='IP' else '-verify_hostname'
+   self.command('openssl','verify','-CAfile',str(proxyRoot),'-purpose','sslserver',flag,sql['host'],str(cert))
+  self.secret(core['proxy']['tlsSecret'],{'tls.key':key.read_text(),'tls.crt':cert.read_text(),'ca.crt':proxyRoot.read_text()},type='kubernetes.io/tls');self.secret(control['api']['pgCASecret'],{'ca.crt':proxyRoot.read_text()})
   if 'consolePublicOrigin' in self.config:
    install_console_certificate(self,console_identity(self.config['consolePublicOrigin'],control['service'],self.config['name']))
   if 'branchServices' in self.config:
@@ -353,6 +360,15 @@ class Site:
     for x in v:collect(x)
    elif isinstance(v,str) and '@sha256:' in v:refs.add(v)
   collect(catalog);self.checkImages(refs);self.secret(self.values['control']['dsga']['runtimeCatalogSecret'],{'catalog.json':json.dumps(catalog,separators=(',',':'))});self.private('catalog-bound.private.json',catalog)
+ def verifySQLPublication(self):
+  # 这里只核部署配置，实际拨号和数据库验收按原流程独立完成。
+  sql=validate_sql_service(self.config['sqlService'],self.values['control']['service'])
+  ns=self.ns['workload'];proxy=self.values['core']['proxy']['service']
+  service=self.get('service',proxy['public']['name'],ns)
+  # 与 charts/neon-control-plane/templates/_helpers.tpl 使用同一命名约定。
+  prefix=self.values['control'].get('fullnameOverride') or self.entries['control']['release']+'-control'
+  deployment=self.get('deployment.apps',prefix[:50].removesuffix('-')+'-api',ns)
+  verify_sql_publication(sql,ns,self.domain,self.entries,proxy,service,deployment)
  def rollout(self,id):
   e=self.entries[id];manifest=self.command(self.helm,'get','manifest',e['release'],'-n',e['namespace'])
   for doc in yaml.safe_load_all(manifest):
@@ -381,6 +397,12 @@ class Site:
   self.phase('discover-and-bind-new-hosts',self.hosts);hosts=json.loads((self.state/'hosts.private.json').read_text());self.values.update(hosts);self.phase('private-owner-socket-directories',self.prepareSockets);self.helmApply('runtime-access');self.helmApply('autoscaler','autoscaler-agent-warmup');self.phase('agent-warmup-ready',lambda:self.rollout('autoscaler'));self.phase('freeze-first-host-cas',self.activateHosts);self.values['autoscaler']=json.loads((self.state/'host-activation-values.private.json').read_text());self.helmApply('autoscaler','autoscaler-host-activation');self.phase('confirm-original-host-cas',self.verifyHosts);self.phase('bind-new-runtime-catalog',self.catalog)
   control=self.values['control'];ready_control_policy(control,self.config);self.helmApply('control');self.phase('control-runtime-ready',lambda:self.rollout('control'))
   if control.get('branchRelayCertificates'):self.phase('branch-relay-issuer-ready',lambda:verify_branch_issuer(self))
+  if self.config.get('sqlService',{}).get('type')=='NodePort':
+   self.checkContract()
+   try:self.verifySQLPublication()
+   except Exception:
+    self.report.update(status='incomplete',sqlPublication='mismatch-or-unavailable');self.save();raise
+   self.report['sqlPublication']='verified-configuration'
   self.report.update(status='installed',oldRuntimeLeaseOrServiceIdentityReused=False,existingPhysicalNodeUIDsObserved=True,businessE2E='NOT_RUN');self.save();print(json.dumps({'status':'installed','receipt':str(self.receipt),'businessE2E':'NOT_RUN'}))
 
 def main():

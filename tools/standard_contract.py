@@ -54,6 +54,54 @@ def validate_sql_service(value, console):
     return value.copy()
 
 
+def require_external_sql_host(sql, namespace, domain, proxy):
+    """拒绝本次安装自身的集群别名，避免以同一张证书为错误地址背书。"""
+    host = sql['host'].lower()
+    for name in ('proxy', proxy['public']['name']):
+        short = name.lower() + '.' + namespace.lower()
+        if host in {name.lower(), short, short + '.svc', short + '.svc.' + domain.lower()}:
+            raise RuntimeError('SQL NodePort 不得公布集群内部的代理服务名')
+
+
+def verify_sql_publication(sql, namespace, domain, releases, proxy, service, deployment):
+    """核对新站点实际生效的外部入口。只处理已声明的 NodePort，保留旧站点的恢复语义。"""
+    if sql.get('type') != 'NodePort':
+        raise RuntimeError('未声明外部 SQL 入口')
+    require_external_sql_host(sql, namespace, domain, proxy)
+    for resource, kind, name in ((service, 'Service', 'core'), (deployment, 'Deployment', 'control')):
+        meta = (resource or {}).get('metadata') or {}
+        if (not meta.get('uid') or meta.get('namespace') != namespace or meta.get('deletionTimestamp')
+                or meta.get('labels', {}).get('app.kubernetes.io/instance') != releases[name]['release']
+                or resource.get('kind') != kind):
+            raise RuntimeError('SQL 入口对象不存在、正在删除或不属于当前发行')
+
+    spec = service['spec']
+    ports = [p for p in spec.get('ports', []) if p.get('name') == 'postgres']
+    if (service['metadata']['name'] != proxy['public']['name'] or spec.get('type') != 'NodePort'
+            or spec.get('selector') != {'app': 'proxy'} or len(ports) != 1
+            or ports[0].get('protocol') != 'TCP' or ports[0].get('targetPort') != 'postgres'
+            or ports[0].get('port') != proxy['port'] or ports[0].get('nodePort') != sql['nodePort']):
+        raise RuntimeError('SQL Service 转发与本次站点输入不一致')
+
+    # 不从环境列表构造整个字典，防止重复变量覆盖，也不记录其他容器配置。
+    spec, status = deployment['spec'], deployment.get('status') or {}
+    count = spec.get('replicas', 1)
+    generation = deployment['metadata'].get('generation')
+    if (type(count) is not int or count <= 0 or type(generation) is not int or generation <= 0
+            or status.get('observedGeneration') != generation
+            or any(status.get(k) != count for k in ('updatedReplicas', 'readyReplicas', 'replicas'))):
+        raise RuntimeError('控制面尚未完成本次 SQL 入口配置的滚动更新')
+    containers = [c for c in spec['template']['spec']['containers'] if c.get('name') == 'api']
+    if len(containers) != 1:
+        raise RuntimeError('控制面 API 容器不唯一')
+    for key, expected in (('NEON_PUBLIC_PROXY_HOST', sql['host']),
+                          ('NEON_PUBLIC_PROXY_PORT', str(sql['nodePort'])),
+                          ('NEON_PG_TLS_MODE', 'verify-full')):
+        items = [v for v in containers[0].get('env', []) if v.get('name') == key]
+        if len(items) != 1 or 'valueFrom' in items[0] or items[0].get('value') != expected:
+            raise RuntimeError('控制面公布的 SQL 地址、端口或 TLS 模式与实际入口不一致')
+
+
 def require_node_port_free(port, services, purpose):
     for service in services:
         spec = service.get('spec', {})

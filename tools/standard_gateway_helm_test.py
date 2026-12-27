@@ -37,6 +37,25 @@ class GatewayInputs(unittest.TestCase):
         self.assertRaises(ValueError, adapter._revision, [dict(row, status='pending-upgrade')], 1)
         self.assertRaises(ValueError, adapter._revision, [row], True)
 
+    def test_rollout_and_rollback_use_separate_write_budget(self):
+        io = object.__new__(adapter.GatewayHelm)
+        io.timeout = 13
+        self.assertEqual(io._duration(True), 13)
+        self.assertEqual(io._options(write=True), io._options())
+        io.write_timeout = 137
+        self.assertEqual(io._duration(False), 13)
+        self.assertEqual(io._duration(True), 137)
+        self.assertEqual(io._options(), ['--no-hooks', '--wait', '--timeout', '13s', '--history-max', '0'])
+        self.assertEqual(io._options(write=True),
+                         ['--no-hooks', '--wait', '--timeout', '137s', '--history-max', '0'])
+
+    def test_unconfirmed_revision_cannot_be_used_as_a_deployed_head(self):
+        row = dict(revision=1, chart=adapter.gw.CHART, status='deployed')
+        previous = dict(row, status='superseded')
+        for status in ('failed', 'pending-upgrade', 'pending-rollback'):
+            self.assertRaises(ValueError, adapter._revision, [previous, dict(row, revision=2, status=status)], 1)
+        self.assertEqual(adapter._revision([previous, dict(row, revision=2)], 1), 2)
+
 
 class GatewayHelmPreviewCI(unittest.TestCase):
     """CI only. Exercise the real preview and evidence path using local response bytes."""

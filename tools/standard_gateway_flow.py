@@ -185,6 +185,12 @@ def _preview(state, io, action, request_id, artifact, chart, binary):
                      revision=before['revision'] + 1, stage=stage, targetRevision=target,
                      bindingSHA256=gw.digest(gw._binding(plan, stage, prepared)),
                      previewSHA256=proof['evidenceSHA256'])
+    # Changes to the independently approved budgets require a new preview
+    # and statement. The original plan, Helm proof and journal format stay fixed.
+    pin = getattr(io, 'rollout_contract_sha256', None)
+    if pin is not None:
+        _require(journal._hex(pin))
+        statement['rolloutContractSHA256'] = pin
     return statement, prepared, rollback, chart, values
 
 

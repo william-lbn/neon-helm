@@ -5,7 +5,7 @@ import re
 import uuid
 
 from standard_business_flavor import validate_flavor
-from standard_compute_profiles import canonical_sha, identity, MIB
+from standard_compute_profiles import canonical_sha, identity, MIB, valid_runner_memory
 from standard_release_profile import require
 
 
@@ -41,11 +41,13 @@ def trial_catalog(template,candidates):
         pg,flavor=item['postgresVersion'],item['id'];validate_flavor(flavor)
         require(bool(flavor) and (pg,flavor) not in existing and (pg,'standard') in existing,'Unavailable or duplicate qualification flavor')
         row=deepcopy(existing[(pg,'standard')]);c=row['creation'];vm=c['vm']
+        row.pop('compute_sizing', None)  # A fixed v6 trial never inherits the public v5 offer.
         cpu,mem,slot=item['cpuMilli'],item['memoryMiB'],item['memorySlotBytes']
-        require(all(type(i) is int for i in (cpu,mem,slot,item['runnerMemoryRequestBytes'],item['runnerMemoryLimitBytes']))
+        require(all(type(i) is int for i in (cpu,mem,slot))
                 and 250<=cpu<=64000 and cpu%250==0 and 0<mem<=2**31-1 and slot>=8*MIB and slot%(8*MIB)==0
                 and (mem*MIB)%slot==0 and 1<=mem*MIB//slot<=512 and
-                item['runnerMemoryLimitBytes']>=item['runnerMemoryRequestBytes']>=mem*MIB+(3<<30),'First-birth bounds or Pod resources invalid')
+                valid_runner_memory(item['runnerMemoryRequestBytes'], item['runnerMemoryLimitBytes'], mem*MIB),
+                'First-birth bounds or Pod resources invalid')
         limits=item['resourceLimits'];budget=item['budget'];targets=item['supplyTargets']
         require(set(limits)==set(vm['resource_limits']) and all(int(i['pages'])==0 for i in limits['huge_pools'])
                 and set(budget)==set(c['budget']) and all(type(i) is int and i>0 for i in budget.values())

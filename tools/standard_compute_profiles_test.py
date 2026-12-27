@@ -68,6 +68,26 @@ class ComputeProfiles(unittest.TestCase):
             self.assertEqual(row['bounds'],{'min_cpu_milli':cpu,'max_cpu_milli':cpu,'min_memory_mib':mem>>20,'max_memory_mib':mem>>20})
             self.assertEqual(bound['creation']['vm']['placement']['allowed_node_names'],['qualified-node'])
             self.assertEqual(row['creation']['vm']['placement'],base['creation']['vm']['placement'])
+    def test_qualified_runner_memory_budget(self):
+        base, plan, facts, flavor = parts(pg=18)
+        runner = plan['vm']['runner_pod_resources']
+        floor = facts['podMemory']
+        runner.update(memory_request_bytes=floor+1, memory_limit_bytes=floor+1)
+        facts.update(podMemory=floor+1, podMemoryLimit=floor+1)
+        row, _ = fixed_row(base, plan, facts, flavor)
+        self.assertEqual(row['creation']['vm']['runner_pod_resources'], runner)
+        # Even matching plan and Pod evidence cannot certify an invalid budget.
+        for request, limit in ((floor, floor+1), (floor+1, floor), (floor-1, floor-1), (1 << 63, 1 << 63)):
+            runner.update(memory_request_bytes=request, memory_limit_bytes=limit)
+            facts.update(podMemory=request, podMemoryLimit=limit)
+            with self.assertRaisesRegex(ValueError, 'Original Runner resources'):
+                fixed_row(base, plan, facts, flavor)
+        for planned, measured in ((floor, floor+1), (float(floor), floor), (floor, float(floor))):
+            runner.update(memory_request_bytes=planned, memory_limit_bytes=planned)
+            facts.update(podMemory=measured, podMemoryLimit=measured)
+            with self.assertRaisesRegex(ValueError, 'Original Runner resources'):
+                fixed_row(base, plan, facts, flavor)
+
     def test_reject_old_budgets_huge_pages_and_privileged_fields(self):
         for key in ('huge','legacy','pod','placement','image','slot','root','small','policy','identity','pg'):
             base,p,f,sku=parts()

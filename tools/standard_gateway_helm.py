@@ -94,7 +94,11 @@ def _chart(files, expected, root):
 class GatewayHelm:
     """Operate on a single locked installation, never an automatic install or uninstall."""
 
-    def __init__(self, site, lock, *, tools, archives, evidence, work, timeout):
+    write_timeout = None
+    rollout_contract_sha256 = None
+
+    def __init__(self, site, lock, *, tools, archives, evidence, work, timeout,
+                 write_timeout=None, rollout_contract_sha256=None):
         self.lock = lock
         self.ns = _name(lock['namespace'])
         self.name = _name(lock['release'])
@@ -108,7 +112,14 @@ class GatewayHelm:
                  and site.report['status'] == 'installed'
                  and site.entries['gateway']['namespace'] == self.ns
                  and site.entries['gateway']['release'] == self.name, 'Wrong site or unlocked gateway')
+        _require((write_timeout is None and rollout_contract_sha256 is None)
+                 or (type(write_timeout) is int and write_timeout > 0
+                     and type(rollout_contract_sha256) is str
+                     and re.fullmatch('[0-9a-f]{64}', rollout_contract_sha256)
+                     and int(rollout_contract_sha256, 16)), 'Unbound gateway write budget')
         self.timeout = timeout
+        self.write_timeout = write_timeout
+        self.rollout_contract_sha256 = rollout_contract_sha256
         self.tools = tools
         self.site = site
         self.archives = archives
@@ -131,7 +142,7 @@ class GatewayHelm:
         command = [str(executable), *args]
         result = subprocess.run(command, input=body if body is not None else b'', env=env, shell=False,
                                 stdout=subprocess.DEVNULL if write else subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, timeout=self.timeout + 30, check=False)
+                                stderr=subprocess.DEVNULL, timeout=self._duration(write) + 30, check=False)
         _require(result.returncode == 0, 'Gateway command unsuccessful. Inspect the original request.')
         if not write:
             _require(0 < len(result.stdout) <= 64 << 20, 'Empty or excessive gateway response')
@@ -198,8 +209,13 @@ class GatewayHelm:
         _require(gw.digest(rows) == gw.digest(self._history()), 'History changed during gateway observation')
         return out
 
-    def _options(self):
-        return ['--no-hooks', '--wait', '--timeout', str(self.timeout) + 's',
+    def _duration(self, write):
+        if write and self.write_timeout is not None:
+            return self.write_timeout
+        return self.timeout
+
+    def _options(self, *, write=False):
+        return ['--no-hooks', '--wait', '--timeout', str(self._duration(write)) + 's',
                 '--history-max', '0']
 
     def _upgrade(self, chart, values, *, preview, expected_revision=None):
@@ -208,7 +224,7 @@ class GatewayHelm:
         ), 'Invalid gateway preview revision')
         data = _wire(values)
         with _chart(chart, gw.chart_digest(chart), self.work) as path:
-            args = ['upgrade', self.name, path, '--reset-values', '-f', '-', *self._options()]
+            args = ['upgrade', self.name, path, '--reset-values', '-f', '-', *self._options(write=not preview)]
             if preview:
                 out = _decode(self._helm(*args, '--dry-run=server', '-o', 'json', body=data))
                 # Helm supplies the next revision and its actual user configuration.
@@ -276,7 +292,7 @@ class GatewayHelm:
 
     def rollback(self, request_id, target_revision):
         self._consume(request_id, 'rollback', None, None, target_revision)
-        self._helm('rollback', self.name, str(target_revision), *self._options(), write=True)
+        self._helm('rollback', self.name, str(target_revision), *self._options(write=True), write=True)
         self.evidence.returned(request_id)
 
     def readback(self, request_id):

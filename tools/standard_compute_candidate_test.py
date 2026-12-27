@@ -41,6 +41,23 @@ class Candidate(unittest.TestCase):
             self.assertEqual(cat['releases'][-1]['bounds']['max_cpu_milli'],4000)
             self.assertFalse(cat['releases'][-1]['default_flavor'])
             self.assertNotIn('qualificationSHA256',cat['releases'][-1])
+    def test_first_birth_runner_memory_budget(self):
+        catalog = json.loads((PROFILE/'runtime-catalog-template.json').read_bytes())
+        manifest = first_shape()
+        item = manifest['candidates'][0]
+        floor = item['runnerMemoryRequestBytes']
+        for request in (floor, floor+1):
+            item.update(runnerMemoryRequestBytes=request, runnerMemoryLimitBytes=request)
+            rows, _ = qualification_catalog(catalog, self.settings, manifest)
+            runner = rows['releases'][-1]['creation']['vm']['runner_pod_resources']
+            self.assertEqual((runner['memory_request_bytes'], runner['memory_limit_bytes']), (request, request))
+            self.assertEqual(rows['releases'][:-1], catalog['releases'])
+        for request, limit in ((floor, floor+1), (floor+1, floor), (floor-1, floor-1),
+                               (1 << 63, 1 << 63), (floor, float(floor))):
+            item.update(runnerMemoryRequestBytes=request, runnerMemoryLimitBytes=limit)
+            with self.assertRaisesRegex(ValueError, 'First-birth bounds or Pod resources invalid'):
+                qualification_catalog(catalog, self.settings, manifest)
+
     def test_isolation_and_budget_rejections(self):
         catalog=json.loads((PROFILE/'runtime-catalog-template.json').read_bytes())
         for name in ('ports','cluster','small','huge','slot','no-reserve','mix'):

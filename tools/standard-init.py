@@ -117,7 +117,8 @@ def generate(settings, output, profile=None, qualification=None):
     public.pop('nodePort', None)
     if public['enabled']:
         public['nodePort'] = sql['nodePort']
-    template = json.loads((profile / config['catalogTemplate']).read_bytes())
+    from standard_compute_sizing import fresh_catalog
+    template = fresh_catalog(profile, config['catalogTemplate'], settings, qualification)
     template = select_profiles(profile, template, settings.get('computeProfiles', []))
     if qualification is not None:
         from standard_compute_candidate import qualification_catalog

@@ -251,7 +251,7 @@ class _Witness:
 
 
 @contextmanager
-def locked(external_root, log, *, lookup=None, inspect_only=False):
+def locked(external_root, log, *, lookup=None, inspect_only=False, verify_existing=None):
     """Open after journal.locked and before the first change to that release.
 
     The optional lookup(request_id, intent_digest, claim_digest) may only read
@@ -270,9 +270,15 @@ def locked(external_root, log, *, lookup=None, inspect_only=False):
     _require(present[0] == present[1] and (present[0] or initial['status'] == 'EMPTY'))
     create = not present[0]
     _require(type(inspect_only) is bool and not (inspect_only and create))
+    if verify_existing is not None:
+        _require(not create and callable(verify_existing))
     with _store(local, name, create) as receipts, _store(external, name, create) as outside:
         _separate(local, external)
         witness = _Witness(log, outside, receipts, nonce=secrets.token_hex(32) if create else None, lookup=lookup)
+        if verify_existing is not None:
+            # Bind a continuation before exposing any writer. These are
+            # decoded snapshots. The callback receives no store handles.
+            verify_existing(*witness._read())
         if inspect_only:
             # Never grant a caller observing a lagging checkpoint a writer.
             cursor, events, rows = witness._read()

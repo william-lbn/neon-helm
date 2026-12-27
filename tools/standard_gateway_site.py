@@ -57,6 +57,64 @@ def _document(path, pin):
     return doc
 
 
+def _rollout_pin(document):
+    # The externally reviewed file uses compact JSON, sorted keys and one LF.
+    _need(type(document) is dict and document.get('schema') == 'standard-gateway-site/v2')
+    pins = {'previousContractSHA256', 'planSHA256', 'planApprovalSHA256',
+            'planHeadSHA256', 'witnessSHA256'}
+    _need(set(document) == pins | {'schema', 'previousContract', 'readTimeoutSeconds', 'writeTimeoutSeconds'}
+          and all(journal._hex(document[k]) for k in pins)
+          and type(document['previousContract']) is str and document['previousContract']
+          and journal._positive(document['readTimeoutSeconds'])
+          and journal._positive(document['writeTimeoutSeconds']))
+    return sha256(journal._wire(document) + b'\n').hexdigest()
+
+
+def _lineage(rollout, lock, cursor, events, rows):
+    """Read an already replayed journal and witness under both original locks."""
+    pin = _rollout_pin(rollout)
+    state = cursor['state']
+    plan = state['plan']
+    _need(plan and journal._wire(plan['original']) == journal._wire(lock)
+          and gw.digest(plan) == rollout['planSHA256'])
+    latest = next((e for e in reversed(events) if e['kind'] == 'plan'), None)
+    _need(latest and gw.digest(latest) == rollout['planHeadSHA256']
+          and latest['body']['approvalSHA256'] == rollout['planApprovalSHA256']
+          and gw.digest(dict(scope=state['scope'], action='plan', previous=latest['previous'],
+                             planSHA256=rollout['planSHA256'])) == rollout['planApprovalSHA256'])
+    checkpoints = [row for row in rows if row['kind'] == 'checkpoint' and row['body'] == latest]
+    _need(len(checkpoints) == 1 and gw.digest(checkpoints[0]) == rollout['witnessSHA256'])
+    # Activation must start at the confirmed plan. Every later intent must
+    # already bind this same successor contract. Never re-sign a v1 request.
+    for event in events[latest['sequence']:]:
+        if event['kind'] == 'intent':
+            statement = dict(event['body'])
+            approval = statement.pop('approvalSHA256')
+            statement.update(scope=state['scope'], previous=event['previous'], rolloutContractSHA256=pin)
+            _need(gw.digest(statement) == approval)
+
+
+def _recovery_reference(cursor, request=None, original=None):
+    """Correlate original-command evidence. Live Helm state cannot replace it."""
+    ref = dict(requestID=cursor['request'], intentSHA256=cursor['intent'],
+               claimSHA256=cursor['claim'], returnedSHA256=cursor['returned'])
+    if request is None:
+        return ref
+    _need(cursor['state']['status'] in ('PENDING', 'CHECK_ORIGINAL')
+          and request['previous'] == cursor['state']['head'] and request['requestID'] == ref['requestID']
+          and journal._hex(ref['intentSHA256']) and journal._hex(ref['claimSHA256']))
+    seen = cursor['observation']
+    observed = seen['body']['status'] if seen else None
+    if original is None:
+        # A process may have stopped after obtaining the original result but
+        # before both full live reads converged. Only repeat those reads.
+        _need(journal._hex(ref['returnedSHA256']) or observed in ('SUCCEEDED', 'FAILED'))
+    else:
+        _need(not ref['returnedSHA256'] and observed in (None, 'UNKNOWN'))
+        witness._observation(ref['requestID'], ref['intentSHA256'], ref['claimSHA256'], None, original)
+    return ref
+
+
 def _contract(doc):
     _need(set(doc) == {'schema', 'site', 'state', 'originalTools', 'receiptSHA256',
                       'lock', 'artifact', 'tools', 'archives', 'witness', 'timeoutSeconds'}
@@ -260,6 +318,27 @@ def _lookup(original, operation, request):
 def coordinate(doc, operation, request, authorization=None, *, original=None):
     """The hash of the entire contract must be verified before calling this."""
     _request(operation, request, authorization)
+    verify = None
+    reference = {}
+    limits = {}
+    if doc.get('schema') == 'standard-gateway-site/v2':
+        rollout = doc
+        pin = _rollout_pin(rollout)
+        _need(operation != 'plan' and request.get('action') != 'plan')
+        if operation == 'authorize':
+            _need(request.get('rolloutContractSHA256') == pin)
+        # Inherit the exact installation, original archive, tools, witness,
+        # approved artifact and release lock. A v2 envelope cannot replace them.
+        doc = _document(_path(rollout['previousContract']), rollout['previousContractSHA256'])
+        limits = dict(timeout=rollout['readTimeoutSeconds'], write_timeout=rollout['writeTimeoutSeconds'],
+                      rollout_contract_sha256=pin)
+
+        def verify(cursor, events, rows):
+            _lineage(rollout, doc['lock'], cursor, events, rows)
+            if operation == 'recover':
+                _recovery_reference(cursor, request, original)
+            elif operation == 'status' and cursor['state']['pending']:
+                reference.update(_recovery_reference(cursor))
     scope = _contract(doc)
     lookup = _lookup(original, operation, request)
     with _installed(doc, initialize=operation == 'plan') as (site, check):
@@ -267,17 +346,22 @@ def coordinate(doc, operation, request, authorization=None, *, original=None):
         if operation != 'plan':
             _need((site.state / ('gateway-' + gw.digest(scope))).is_dir())
         with journal.locked(site.state, scope['clusterUID'], scope['namespace'], scope['release']) as log:
-            with witness.locked(doc['witness'], log, lookup=lookup, inspect_only=operation == 'status') as external:
+            with witness.locked(doc['witness'], log, lookup=lookup, inspect_only=operation == 'status',
+                                verify_existing=verify) as external:
                 if operation in ('status', 'checkpoint'):
                     state = log.state()
                     if operation == 'checkpoint':
                         _need(request['previous'] == state['head'])
                         external.checkpoint(state)
-                    return dict(_status(state), needsCheckpoint=external.needs_checkpoint())
+                    result = dict(_status(state), needsCheckpoint=external.needs_checkpoint())
+                    if reference:
+                        result['recoveryReference'] = reference
+                    return result
                 _need(operation == 'recover' or not external.needs_checkpoint())
                 archives = archive.GatewayArchives(doc['archives'], log, doc['artifact'])
                 io = _SiteHelm(site, doc['lock'], tools=doc['tools'], archives=archives,
-                                      evidence=external, work=site.state, timeout=doc['timeoutSeconds'])
+                               evidence=external, work=site.state,
+                               **(limits or dict(timeout=doc['timeoutSeconds'])))
                 if operation != 'status':
                     _need(io._identity() == {k: doc['lock'][k] for k in ('clusterUID', 'namespaceUID')})
                 check()
@@ -297,6 +381,8 @@ def main():
     args = parser.parse_args()
     try:
         doc = _document(_path(args.contract), args.contract_sha256)
+        if doc.get('schema') == 'standard-gateway-site/v2':
+            _need(_rollout_pin(doc) == args.contract_sha256)
         req = helm._decode(_read(_path(args.request))) if args.request else {}
         _need((args.original is None) == (args.original_sha256 is None))
         original = _document(_path(args.original), args.original_sha256) if args.original is not None else None

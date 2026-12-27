@@ -80,6 +80,78 @@ class InstalledGateway(unittest.TestCase):
 
 
 class SiteGateway(unittest.TestCase):
+    def _rollout(self):
+        scope = dict(clusterUID='cluster', namespace='ns', release='gateway')
+        lock = dict(scope, revision=2)
+        plan = dict(original=lock)
+        approval = gw.digest(dict(scope=scope, action='plan', previous='b'*64, planSHA256=gw.digest(plan)))
+        event = dict(sequence=1, kind='plan', previous='b'*64, body=dict(plan=plan, approvalSHA256=approval))
+        checkpoint = dict(sequence=2, previous='c'*64, kind='checkpoint', body=event)
+        envelope = dict(schema='standard-gateway-site/v2', previousContract='/review/original.json',
+                        previousContractSHA256='a'*64, planSHA256=gw.digest(plan), planApprovalSHA256=approval,
+                        planHeadSHA256=gw.digest(event), witnessSHA256=gw.digest(checkpoint),
+                        readTimeoutSeconds=12, writeTimeoutSeconds=123)
+        return envelope, lock, dict(state=dict(scope=scope, plan=plan)), [event], [checkpoint]
+
+    def test_rollout_contract_has_no_inherited_or_implicit_budget(self):
+        doc, *_ = self._rollout()
+        pin = adapter._rollout_pin(doc)
+        self.assertEqual(pin, adapter.sha256(helm._wire(doc) + b'\n').hexdigest())
+        self.assertNotEqual(pin, adapter._rollout_pin(dict(doc, writeTimeoutSeconds=124)))
+        for field in ('writeTimeoutSeconds', 'readTimeoutSeconds'):
+            self.assertRaises(ValueError, adapter._rollout_pin, {k: v for k, v in doc.items() if k != field})
+            for value in (False, 1.5, '60', 0, -1, None):
+                self.assertRaises(ValueError, adapter._rollout_pin, dict(doc, **{field: value}))
+        self.assertRaises(ValueError, adapter._rollout_pin, dict(doc, witness='/alternate'))
+        self.assertRaises(ValueError, adapter._rollout_pin, dict(doc, previousContractSHA256='0'*64))
+
+    def test_rollout_binds_confirmed_plan_and_external_checkpoint(self):
+        doc, lock, cursor, history, rows = self._rollout()
+        adapter._lineage(doc, lock, cursor, history, rows)
+        for key in ('planHeadSHA256', 'planSHA256', 'planApprovalSHA256', 'witnessSHA256'):
+            self.assertRaises(ValueError, adapter._lineage, dict(doc, **{key: '1'*64}), lock, cursor, history, rows)
+        self.assertRaises(ValueError, adapter._lineage, doc, dict(lock, revision=3), cursor, history, rows)
+        self.assertRaises(ValueError, adapter._lineage, doc, lock, cursor, history, [])
+        self.assertRaises(ValueError, adapter._lineage, doc, lock, cursor, history, rows + rows)
+
+    def test_recorded_intent_cannot_switch_contract_or_budget(self):
+        doc, lock, cursor, history, rows = self._rollout()
+        body = dict(action='labels', requestID='1'*32, previewSHA256='e'*64)
+        review = dict(body, previous=doc['planHeadSHA256'], scope=cursor['state']['scope'])
+        entry = dict(kind='intent', previous=doc['planHeadSHA256'], sequence=2,
+                     body=dict(body, approvalSHA256=gw.digest(review)))
+        self.assertRaises(ValueError, adapter._lineage, doc, lock, cursor, history + [entry], rows)
+        reviewed = dict(review, rolloutContractSHA256=adapter._rollout_pin(doc))
+        bound = dict(entry, body=dict(body, approvalSHA256=gw.digest(reviewed)))
+        adapter._lineage(doc, lock, cursor, history + [bound], rows)
+        for change in (dict(writeTimeoutSeconds=124), dict(readTimeoutSeconds=13),
+                       dict(previousContractSHA256='2'*64)):
+            self.assertRaises(ValueError, adapter._lineage, dict(doc, **change), lock, cursor, history + [bound], rows)
+
+    def test_recovery_requires_claim_and_exact_independent_outcome(self):
+        rid = '4'*32
+        req = dict(requestID=rid, previous='5'*64)
+        cursor = dict(request=rid, intent='6'*64, claim='7'*64, returned=None,
+                      state=dict(status='CHECK_ORIGINAL', head=req['previous']), observation=None)
+        evidence = dict(requestID=rid, intentSHA256=cursor['intent'], claimSHA256=cursor['claim'],
+                        status='SUCCEEDED', evidenceSHA256='8'*64)
+        check = adapter._recovery_reference
+        self.assertRaises(ValueError, check, cursor, req)
+        self.assertRaises(ValueError, check, dict(cursor, claim=None), req, evidence)
+        self.assertRaises(ValueError, check, cursor, dict(req, previous=cursor['intent']), evidence)
+        self.assertRaises(ValueError, check, cursor, dict(req, requestID='a'*32), evidence)
+        for drift in (dict(requestID='f'*32), dict(intentSHA256='2'*64), dict(claimSHA256='e'*64),
+                      dict(evidenceSHA256='0'*64), dict(status='UNKNOWN'), dict(manifest='unused')):
+            self.assertRaises(ValueError, check, cursor, req, dict(evidence, **drift))
+        self.assertEqual(check(cursor, req, evidence), check(cursor))
+        self.assertEqual(check(cursor, req, dict(evidence, status='FAILED')), check(cursor))
+        returned = dict(cursor, returned='9'*64)
+        self.assertEqual(check(returned, req), check(returned))
+        self.assertRaises(ValueError, check, returned, req, evidence)
+        observed = dict(cursor, observation=dict(body=dict(status='SUCCEEDED')))
+        self.assertEqual(check(observed, req), check(observed))
+        self.assertRaises(ValueError, check, observed, req, evidence)
+
     def test_preview_has_no_authority(self):
         request = dict(requestID='f'*32, action='labels')
         adapter._request('preview', request, None)

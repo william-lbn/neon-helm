@@ -1406,6 +1406,10 @@ def pack(args):
     if args.base_sha256 == SCHEDULER_BASE:
         descriptor['schedulerPodProtectionRelease'] = lock['schedulerPodProtectionRelease']
     descriptor['controlInputs'] = inputs
+    if args.compute_sizing_sha256 is not None:
+        from standard_compute_sizing import prepare
+        descriptor['computeSizing'] = prepare(helm, root, base, evidence, args.foundations,
+                                               args.compute_sizing_sha256, release, commit, harbor['tree'], api)
     prepared_recipe = encode(descriptor)
     if args.prepare:
         for name, content in profiles.items():
@@ -1440,6 +1444,11 @@ def pack(args):
     lock_path.write_bytes(source_lock)
     verify_migration_seal(root, prepared_recipe, descriptor)
     verify_control_inputs(root, descriptor, args.control_sdk_sha256)
+    if args.compute_sizing_sha256 is not None:
+        from standard_compute_sizing import fresh_catalog, canonical_sha
+        projected = fresh_catalog(root / 'profiles/standard-site', 'runtime-catalog-template.json', {}, None)
+        require(canonical_sha(projected) == descriptor['computeSizing']['catalogSHA256'],
+                'Reopened compute sizing differs')
     verify_gateway_seal(root, descriptor)
     if args.base_sha256 == SCHEDULER_BASE:
         verify_scheduler_seal(root, descriptor['schedulerPodProtectionRelease'], descriptor)
@@ -1465,6 +1474,11 @@ def pack(args):
     reopened = base.unpack(archive, args.out / 'verify')
     verify_migration_seal(reopened, prepared_recipe, descriptor)
     verify_control_inputs(reopened, descriptor, args.control_sdk_sha256)
+    if args.compute_sizing_sha256 is not None:
+        from standard_compute_sizing import fresh_catalog, canonical_sha
+        projected = fresh_catalog(reopened / 'profiles/standard-site', 'runtime-catalog-template.json', {}, None)
+        require(canonical_sha(projected) == descriptor['computeSizing']['catalogSHA256'],
+                'Reopened compute sizing differs')
     verify_gateway_seal(reopened, descriptor)
     if args.base_sha256 == SCHEDULER_BASE:
         verify_scheduler_seal(reopened, descriptor['schedulerPodProtectionRelease'], descriptor)
@@ -1492,6 +1506,7 @@ if __name__ == '__main__':
     for field in ('base', 'control', 'api', 'branch', 'foundations', 'out'):
         cli.add_argument('--' + field, type=Path, required=True)
     cli.add_argument('--control-sdk-sha256', help='Approved receipt for the final API and Worker image')
+    cli.add_argument('--compute-sizing-sha256', help='Independent approval of the reviewed ordinary compute matrix')
     cli.add_argument('--web-control', type=Path, help='Repository containing the original Web build commit')
     cli.add_argument('--pilot', type=Path)
     cli.add_argument('--autoscaling', type=Path)

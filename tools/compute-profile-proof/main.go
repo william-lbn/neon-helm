@@ -16,6 +16,7 @@ import (
 	"github.com/neondatabase/autoscaling/pkg/dsga/journal"
 	"github.com/neondatabase/autoscaling/pkg/dsga/vmguard"
 	core "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	typed "k8s.io/client-go/kubernetes/typed/core/v1"
 )
@@ -49,6 +50,16 @@ type proof struct {
 	Qualification core.ConfigMap
 	CPU           runnercpu.Observation
 	Nonce         string
+}
+
+// Compare quantities before accepting their byte counts. Value alone rounds
+// fractional bytes and can overflow for quantities outside the int64 range.
+func runnerMemory(r core.ResourceRequirements) (int64, int64, bool) {
+	request, limit := r.Requests.Memory(), r.Limits.Memory()
+	mem, capBytes := request.Value(), limit.Value()
+	ok := mem > 0 && mem == capBytes && request.Cmp(*limit) == 0 &&
+		request.Cmp(*resource.NewQuantity(mem, resource.DecimalSI)) == 0
+	return mem, capBytes, ok
 }
 
 func verified(p *proof) (map[string]any, error) {
@@ -155,8 +166,8 @@ func verified(p *proof) (map[string]any, error) {
 		}
 		req, e1 := vmv1.ExactRuntimeMillicores(*c.Resources.Requests.Cpu())
 		lim, e2 := vmv1.ExactRuntimeMillicores(*c.Resources.Limits.Cpu())
-		mem, memLimit := c.Resources.Requests.Memory().Value(), c.Resources.Limits.Memory().Value()
-		if e1 != nil || e2 != nil || req != cpu || lim != cpu || c.Image != *vm.Spec.RunnerImage || mem <= 0 || memLimit < mem {
+		mem, memLimit, memoryOK := runnerMemory(c.Resources)
+		if e1 != nil || e2 != nil || req != cpu || lim != cpu || c.Image != *vm.Spec.RunnerImage || !memoryOK {
 			return nil, fmt.Errorf("original Runner resource request differs")
 		}
 		return map[string]any{"cpu": cpu, "memory": uint64(initial.VMMemoryBytes), "slot": sz, "limits": initial.PGAggregate.Bootstrap.Limits, "podMemory": mem, "podMemoryLimit": memLimit, "podFloor": uint64(floor), "guest": vm.Spec.Guest.RootDisk.Image, "runner": c.Image, "kernel": *vm.Spec.Guest.KernelImage, "compute": b.ComputeInstanceID, "incarnation": b.Incarnation, "namespace": vm.Namespace, "initialBuffers": uint64(initial.Shared.Observed.LowBuffers), "maxBuffers": uint64(initial.Shared.Observed.MaximumBuffers), "qualificationSHA256": initial.Qualification.SHA256}, nil

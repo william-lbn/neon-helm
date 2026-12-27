@@ -9,11 +9,18 @@ import subprocess
 import tempfile
 
 from standard_b3_release import bind_wiring
+from standard_cache_capacity import MAX_BYTES
 from standard_release_profile import PLACEHOLDER, document, encode, pinned, require
 
 POOL = 'qualified-compute-profiles.json'
 ROLES = {'plan', 'vm', 'pod', 'node', 'birth', 'qualification', 'cpu'}
 MIB = 1 << 20
+
+
+def valid_runner_memory(request, limit, guest):
+    """Match the control plane's signed byte budget for a fixed guest."""
+    return (type(request) is int and type(limit) is int and
+            guest + (3 << 30) <= request == limit <= MAX_BYTES)
 
 
 def identity(row):
@@ -44,6 +51,7 @@ def fixed_row(base, plan, fact, flavor):
     src = json.loads(encode(plan).decode().replace(registry, PLACEHOLDER))
     local_vm = src['vm']
     expected = deepcopy(base)
+    expected.pop('compute_sizing', None)  # Fixed release, separate from its ordinary base.
     expected['default_flavor'] = False
     expected['bounds'] = {'min_cpu_milli':cpu,'max_cpu_milli':cpu,'min_memory_mib':memory//MIB,'max_memory_mib':memory//MIB}
     target = expected['creation']
@@ -58,8 +66,10 @@ def fixed_row(base, plan, fact, flavor):
             'Original ordinary-page VM6, Runner, kernel or root limits differ')
     resources = {'cpu_request_milli':cpu,'cpu_limit_milli':cpu,'memory_request_bytes':fact['podMemory'],
                  'memory_limit_bytes':fact['podMemoryLimit']}
-    require(vm['runner_pod_resources'] == resources and resources['memory_limit_bytes'] >= resources['memory_request_bytes'] >= memory+(3<<30),
-            'Original Runner resources do not cover the guest and overhead')
+    require(vm['runner_pod_resources'] == resources and
+            all(valid_runner_memory(r['memory_request_bytes'], r['memory_limit_bytes'], memory)
+                for r in (resources, vm['runner_pod_resources'])),
+            'Original Runner resources must match and cover the guest and overhead')
     for field in ('protocol_version','runtime_contract_version','runner_pod_resources','resource_limits'):
         tvm[field] = deepcopy(local_vm[field])
     supply = local_vm['generic_guest']['supply']

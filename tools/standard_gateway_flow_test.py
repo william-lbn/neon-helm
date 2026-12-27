@@ -135,6 +135,30 @@ class GatewayFlow(unittest.TestCase):
             self.submit(proposal)
         return dict(artifact=self.artifact, chart=self.chart)
 
+    def test_rollout_requires_new_preview_statement_and_retains_original_recovery(self):
+        old, _ = self.prepare()
+        self.io.rollout_contract_sha256 = '1'*64
+        self.assertRaises(ValueError, self.submit, old)
+        self.assertFalse(self.io.sent)
+        current, _ = flow.prepare_step(self.log, self.io, request_id='a'*32, action='labels')
+        self.assertEqual(current, dict(old, requestID='a'*32, rolloutContractSHA256='1'*64))
+        self.io.rollout_contract_sha256 = '2'*64
+        self.assertRaises(ValueError, self.submit, current)
+        self.assertEqual(self.log.state(), self.initial)
+        self.io.rollout_contract_sha256 = '1'*64
+        self.io.disconnect = True
+        self.assertRaises(ValueError, self.submit, current)
+        sent = list(self.io.sent)
+        self.assertEqual(len(sent), 1)
+        self.io.outcome = 'SUCCEEDED'
+        recovered = self.recover()
+        self.assertEqual(recovered['confirmed']['stage'], 1)
+        self.assertEqual(self.io.after_readback, 2)
+        self.assertEqual(self.io.sent, sent)
+        reverse, _ = self.prepare('rollback')
+        self.assertEqual(reverse['rolloutContractSHA256'], '1'*64)
+        self.assertEqual(reverse['targetRevision'], self.initial['confirmed']['revision'])
+
     def test_one_operation_per_approval_and_exact_reverse_order(self):
         self.assertFalse(self.io.sent)
         inputs = self.select()

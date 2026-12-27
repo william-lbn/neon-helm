@@ -2,10 +2,11 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+import re
 import unittest
 
 from standard_cache_capacity import GRANULE
-from standard_compute_ordinary import ordinary_row, _placement
+from standard_compute_ordinary import ordinary_row, _placement, _chart_inputs
 from standard_compute_sizing import QUANTUM
 
 
@@ -126,3 +127,50 @@ class OrdinaryTrial(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not a new qualification'):
             ordinary_row(prior, offer, offer['bounds'])
         self.assertEqual(prior, before)
+
+    def test_names_follow_the_pilot_chart(self):
+        schema = Path(__file__).resolve().parents[1] / 'charts/neon-compute-pilot/values.schema.json'
+        fields = json.loads(schema.read_bytes())['properties']
+        rules = {k: fields[k] for k in ('apiSecret', 'credentialsSecret', 'serviceAccount')}
+        rules['namespace'] = fields['contract']['properties']['namespace']
+        image = 'registry.invalid:5000/pilot@sha256:' + 'a'*64
+        valid = ('a', '9', '0123', 'on', 'true', 'null', 'a--b', 'a' + '-'*61 + '9')
+        invalid = ('', 'a'*64, 'a'*253, 'a.b', 'a..b', '-a', 'a-', 'a_b', 'A', 'a\n', 3, True, None)
+        for field, rule in rules.items():
+            self.assertEqual((rule['type'], rule['maxLength']), ('string', 63))
+            for label in valid + invalid:
+                allowed = type(label) is str and len(label) <= rule['maxLength'] and bool(re.fullmatch(rule['pattern'], label))
+                self.assertEqual(allowed, label in valid)
+                current = dict(namespace='work', apiSecret='api', serviceAccount='runner', publicCatalog=dict(name='catalog'))
+                cred = dict(name='private', uid='original')
+                if field == 'credentialsSecret':
+                    cred['name'] = label
+                else:
+                    current[field] = label
+                if allowed:
+                    _chart_inputs(current, cred, image)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'DNS label'):
+                        _chart_inputs(current, cred, image)
+
+    def test_private_credential_and_pilot_image(self):
+        current = dict(namespace='work', apiSecret='api', serviceAccount='runner', publicCatalog=dict(name='catalog'))
+        image = 'registry.invalid:5000/pilot@sha256:' + 'a'*64
+        for name, uid in (('api', 'original'), ('catalog', 'original'), ('private', ''), ('private', 1)):
+            with self.assertRaisesRegex(ValueError, 'Dedicated credential'):
+                _chart_inputs(current, dict(name=name, uid=uid), image)
+        cred = dict(name='private', uid='original')
+        _chart_inputs(current, cred, image)
+        for invalid in ('pilot:latest', image[:-1], image.upper(), image + '\n', None):
+            with self.assertRaisesRegex(ValueError, 'digest-pinned image'):
+                _chart_inputs(current, cred, invalid)
+
+    def test_job_quotes_dns_labels(self):
+        path = Path(__file__).resolve().parents[1] / 'charts/neon-compute-pilot/templates/job.yaml'
+        actions = re.findall(r'{{\s*([^{}]+?)\s*}}', path.read_text(encoding='utf-8'))
+        for field, count in (('.Release.Namespace', 2), ('.Values.apiSecret', 2),
+                             ('.Values.serviceAccount', 1), ('.Values.credentialsSecret', 1)):
+            uses = [a for a in actions if field in a and not a.startswith('- if ')]
+            self.assertEqual(len(uses), count)
+            for action in uses:
+                self.assertTrue(action.endswith(field + ' | quote'))

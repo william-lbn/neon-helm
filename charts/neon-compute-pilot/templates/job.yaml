@@ -6,7 +6,7 @@
 {{- $name := printf "neon-pilot-%s-%s" (trimPrefix "pilot-" $p.requestKey) (trunc 12 $command) -}}
 apiVersion: v1
 kind: ConfigMap
-metadata: {name: {{ $name }}, namespace: {{ .Release.Namespace }}}
+metadata: {name: {{ $name }}, namespace: {{ .Release.Namespace | quote }}}
 immutable: true
 binaryData:
   contract.json: {{ $p | toJson | b64enc | quote }}
@@ -14,7 +14,7 @@ binaryData:
 ---
 apiVersion: batch/v1
 kind: Job
-metadata: {name: {{ $name }}, namespace: {{ .Release.Namespace }}}
+metadata: {name: {{ $name }}, namespace: {{ .Release.Namespace | quote }}}
 spec:
   backoffLimit: 0
   activeDeadlineSeconds: 120
@@ -22,7 +22,7 @@ spec:
     metadata:
       labels: {app.kubernetes.io/name: neon-compute-pilot}
     spec:
-      serviceAccountName: {{ required "Original API ServiceAccount required" .Values.serviceAccount }}
+      serviceAccountName: {{ required "Original API ServiceAccount required" .Values.serviceAccount | quote }}
       restartPolicy: Never
       securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
       containers:
@@ -38,7 +38,7 @@ spec:
             - {name: NEON_DSGA_CREATE_ENABLED, value: "true"}
             - {name: NEON_V2_IDEMPOTENCY_KEY_FILE, value: "/run/neon-compute-pilot/idempotency-key"}
             - name: NEON_V2_DATABASE_URL
-              valueFrom: {secretKeyRef: {name: {{ required "Actual API Secret required" .Values.apiSecret }}, key: database-url}}
+              valueFrom: {secretKeyRef: {name: {{ required "Actual API Secret required" .Values.apiSecret | quote }}, key: database-url}}
           volumeMounts:
             - {name: private, mountPath: /run/neon-compute-pilot, readOnly: true}
       volumes:
@@ -49,8 +49,8 @@ spec:
               - configMap:
                   name: {{ $name }}
               - secret:
-                  name: {{ .Values.apiSecret }}
+                  name: {{ .Values.apiSecret | quote }}
                   items: [{key: idempotency-key, path: idempotency-key}]
               - secret:
-                  name: {{ required "Original private trial credential Secret required" .Values.credentialsSecret }}
+                  name: {{ required "Original private trial credential Secret required" .Values.credentialsSecret | quote }}
                   items: [{key: owner-token, path: owner-token}, {key: database-password, path: database-password}]

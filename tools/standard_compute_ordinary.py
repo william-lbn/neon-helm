@@ -143,6 +143,19 @@ def verify_carrier(lock, request, material):
             'Pilot command or API source does not match the reviewed release')
 
 
+def _chart_inputs(current, credential, image):
+    """Match the pilot chart before looking up the private credential."""
+    _keys(credential, 'name uid')
+    for name in (credential['name'], current['apiSecret'], current['serviceAccount'], current['namespace']):
+        require(type(name) is str and len(name) <= 63 and re.fullmatch(r'[a-z0-9](?:[-a-z0-9]*[a-z0-9])?', name),
+                'Compute pilot chart requires a DNS label of at most 63 characters')
+    require(type(credential['uid']) is str and credential['uid'] and
+            credential['name'] not in (current['apiSecret'], current['publicCatalog']['name']),
+            'Dedicated credential required')
+    require(type(image) is str and re.fullmatch(r'[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}', image),
+            'Compute pilot chart requires a digest-pinned image')
+
+
 def values(current, raw, request, now):
     """The caller must independently pin the request, release and publication receipt."""
     _keys(request, 'apiVersion site candidate selection nodes pilotImage pilotMaterialSHA256 sourceLockSHA256 '
@@ -152,12 +165,10 @@ def values(current, raw, request, now):
             pinned(request['sourceLockSHA256']) and pinned(request['pilotMaterialSHA256']) and
             sha256(raw).hexdigest() == current['publicCatalog']['sha256'], 'Approved public site differs')
     cred = request['credentialSecret']
-    _keys(cred, 'name uid')
-    require(re.fullmatch(r'[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?', cred['name']) and cred['uid'] and
-            cred['name'] not in (current['apiSecret'], current['publicCatalog']['name'])
-            and re.fullmatch('pilot-[0-9a-f]{32}', request['requestKey']) and
+    _chart_inputs(current, cred, request['pilotImage'])
+    require(re.fullmatch('pilot-[0-9a-f]{32}', request['requestKey']) and
             type(request['expiresUnix']) is int and now < request['expiresUnix'] <= now + 86400,
-            'Dedicated credential and bounded request window required')
+            'Bounded request window required')
     require(all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,100}', request[k]) for k in ('actor', 'ownerKeyID', 'organization'))
             and re.fullmatch(r'[A-Za-z][A-Za-z0-9 _.-]{0,63}', request['projectName'])
             and request['projectName'] == request['projectName'].strip(), 'Invalid qualification owner or name')

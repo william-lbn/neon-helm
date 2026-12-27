@@ -146,12 +146,17 @@ def lock_state(path, readonly=False):
     flags = os.O_RDONLY if readonly else os.O_RDWR | os.O_CREAT
     fd = os.open(safe_path(path / 'lock'), flags | os.O_NOFOLLOW, 0o600)
     file = os.fdopen(fd, 'r' if readonly else 'r+')
-    info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+    # The caller owns only a successfully acquired lock. A contended
+    # non-blocking flock keeps the local frame alive in its traceback.
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise RuntimeError('状态锁必须是当前用户独占的普通文件')
+        fcntl.flock(fd, (fcntl.LOCK_SH if readonly else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        return file
+    except BaseException:
         file.close()
-        raise RuntimeError('状态锁必须是当前用户独占的普通文件')
-    fcntl.flock(fd, (fcntl.LOCK_SH if readonly else fcntl.LOCK_EX) | fcntl.LOCK_NB)
-    return file
+        raise
 
 
 def atomic_json(path, value):

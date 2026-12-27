@@ -21,6 +21,8 @@ const allowedPython = new Set([
   'tools/standard_partial.py',
   'tools/standard_partial_test.py',
   'tools/standard_agent_sites_test.py',
+  'tools/standard_control_sdk.py',
+  'tools/standard_control_sdk_test.py',
   'tools/standard_contract_test.py',
   'tools/standard-init.py',
   'tools/standard-doctor.py',

@@ -671,21 +671,31 @@ def agent_carrier(base, repo, origins, registry, head):
     return {'originsSHA256': list(AGENT_PINS), 'layers': AGENT_CHAIN}
 
 
-# Native r10 logs cover only the original integrated tree. The four private
-# increments retain their own tested trees, including the last reuse decision.
+# r10 covers only the original tree. The fourth of nine increments retains
+# the kernel checks from a different tree with four identical source files.
 AUTOSCALING_LINE = [
     ('cbd664ac3924375ebbf4307f5be16caea843f397', '9ca69368b9d491c29622a33e81aa026c1c1b850c', None),
     ('6fcec55a9252496539cf0a99bad548fcff4100f1', 'f98fb3ffe80aaeb5ecb6c55c10f9adba2a732a3e', 'cbd664ac3924375ebbf4307f5be16caea843f397'),
     ('a7b4b9505b72a9107b84744aaa1b52b7aadff8ca', '9c1fad2154c9cc7ab8775568d47ad42948c17b02', '6fcec55a9252496539cf0a99bad548fcff4100f1'),
     ('b2d691da562d657e7db8a5f491148f2ce03fd4d8', '5d5ba866c088a9892b18b785ed270185624481f7', 'a7b4b9505b72a9107b84744aaa1b52b7aadff8ca'),
     ('e5840738cdcd5ab233659475c5a2995514d8588d', '6e4310cb228723373de1acc9f81b0b3eee2701e2', 'b2d691da562d657e7db8a5f491148f2ce03fd4d8'),
+    ('a0a3339ffdf399916b6e4daa8736a293aac76635', 'f3a6bcd2a98652292718631039e8e5c13d563945', 'e5840738cdcd5ab233659475c5a2995514d8588d'),
+    ('c2d44196ecf8f58405dc3a12719b7481c4f4a616', '511a32851992b8e3eb05ce5c72e8518c635673d7', 'a0a3339ffdf399916b6e4daa8736a293aac76635'),
+    ('f0b44b14485a00b77c20d440b42ec919e69a4d54', 'ef140434e72a0dd491768f9eecd1e0b3c257ccfc', 'c2d44196ecf8f58405dc3a12719b7481c4f4a616'),
+    ('57658fb52f7e2ee1e813fd62e7afd802cac023f1', '1251ebbf857e111fafea01bf5d5087eb6f214fec', 'f0b44b14485a00b77c20d440b42ec919e69a4d54'),
+    ('2a9608ba0a04f3016a1f23e9021781b3ff6678ce', '3ecae1ccf37868dec42a8b92c3476d09568227e0', '57658fb52f7e2ee1e813fd62e7afd802cac023f1'),
 ]
-AUTOSCALING_EVIDENCE = 'e45f796daad1a874255fc3e3107ca53affcf827ced329037a2bd2268973d123e'
+AUTOSCALING_EVIDENCE = 'd86e056d91033515b126b9f80334c4155c6ac357a726e2c04efb2fae2c44a71a'
 AUTOSCALING_BUNDLES = [
     'bd0dd60cebd2074f9499bc0bfaa3df85b4274588f178444a300a698fc937ca4b',
     'f4cdad17e4fc30121df3c1ab81137272c3854234055ecb06889e71dcb49e76a0',
     '067865ded4a248301dfb5b5bd479b11f153d082812cac11e52c8638aff62aacc',
     'e7c76f4d3aefb60d3531797c171786e749382bcf77355a60b3b2eab823729163',
+    'b04e81fff75aab14b2d9c24d0476ed63bc1429577eb8973a5dfb1d8720722766',
+    '104adb4ae87919ba61e784bc47e906721abf69d59bdafdc05dae14136acae1c0',
+    '8dec4171304934fc58d93da59bb6d887b39e753172fc6376eeeeb6f2329ecb94',
+    '960beee9324e33d90c5cc2c6cd82fe4fcf4f3f2373c71d28e38a57d0bb6b84ed',
+    '0cffb4a19792b3cd0d190e96e681b7eea0673859ecb3d3de33603f9ed918641a',
 ]
 
 
@@ -727,6 +737,8 @@ def verify_agent_increment(identity, build):
     require(records['baseline'] == baseline and records['releaseQualified'] is False
             and [(d['commit'], d['tree'], d['parent']) for d in changes] == AUTOSCALING_LINE[1:]
             and [d['bundleSHA256'] for d in changes] == AUTOSCALING_BUNDLES
+            and all(d['executedOnTree'] is (i != 3) and pinned(d['testedTree'], 40)
+                    and (d['testedTree'] == d['tree']) == (i != 3) for i, d in enumerate(changes))
             and changes[-1]['bundleSHA256'] == build.get('sourceBundleSHA256')
             and build.get('tested') == [d['scope'] for d in changes],
             'Autoscaling source bundles or test scopes differ')
@@ -901,6 +913,434 @@ def foundation_profiles(args, helper, root, evidence, lock, control, values):
     return {VALUES: values, GATEWAY_VALUES: gateway, AUTOSCALER_VALUES: autoscaler, PROVENANCE: provenance}
 
 
+# 只认可已审阅的构建配方和忽略规则。固定的是文件对象，不限定提交、站点或仓库地址。
+# 配方改变时须重新审查所有 COPY、跨阶段输入及测试目录边界。
+_WEB_RECIPE = {
+    'Dockerfile.web': 'cb0b41b551aff2222c6151bb791a952d2c636a11',
+    '.dockerignore': '3100f2eb9d066ab3eee8d736aa3c4e3dcdfbe6db',
+    'tools/build-args.mjs': '31f1995488d7f25e896cf1fc99199a79beccd450',
+}
+_WEB_SERVICE_LOCK = 'containers/services.lock.json'
+_WEB_NGINX = 'charts/neon-control-plane/files/nginx.conf'
+_WEB_RETAIN = (*_WEB_RECIPE, 'containers/builders.lock.json', '.github/workflows/ci.yml',
+               '.github/workflows/dsga-control-artifacts.yml', _WEB_NGINX, _WEB_SERVICE_LOCK)
+_WEB_IGNORE = 'Dockerfile.web.dockerignore'
+_WEB_COPY = ('web/package.json', 'web/package-lock.json', 'web/index.html', 'web/tsconfig.json',
+             'web/vite.config.ts', 'web/src/', 'web/public/', 'web/scripts/', _WEB_NGINX)
+
+
+def _web_listing(raw):
+    # 原始 ls-tree -rz 保留路径、类型及文件模式，不能把路径中的换行当成新的记录。
+    require(type(raw) is bytes and raw.endswith(b'\0'), 'Incomplete Web Git listing')
+    entries = {}
+    for row in raw[:-1].split(b'\0'):
+        meta, sep, name = row.partition(b'\t')
+        path = name.decode('utf-8')
+        require(sep and path not in entries and (path.startswith('web/') or path in _WEB_RETAIN)
+                and all(part not in ('', '.', '..', '.git') for part in path.split('/'))
+                and '\\' not in path and path.isprintable()
+                and re.fullmatch(rb'100(?:644|755) blob [0-9a-f]{40}', meta) and meta[-40:] != b'0' * 40,
+                'Unexpected Web Git entry or ignore override')
+        entries[path] = meta.decode('ascii')
+    require(all(entries.get(p) == '100644 blob ' + oid for p, oid in _WEB_RECIPE.items())
+            and all(entries.get(p, '').startswith('100644 blob ') for p in _WEB_RETAIN),
+            'Unreviewed Web recipe or missing retained input')
+    return entries
+
+
+def _retained_web_bytes(before, after, release, values):
+    # 比对完整 Web 目录。即使当前配方没有复制，也不放过测试目录外的未知改动。
+    old, new = _web_listing(before), _web_listing(after)
+    changed = sorted(p for p in old.keys() | new.keys() if old.get(p) != new.get(p))
+    for p in changed:
+        require(p.startswith(('web/e2e/', 'web/tests/'))
+                and all(t[p].startswith('100644 blob ') for t in (old, new) if p in t),
+                'Changed retained Web or service input')
+
+    def context(tree):
+        files = {}
+        for source in _WEB_COPY:
+            group = {p: entry for p, entry in tree.items()
+                     if (p.startswith(source) if source.endswith('/') else p == source)}
+            require(group, 'Missing Web COPY source')
+            files.update(group)
+        return files
+
+    copied = context(old)
+    require(copied == context(new) and not set(changed).intersection(copied), 'Web build context changed')
+    # 原镜像的构建提交可独立于控制面合并提交。沿用原发布锁，禁止把来源改签为候选提交。
+    source = release['source']['workloadCommits']['web']
+    image = release['workloadImages']['web']
+    require(type(source) is str and re.fullmatch('[0-9a-f]{40}', source) and int(source, 16)
+            and type(image) is str and image == values['web']['image']['reference']
+            and published_reference(image, 'registry.invalid', 'dsga403-control-web') == image,
+            'Retained Web image or source differs')
+
+    def fingerprint(v):
+        data = json.dumps(v, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n'
+        return sha256(data.encode()).hexdigest()
+
+    return dict(webSource=source, webImage=image, webInputSHA256=fingerprint(copied), webInputCount=len(copied),
+                webRecipeSHA256=fingerprint({k: old[k] for k in _WEB_RETAIN}),
+                webTestChanges=len(changed), serviceLock=old[_WEB_SERVICE_LOCK].split()[-1])
+
+
+# 只读取父包已有、由原始 SHA256 锁定的同一组发布材料。后继包复开再验一次。
+_WEB_RECORDS = ('control/integration.json', 'web/build.json', 'web/harbor.json',
+                'web/tests.json', 'web/manifest.json')
+
+
+def _web_publication(web, docs, pins):
+    from standard_release_profile import pinned
+    joined, build, harbor, tests, manifest = (docs[key] for key in _WEB_RECORDS)
+    src, tree = web['webSource'], web['webTree']
+    require(pinned(src, 40) and pinned(tree, 40)
+            and joined['componentTreesMatchTestedSources'] is True
+            and joined['webSource'] == build['commit'] == tests['source'] == harbor['source'] == src
+            and joined['webTree'] == build['webTree'] == tests['webTree'] == harbor['webTree'] == tree
+            and harbor['status'] == 'PUBLISHED_VERIFIED' and tests['status'] == 'PASS'
+            and type(tests['tests']) is int and type(harbor['tests']) is int
+            and tests['tests'] == harbor['tests'] > 0, 'Web publication is not the retained source')
+    _web_manifest(web, build['web'], harbor['web'], manifest, pins)
+
+
+def _web_manifest(web, built, row, manifest, pins):
+    src = web['webSource']
+    digest = 'sha256:' + pins['web/manifest.json']
+    require(manifest['schemaVersion'] == 2 and manifest['layers']
+            and row['config'] == manifest['config']['digest'] == built['config_id']
+            and row['source_commit'] == src and row['digest'] == digest
+            and row['staging_and_harbor_identical'] is True
+            and row['blobs_verified'] == len({d['digest'] for d in [manifest['config'], *manifest['layers']]})
+            and row['reference'].endswith('@' + digest)
+            and published_reference(row['reference'], row['reference'].split('/', 1)[0],
+                                    'dsga403-control-web') == web['webImage'], 'Web manifest or registry receipt differs')
+
+
+# 一体化初始化版本把 Web 与 API 放在同一批构建和发布回执中。
+_INIT_WEB_RECORDS = ('carriers/summary.json', 'control/build.json', 'control/harbor.json', 'web/manifest.json')
+_INIT_WEB_RECIPE = 'docs/standard/releases/init-control.json'
+
+
+def _init_web_publication(web, recipe, record, docs, pins):
+    from standard_release_profile import pinned
+    carriers, build, harbor, manifest = (docs[k] for k in _INIT_WEB_RECORDS)
+    source = build['source']
+    commit = web['webSource']
+    require(recipe['apiVersion'] == 'neon-init-control-release-source/v1'
+            and record['apiVersion'] == 'neon-init-control-release/v1'
+            and record['sourceRecipeSHA256'] == sha256(encode(recipe)).hexdigest()
+            and recipe['materialSHA256'] == pins['carriers/summary.json']
+            and recipe['apiWebHarborSHA256'] == pins['control/harbor.json']
+            and all(record['evidenceSHA256'].get(k) == v for k, v in pins.items())
+            and carriers['status'] == 'VERIFIED_SIX_NATIVE_INIT_CARRIERS' and len(carriers['carriers']) == 6,
+            'Init Web evidence or receipt linkage differs')
+    require(pinned(commit, 40) and pinned(web['webTree'], 40) and build['status'] == 'BUILT_VERIFIED'
+            and harbor['status'] == 'PUBLISHED_VERIFIED'
+            and commit == recipe['control'] == record['control']['controlPlaneCommit']
+            == record['control']['workloadCommits']['web'] == source['commit'] == build['commit'] == harbor['commit']
+            and web['webImage'] == record['workloadImages']['web'] and source['web_tree'] == web['webTree']
+            and source['tree'] == web['webSourceTree'] == record['control']['controlPlaneTree'] == harbor['tree']
+            and source['control_chart_tree'] == record['control']['auditedControlChartTree'] == harbor['chart_tree']
+            and pins['control/build.json'] == harbor['build_sha256'], 'Original init Web build differs')
+    _web_manifest(web, build['images']['web'], harbor['images']['web'], manifest, pins)
+
+
+def _retained_web_evidence(root, release, web):
+    # 旧站点可由多代控制面继承。按已签收的镜像摘要选择唯一一组，不能跨目录拼接。
+    sums = release['evidenceSHA256']
+    tail = 'web/manifest.json'
+    paths = [path[:-len(tail)] for path, checksum in sums.items()
+             if re.fullmatch(r'docs/standard/evidence/(?:control|init)-[0-9a-f]{12}/web/manifest\.json', path)
+             and web['webImage'].endswith('@sha256:' + checksum)]
+    require(len(paths) == 1, 'Missing or ambiguous retained Web publication')
+    prefix = paths[0]
+    if prefix.startswith('docs/standard/evidence/init-'):
+        require(all(prefix + k in sums for k in _INIT_WEB_RECORDS), 'Missing init Web evidence')
+        pins = {k: sums[prefix + k] for k in _INIT_WEB_RECORDS}
+        require(prefix == 'docs/standard/evidence/init-' + pins['carriers/summary.json'][:12] + '/',
+                'Init carrier and Web publication directories differ')
+        docs = {k: document(root / (prefix + k), v)[0] for k, v in pins.items()}
+        recipe, raw = document(root / _INIT_WEB_RECIPE)
+        record, data = document(root / (prefix + 'release.json'))
+        require(raw == encode(recipe), 'Original init recipe encoding differs')
+        _init_web_publication(web, recipe, record, docs, pins)
+        return dict(prefix=prefix, sha256=pins, recipeSHA256=sha256(raw).hexdigest(),
+                    releaseSHA256=sha256(data).hexdigest())
+    require(all(prefix + key in sums for key in _WEB_RECORDS), 'Incomplete retained Web publication')
+    pins = {key: sums[prefix + key] for key in _WEB_RECORDS}
+    docs = {key: document(root / (prefix + key), checksum)[0] for key, checksum in pins.items()}
+    _web_publication(web, docs, pins)
+    require(prefix == 'docs/standard/evidence/control-' + docs['control/integration.json']['source'][:12] + '/',
+            'Incorrect Web evidence namespace')
+    return dict(prefix=prefix, sha256=pins)
+
+
+def retained_web(base, control, old_cp, commit, release, values, *, web_control=None):
+    """按真实的 Web 构建提交核对父包输入，随后只允许控制面中的测试变化。"""
+    require(all(type(oid) is str and re.fullmatch('[0-9a-f]{40}', oid) and int(oid, 16)
+                for oid in (old_cp, commit)) and base.text(control, 'rev-parse', 'HEAD') == commit,
+            'Unexpected Web source revision')
+
+    def listing(rev):
+        return base.git(control, 'ls-tree', '-rz', '--full-tree', rev, '--', 'web', *_WEB_RETAIN, _WEB_IGNORE)
+
+    result = _retained_web_bytes(listing(old_cp), listing(commit), release, values)
+    original, current = [base.text(control, 'rev-parse', rev + ':web') for rev in (old_cp, commit)]
+    require(all(re.fullmatch('[0-9a-f]{40}', oid) and int(oid, 16) for oid in (original, current))
+            and (original == current) == (result['webTestChanges'] == 0), 'Web tree and delta disagree')
+
+    # 真实 Web 可能从独立仓库构建。用原包工作负载提交查 Git 对象，不取该仓库 HEAD。
+    repo = control if web_control is None else web_control
+    source = result['webSource']
+    args = ('--', 'web', *_WEB_RECIPE, _WEB_IGNORE, 'containers/builders.lock.json', _WEB_NGINX)
+    require(base.text(repo, 'rev-parse', source + '^{commit}') == source
+            and base.text(repo, 'rev-parse', source + ':web') == original
+            and base.git(repo, 'ls-tree', '-rz', '--full-tree', source, *args)
+            == base.git(control, 'ls-tree', '-rz', '--full-tree', old_cp, *args),
+            'Original Web producer and parent inputs differ')
+    tree = base.text(repo, 'rev-parse', source + '^{tree}')
+    require(re.fullmatch('[0-9a-f]{40}', tree) and int(tree, 16), 'Missing Web producer root')
+    return dict(result, webSourceTree=tree, webTree=original, candidateWebTree=current)
+
+
+# 控制面 SDK、宿主退役 SDK 和 Web 有各自的来源。任何一项的验收都不能代替另一项。
+SDK_PROOF = 'inputs/control-sdk.json'
+API_DOCKERFILE_SHA256 = 'cb653dc70d8045743c3798e3dcbb5f85990733aa862cd8934e14704338faf7a7'
+API_RECORDS = ('api/build.json', 'api/harbor.json', 'api/manifest.json')
+
+
+def sdk_delta(previous, candidate, old_mod, new_mod, old_sum, new_sum):
+    """只允许原替换项换版并保留历史校验和。其他依赖变化需要独立评审。"""
+    from standard_release_profile import pinned
+    fields = {'module', 'replacementModule', 'version', 'sum', 'goModSum', 'git_commit', 'tree', 'zipSHA256'}
+    for row in (previous, candidate):
+        require(set(row) == fields and pinned(row['git_commit'], 40) and pinned(row['tree'], 40)
+                and pinned(row['zipSHA256']) and re.fullmatch(r'v0\.0\.0-\d{14}-[0-9a-f]{12}', row['version'])
+                and row['version'].endswith('-' + row['git_commit'][:12])
+                and all(re.fullmatch(r'h1:[A-Za-z0-9+/]{43}=', row[k]) for k in ('sum', 'goModSum')),
+                'Incomplete SDK provenance')
+    unchanged = previous == candidate
+    require(all(candidate[k] == previous[k] for k in ('module', 'replacementModule'))
+            and (unchanged or candidate['git_commit'] != previous['git_commit']),
+            'Unreviewed module or altered SDK metadata')
+    prefix = 'replace {module} => {replacementModule} '.format(**previous).encode()
+    old_line, new_line = [prefix + row['version'].encode() + b'\n' for row in (previous, candidate)]
+    require(old_mod.splitlines(True).count(old_line) == 1
+            and old_mod.replace(old_line, new_line, 1) == new_mod
+            and new_mod.splitlines(True).count(new_line) == 1, 'Unexpected go.mod delta')
+
+    def lines(row):
+        key = '{replacementModule} {version}'.format(**row)
+        return [(key + suffix + ' ' + row[field] + '\n').encode()
+                for suffix, field in (('', 'sum'), ('/go.mod', 'goModSum'))]
+
+    before, after = lines(previous), lines(candidate)
+    original = old_sum.splitlines(True)
+    require(all(original.count(line) == 1 for line in before)
+            and (unchanged or not any(line.startswith(tuple(item.rsplit(b' ', 1)[0] + b' ' for item in after))
+                                      for line in original)), 'Old or new SDK checksums ambiguous')
+    # go.sum 的整体排序不是按 ASCII 排列版本号。只比较本次替换项的两个增量。
+    require(b''.join(before) in old_sum and new_sum == old_sum.replace(
+        b''.join(before), b''.join(before if unchanged else before + after), 1), 'Unexpected go.sum delta')
+    return {'goModSHA256': sha256(new_mod).hexdigest(), 'goSumSHA256': sha256(new_sum).hexdigest()}
+
+
+def sdk_archive(data, sdk, listing):
+    """独立比对 Git 模块文件、实际 ZIP 和 Go h1。包内路径仅作字典键，不解压到磁盘。"""
+    from base64 import b64encode
+    import io
+    import zipfile
+    require(sha256(data).hexdigest() == sdk['zipSHA256'] and listing.endswith(b'\0'), 'SDK bytes differ')
+    files = {}
+    for record in listing[:-1].split(b'\0'):
+        meta, path = record.split(b'\t', 1)
+        mode, kind, oid = meta.decode('ascii').split()
+        name = path.decode('utf-8')
+        require(mode in ('100644', '100755') and kind == 'blob' and re.fullmatch('[0-9a-f]{40}', oid)
+                and name not in files and not any(c in name for c in '\r\n\\')
+                and not set(name.split('/')) & {'', '.', '..', 'vendor'}, 'Unexpected SDK Git layout')
+        files[name] = oid
+    nested = {p[:-len('go.mod')] for p in files if p.endswith('/go.mod')}
+    prefix = '{replacementModule}@{version}/'.format(**sdk)
+    wanted = {prefix + p: oid for p, oid in files.items() if not p.startswith(tuple(nested))}
+    require(prefix + 'go.mod' in wanted and len(wanted) == len({k.casefold() for k in wanted}),
+            'Missing or ambiguous SDK module')
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        rows = archive.infolist()
+        require(len(rows) == len(wanted) and {r.filename for r in rows} == set(wanted)
+                and sum(r.file_size for r in rows) <= 500 << 20, 'SDK archive inventory differs')
+        checks = {}
+        for entry in rows:
+            require(entry.orig_filename == entry.filename and not entry.is_dir()
+                    and (entry.external_attr >> 16) & 0o170000 in (0, 0o100000), 'Irregular SDK entry')
+            raw = archive.read(entry)
+            require(len(raw) == entry.file_size and migration_object_id('blob', raw) == wanted[entry.filename],
+                    'SDK file differs from Git')
+            if entry.filename == prefix + 'go.mod':
+                require(raw.splitlines()[:1] == [('module ' + sdk['module']).encode()], 'SDK module differs')
+            checks[entry.filename] = sha256(raw).hexdigest()
+
+    def h1(entries):
+        lines = ''.join(entries[k] + '  ' + k + '\n' for k in sorted(entries))
+        return 'h1:' + b64encode(sha256(lines.encode()).digest()).decode('ascii')
+
+    require(h1(checks) == sdk['sum'] and h1({'go.mod': checks[prefix + 'go.mod']}) == sdk['goModSum'],
+            'SDK checksum differs from archive')
+    return len(checks)
+
+
+def sdk_programs(receipt, commit, tree, pins, hashes):
+    """独立核验器须从最终 API 镜像中的两个 ELF 取证，不能借用先前的单独编译记录。"""
+    from standard_release_profile import pinned
+    sdk = receipt['sdk']
+    require(set(receipt) == {'sdk', 'programs', 'controlCommit', 'controlTree', 'apiBuildSHA256',
+                             'apiManifestSHA256', 'apiHarborSHA256', 'apiDockerfileSHA256',
+                             'goModSHA256', 'goSumSHA256'}
+            and receipt['controlCommit'] == commit and receipt['controlTree'] == tree
+            and all(pinned(pins[k]) for k in API_RECORDS)
+            and receipt['apiHarborSHA256'] == pins['api/harbor.json']
+            and receipt['apiDockerfileSHA256'] == API_DOCKERFILE_SHA256
+            and receipt['apiBuildSHA256'] == pins['api/build.json']
+            and receipt['apiManifestSHA256'] == pins['api/manifest.json']
+            and all(receipt[k] == v for k, v in hashes.items()), 'SDK receipt belongs to another build')
+    programs = receipt['programs']
+    require(set(programs) == {'control-api', 'control-worker'}
+            and len({r['elfSHA256'] for r in programs.values()}) == 2, 'Missing or duplicate API binary')
+    for name, binary in programs.items():
+        require(pinned(binary['elfSHA256']) and binary == dict(
+            elfSHA256=binary['elfSHA256'], command='./cmd/' + name, module=sdk['module'],
+            replacementModule=sdk['replacementModule'], version=sdk['version'], sum=sdk['sum']),
+            'SDK embedded in API differs')
+
+
+def _api_recipe(data, entry):
+    oid = migration_object_id('blob', data)
+    require(entry == f'100644 blob {oid}\tDockerfile.api\0'.encode()
+            and sha256(data).hexdigest() == API_DOCKERFILE_SHA256, 'Unreviewed Control API Dockerfile')
+
+
+def _sdk_proof_required(same_dependencies, previous_image, manifest_sha):
+    from standard_release_profile import pinned
+    require(pinned(manifest_sha) and published_reference(
+        previous_image, 'registry.invalid', 'dsga403-control-api') == previous_image, 'Unknown parent API image')
+    return not same_dependencies or not previous_image.endswith('@sha256:' + manifest_sha)
+
+
+def _api_publication(docs, pins, commit, tree, chart, site_commit):
+    from standard_release_profile import pinned
+    build, harbor, manifest = (docs[k] for k in API_RECORDS)
+    row = harbor['images']['api']
+    digest = 'sha256:' + pins['api/manifest.json']
+    require(build['status'] == 'BUILT_VERIFIED' and harbor['status'] == 'PUBLISHED_VERIFIED'
+            and harbor['cluster_deployed'] is False and harbor['build_sha256'] == pins['api/build.json']
+            and harbor['commit'] == build['commit'] == commit
+            and harbor['tree'] == build['source']['tree'] == tree
+            and harbor['chart_tree'] == build['source']['control_chart_tree'] == chart
+            and harbor['opt_in_helm_commit'] == site_commit and pinned(build['integration_tests_sha256'])
+            and harbor['integration_tests_sha256'] == build['integration_tests_sha256']
+            and manifest['schemaVersion'] == 2 and manifest['layers']
+            and row['source_commit'] == commit and row['staging_and_harbor_identical'] is True
+            and row['digest'] == digest and row['reference'].endswith('@' + digest)
+            and row['config'] == manifest['config']['digest'] == build['images']['api']['config_id']
+            and row['blobs_verified'] == len({d['digest'] for d in [manifest['config'], *manifest['layers']]}),
+            'Control API build, Harbor or manifest differs')
+    host = row['reference'].split('/', 1)[0]
+    require(host and host.lower() != 'registry.invalid', 'Unpublished API image')
+    return published_reference(row['reference'], host, 'dsga403-control-api')
+
+
+def control_inputs(args, base, evidence, lock, values, original, commit, tree):
+    from datetime import datetime, timezone
+    from standard_release_profile import pinned
+    control = args.control
+    release = lock['dualFlavorRelease']
+    retained = retained_web(base, control, original, commit, release, values,
+                            web_control=getattr(args, 'web_control', None))
+    retained['publication'] = _retained_web_evidence(args.root, release, retained)
+    parent_image = release['workloadImages']['apiWorker']
+    require(parent_image == values['api']['image']['reference'], 'Original API value differs')
+    _api_recipe(base.git(control, 'show', commit + ':Dockerfile.api'),
+                base.git(control, 'ls-tree', '-z', commit, '--', 'Dockerfile.api'))
+
+    def dependencies(ref):
+        result = []
+        for path in ('api/go.mod', 'api/go.sum'):
+            body = base.git(control, 'show', ref + ':' + path)
+            oid = migration_object_id('blob', body)
+            require(base.git(control, 'ls-tree', '-z', ref, '--', path)
+                    == f'100644 blob {oid}\t{path}\0'.encode(), 'Control dependency file or mode differs')
+            result.append(body)
+        return tuple(result)
+
+    before, after = dependencies(original), dependencies(commit)
+    previous = release['source']['controlPlaneSDK']
+    require(previous['git_commit'] == lock['controlPlaneSDKCommit'], 'Control SDK baseline mismatch')
+    result = dict(web=retained, sdk=previous, previousSDKCommit=previous['git_commit'], previousAPIImage=parent_image,
+                  controlTree=tree, goModSHA256=sha256(after[0]).hexdigest(), goSumSHA256=sha256(after[1]).hexdigest())
+    if not _sdk_proof_required(before == after, parent_image, evidence.sums['api/manifest.json']):
+        require(args.control_sdk_sha256 is None, 'Unused SDK proof')
+        return result
+    require(pinned(args.control_sdk_sha256) and args.autoscaling, 'Pin the independent SDK receipt and source')
+    proof = evidence.read(SDK_PROOF, args.foundations / 'control-sdk.json', args.control_sdk_sha256)
+    sdk = proof['sdk']
+    hashes = sdk_delta(previous, sdk, before[0], after[0], before[1], after[1])
+    sdk_programs(proof, commit, tree, evidence.sums, hashes)
+    rev, repo = sdk['git_commit'], args.autoscaling
+    stamp = int(base.text(repo, 'show', '-s', '--format=%ct', rev))
+    expected = datetime.fromtimestamp(stamp, timezone.utc).strftime('v0.0.0-%Y%m%d%H%M%S-') + rev[:12]
+    require(sdk['version'] == expected and base.text(repo, 'rev-parse', rev + '^{tree}') == sdk['tree']
+            and base.text(repo, 'merge-base', previous['git_commit'], rev) == previous['git_commit']
+            and base.text(repo, 'merge-base', rev, 'HEAD') == rev, 'SDK history differs')
+    path = args.foundations / 'control-sdk.zip'
+    require(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= 500 << 20,
+            'Expected bounded SDK module ZIP')
+    count = sdk_archive(path.read_bytes(), sdk, base.git(repo, 'ls-tree', '-r', '-z', rev))
+    result.update(sdk=sdk, moduleFiles=count, receiptSHA256=args.control_sdk_sha256)
+    lock['controlPlaneSDKCommit'] = rev
+    release['source']['controlPlaneSDK'] = sdk
+    return result
+
+
+def verify_control_inputs(root, descriptor, expected):
+    lock, _ = document(root / 'standard-source-lock.json')
+    release = lock['dualFlavorRelease']
+    source, inputs = release['source'], descriptor['controlInputs']
+    commit = descriptor['controlPlaneCommit']
+    web, sdk = inputs['web'], inputs['sdk']
+    values, _ = document(root / VALUES, release['profileSHA256'][VALUES])
+    require(lock['controlRelease'] == descriptor and source['controlPlaneCommit'] == lock['controlPlaneCommit'] == commit
+            and inputs['controlTree'] == source['controlPlaneTree'] and source['controlPlaneSDK'] == sdk
+            and lock['controlPlaneSDKCommit'] == sdk['git_commit']
+            and source['workloadCommits']['web'] == web['webSource']
+            and web['webImage'] == values['web']['image']['reference'] == release['workloadImages']['web']
+            and descriptor['workloadImages'] == release['workloadImages']
+            and source['workloadCommits']['apiWorker'] == commit
+            and source['auditedControlChartTree'] == descriptor['controlChartTree']
+            and web['publication'] == _retained_web_evidence(root, release, web), 'Reopened Control source linkage differs')
+    pins = descriptor['evidenceSHA256']
+    prefix = 'docs/standard/evidence/site-control-' + commit[:12] + '/'
+    docs = {}
+    for key in API_RECORDS + (() if expected is None else (SDK_PROOF,)):
+        require(release['evidenceSHA256'][prefix + key] == pins[key], 'API evidence inventory differs')
+        docs[key], _ = document(root / (prefix + key), pins[key])
+    ref = _api_publication(docs, pins, commit, inputs['controlTree'], descriptor['controlChartTree'],
+                           descriptor['siteToolSource'])
+    require(ref == values['api']['image']['reference'] == release['workloadImages']['apiWorker'],
+            'Reopened API profile or image differs')
+    needed = _sdk_proof_required(inputs['previousSDKCommit'] == sdk['git_commit'],
+                                 inputs['previousAPIImage'], pins['api/manifest.json'])
+    require(needed == (expected is not None), 'SDK proof decision differs')
+    if not needed:
+        require(SDK_PROOF not in pins and prefix + SDK_PROOF not in release['evidenceSHA256']
+                and 'receiptSHA256' not in inputs, 'Unexpected SDK proof')
+        return
+    require(expected == pins[SDK_PROOF] == inputs['receiptSHA256'] and docs[SDK_PROOF]['sdk'] == sdk,
+            'SDK receipt pin differs')
+    sdk_programs(docs[SDK_PROOF], commit, inputs['controlTree'], pins,
+                 {k: inputs[k] for k in ('goModSHA256', 'goSumSHA256')})
+
+
 def pack(args):
     helper = load_packaging()
     base = helper.base
@@ -920,9 +1360,6 @@ def pack(args):
             and base.text(helm, 'merge-base', old_helm, head) == old_helm
             and base.text(helm, 'merge-base', b8, head) == b8
             and not base.text(control, 'status', '--porcelain', '--untracked-files=no'), 'Unrelated or dirty integration inputs')
-    require(base.text(control, 'rev-parse', old_cp + ':api/go.mod', old_cp + ':api/go.sum', old_cp + ':web', old_cp + ':containers/services.lock.json') ==
-            base.text(control, 'rev-parse', 'HEAD:api/go.mod', 'HEAD:api/go.sum', 'HEAD:web', 'HEAD:containers/services.lock.json'),
-            'A retained SDK, Console or PostgREST source input changed')
     maintained_chart, _, _ = control_chart_sources(base.git, helm, control, chart)
     evidence = helper.Evidence(root / 'docs/standard/evidence' / ('site-control-' + commit[:12]))
     build = evidence.read('api/build.json', args.api / 'build/result.json')
@@ -936,6 +1373,7 @@ def pack(args):
     branches, branch_source = verify_branch_roles(evidence, args.branch, control, commit, base)
     migrations = migration_delta(base, control, old_cp, commit, evidence)
     values, _ = document(root / VALUES, release['profileSHA256'][VALUES])
+    inputs = control_inputs(args, base, evidence, lock, values, old_cp, commit, harbor['tree'])
     require(not values['managedAuth']['enabled'] and not values['dataAPI']['enabled'] and not values.get('branchRelayCertificates', {}).get('enabled'),
             'Standard base must keep optional branch services dormant')
     workloads = release['workloadImages']
@@ -967,6 +1405,7 @@ def pack(args):
         descriptor['unchangedMigrationsSHA256'] = evidence.sums[UNCHANGED_PROOF]
     if args.base_sha256 == SCHEDULER_BASE:
         descriptor['schedulerPodProtectionRelease'] = lock['schedulerPodProtectionRelease']
+    descriptor['controlInputs'] = inputs
     prepared_recipe = encode(descriptor)
     if args.prepare:
         for name, content in profiles.items():
@@ -1000,6 +1439,7 @@ def pack(args):
     source_lock = encode(lock)
     lock_path.write_bytes(source_lock)
     verify_migration_seal(root, prepared_recipe, descriptor)
+    verify_control_inputs(root, descriptor, args.control_sdk_sha256)
     verify_gateway_seal(root, descriptor)
     if args.base_sha256 == SCHEDULER_BASE:
         verify_scheduler_seal(root, descriptor['schedulerPodProtectionRelease'], descriptor)
@@ -1024,6 +1464,7 @@ def pack(args):
     verified_digest = verify_standard_archive(archive, members)
     reopened = base.unpack(archive, args.out / 'verify')
     verify_migration_seal(reopened, prepared_recipe, descriptor)
+    verify_control_inputs(reopened, descriptor, args.control_sdk_sha256)
     verify_gateway_seal(reopened, descriptor)
     if args.base_sha256 == SCHEDULER_BASE:
         verify_scheduler_seal(reopened, descriptor['schedulerPodProtectionRelease'], descriptor)
@@ -1050,6 +1491,8 @@ if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     for field in ('base', 'control', 'api', 'branch', 'foundations', 'out'):
         cli.add_argument('--' + field, type=Path, required=True)
+    cli.add_argument('--control-sdk-sha256', help='Approved receipt for the final API and Worker image')
+    cli.add_argument('--web-control', type=Path, help='Repository containing the original Web build commit')
     cli.add_argument('--pilot', type=Path)
     cli.add_argument('--autoscaling', type=Path)
     cli.add_argument('--agent-native-sha256', help='Digest of independently verified r10 native evidence')

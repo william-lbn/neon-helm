@@ -1,5 +1,6 @@
 """验证危险边界：输入漂移、集群切换、符号链接、只读观察与仓库认证。"""
 import argparse
+import errno
 import hashlib
 import http.server
 import importlib.util
@@ -17,6 +18,37 @@ from standard_contract import OperationContract, atomic_json, input_manifest, lo
 
 
 from standard_contract import configure_compute_startup, verify_packaged_control_charts
+
+
+class StateLockCleanup(unittest.TestCase):
+    def test_contended_descriptor_closes_before_error_escapes(self):
+        # Linux keeps the holder live. Inspect the lock inode while the
+        # conflict traceback is still reachable, before garbage collection.
+        with tempfile.TemporaryDirectory() as directory:
+            state = pathlib.Path(directory).resolve()
+            with lock_state(state) as holder:
+                identity = os.fstat(holder.fileno())
+                for readonly in (False, True):
+                    try:
+                        unexpected = lock_state(state, readonly=readonly)
+                    except BlockingIOError:
+                        opened = []
+                        for name in os.listdir('/proc/self/fd'):
+                            try:
+                                info = os.fstat(int(name))
+                            except OSError as error:
+                                # listdir has already closed its own descriptor.
+                                if error.errno != errno.EBADF:
+                                    raise
+                                continue
+                            if os.path.samestat(identity, info):
+                                opened.append(int(name))
+                        self.assertEqual(opened, [holder.fileno()])
+                    else:
+                        unexpected.close()
+                        self.fail('Contending lock unexpectedly acquired')
+            with lock_state(state) as next_holder:
+                self.assertTrue(os.path.samestat(identity, os.fstat(next_holder.fileno())))
 
 
 class PackagedControlCharts(unittest.TestCase):
@@ -718,9 +750,11 @@ class MigrationEvidence(unittest.TestCase):
 def incremental_fixture(case, tool, previous):
     # Only in-memory values. The real records and native request IDs stay private.
     line = tool.AUTOSCALING_LINE
-    bundles = [str(i) * 64 for i in range(5, 9)]
+    case.assertEqual(len(line), 10)
+    case.assertEqual(len(tool.AUTOSCALING_BUNDLES), 9)
+    bundles = [hashlib.sha256(f'bundle-{i}'.encode()).hexdigest() for i in range(9)]
     deltas = [dict(commit=c, tree=t, parent=p, scope='fixture-' + str(i), bundleSHA256=bundles[i],
-                   testedTree=t if i < 3 else 'e' * 40, executedOnTree=i < 3)
+                   testedTree=t if i != 3 else 'e' * 40, executedOnTree=i != 3)
               for i, (c, t, p) in enumerate(line[1:])]
     baseline = dict(commit=line[0][0], tree=line[0][1], productTests=198, scope='LOG_CONTENT_ONLY')
     record = dict(baseline=baseline, deltas=deltas, releaseQualified=False)
@@ -1504,10 +1538,27 @@ class AgentForward(unittest.TestCase):
                 verify(dict(updated, **{field: replacement}))
         with self.assertRaises(ValueError):
             verify(updated, (commit, tree, [parent, self.commit]))
-        stale = self.clone(updated['sourceIncrements'])
-        stale['deltas'][-1]['executedOnTree'] = True
+        # A receipt for the first four increments is incomplete. The fourth
+        # increment reused its kernel checks and the final one ran on its own tree.
+        original = updated['sourceIncrements']
+        self.assertEqual([d['executedOnTree'] for d in original['deltas']],
+                         [True, True, True, False, True, True, True, True, True])
         with self.assertRaises(ValueError):
-            verify(dict(updated, sourceIncrements=stale))
+            verify(dict(updated, sourceIncrements=dict(original, deltas=original['deltas'][:4])))
+        with self.assertRaises(ValueError):
+            verify(dict(updated, sourceIncrements=dict(original, deltas=original['deltas'][:-1])))
+        for i, row in enumerate(original['deltas']):
+            stale = self.clone(original)
+            stale['deltas'][i]['executedOnTree'] = not row['executedOnTree']
+            with self.subTest(index=i), self.assertRaises(ValueError):
+                verify(dict(updated, sourceIncrements=stale))
+            # Exercise the independent tree check even with a matching fixture digest.
+            with patch.object(self.tool, 'AUTOSCALING_EVIDENCE', self.tool.agent_digest(stale)):
+                with self.subTest(tree=i), self.assertRaises(ValueError):
+                    verify(dict(updated, sourceIncrements=stale))
+        for commit0, tree0, parent0 in self.tool.AUTOSCALING_LINE[1:-1]:
+            with self.subTest(previous=commit0), self.assertRaises(ValueError):
+                self.tool.verify_agent_increment((commit0, tree0, [parent0]), updated)
         with self.assertRaises(ValueError):
             self.tool.verify_agent_increment(self.identity, updated)
         with self.assertRaises(ValueError):
@@ -1626,6 +1677,234 @@ class AgentForward(unittest.TestCase):
                 del bad[group][key]
                 with self.subTest(group=group, key=key), self.assertRaises(ValueError):
                     self.tool.agent_tests(native, bad, self.seal_summary(native, bad))
+
+
+class RetainedWeb(unittest.TestCase):
+    """只向纯函数传入清单字节和发布字段，不启动 Git、容器或服务。"""
+
+    def setUp(self):
+        self.tool = load('package-qualified-site-successor')
+        self.image = 'registry.invalid/neon/dsga403-control-web@sha256:' + 'a' * 64
+        self.release = dict(source=dict(workloadCommits=dict(web='b' * 40)),
+                            workloadImages=dict(web=self.image))
+        self.values = dict(web=dict(image=dict(reference=self.image)))
+        self.paths = {k: 'c' * 40 for k in (
+            'web/package.json', 'web/package-lock.json', 'web/index.html', 'web/tsconfig.json',
+            'web/vite.config.ts', 'web/src/app.ts', 'web/public/icon.svg', 'web/scripts/build.mjs',
+            'web/e2e/managed-auth.spec.ts', 'web/tests/retained-order.test.ts', 'web/README.md',
+            'charts/neon-control-plane/files/nginx.conf', 'containers/services.lock.json',
+            '.github/workflows/ci.yml', '.github/workflows/dsga-control-artifacts.yml',
+            'containers/builders.lock.json')}
+        self.paths.update(self.tool._WEB_RECIPE)
+        self.before = self.listing(self.paths)
+
+    @staticmethod
+    def listing(paths):
+        return b''.join(('100644 blob ' + blob + '\t' + path + '\0').encode()
+                        for path, blob in sorted(paths.items()))
+
+    def checked(self, after):
+        return self.tool._retained_web_bytes(self.before, after, self.release, self.values)
+
+    def test_web_retains_image_and_allows_only_test_deltas(self):
+        same = self.checked(self.before)
+        self.assertEqual(same['webSource'], 'b' * 40)
+        self.assertEqual(same['webImage'], self.image)
+        self.assertEqual(same['serviceLock'], 'c' * 40)
+        self.assertEqual((same['webInputCount'], same['webTestChanges']), (9, 0))
+        changes = dict(self.paths)
+        changes['web/e2e/managed-auth.spec.ts'] = 'd' * 40
+        changes['web/e2e/fixtures/new.mjs'] = 'e' * 40
+        del changes['web/tests/retained-order.test.ts']
+        result = self.checked(self.listing(changes))
+        self.assertEqual(result, dict(same, webTestChanges=3))
+        self.assertEqual(json.loads(json.dumps(result)), result)
+
+    def test_web_rejects_unreviewed_inputs_and_ignored_override(self):
+        for path in (*self.tool._WEB_RETAIN, 'Dockerfile.web.dockerignore', 'web/src/new.ts',
+                     'web/vite.config.ts', 'web/README.md', 'web/extra.json',
+                     'web/tests-other/x.ts', 'web/e2e/../src/x.ts', 'web/tests/hidden\nfile'):
+            with self.assertRaises(ValueError):
+                self.checked(self.listing({**self.paths, path: 'f' * 40}))
+        for path in ('web/package-lock.json', 'web/public/icon.svg', 'containers/services.lock.json'):
+            changes = dict(self.paths)
+            del changes[path]
+            with self.assertRaises(ValueError):
+                self.checked(self.listing(changes))
+        # 不能用两张彼此相同的未知配方或残缺清单自证。
+        for path in ('Dockerfile.web', '.dockerignore', 'tools/build-args.mjs', 'web/scripts/build.mjs'):
+            changes = dict(self.paths)
+            if path.startswith('web/'):
+                del changes[path]
+            else:
+                changes[path] = 'd' * 40
+            raw = self.listing(changes)
+            with self.assertRaises(ValueError):
+                self.tool._retained_web_bytes(raw, raw, self.release, self.values)
+
+    def test_web_rejects_ambiguous_listing_and_unsafe_test_modes(self):
+        row = ('100644 blob ' + 'c' * 40 + '\tweb/e2e/managed-auth.spec.ts\0').encode()
+        self.assertIn(row, self.before)
+        for altered in (self.before[:-1], self.before + row,
+                        self.before.replace(row, row.replace(b'100644', b'100755')),
+                        self.before.replace(row, row.replace(b'100644', b'120000')),
+                        self.before.replace(row, row.replace(b'100644 blob', b'160000 commit'))):
+            with self.assertRaises(ValueError):
+                self.checked(altered)
+
+    def test_web_rejects_changed_image_and_missing_identity(self):
+        self.values['web']['image']['reference'] = self.image.replace('a' * 64, 'd' * 64)
+        self.assertRaises(ValueError, self.checked, self.before)
+        for image in (self.image.replace('control-web', 'control-api'), self.image.split('@')[0] + ':latest',
+                      self.image.replace('a' * 64, '0' * 64)):
+            self.values['web']['image']['reference'] = self.release['workloadImages']['web'] = image
+            self.assertRaises(ValueError, self.checked, self.before)
+        self.values['web']['image']['reference'] = self.release['workloadImages']['web'] = self.image
+        for source in ('0' * 40, 'unconfirmed', None):
+            self.release['source']['workloadCommits']['web'] = source
+            self.assertRaises(ValueError, self.checked, self.before)
+
+
+class WebPublicationEvidence(unittest.TestCase):
+    """只验收同一控制面发布批次的 Web 原件。"""
+
+    def setUp(self):
+        self.tool = load('package-qualified-site-successor')
+        tree, src, cfg = 'b' * 40, 'c' * 40, 'sha256:' + 'a' * 64
+        digest = 'sha256:' + 'd' * 64
+        ref = '/neon/dsga403-control-web@' + digest
+        self.web = dict(webSource=src, webTree=tree, webImage='registry.invalid' + ref)
+        self.pins = {'web/manifest.json': digest[7:]}
+        self.docs = {
+            'control/integration.json': dict(componentTreesMatchTestedSources=True, webSource=src, webTree=tree),
+            'web/build.json': dict(commit=src, webTree=tree, web=dict(config_id=cfg)),
+            'web/harbor.json': dict(source=src, webTree=tree, status='PUBLISHED_VERIFIED', tests=3,
+                                    web=dict(source_commit=src, digest=digest, config=cfg, blobs_verified=2,
+                                             reference='catalog.example' + ref, staging_and_harbor_identical=True)),
+            'web/tests.json': dict(status='PASS', tests=3, source=src, webTree=tree),
+            'web/manifest.json': dict(schemaVersion=2, config=dict(digest=cfg),
+                                      layers=[dict(digest='sha256:' + 'e' * 64)])}
+
+    def test_integrated_web_is_bound_to_its_own_init_recipe(self):
+        tool = self.tool
+        commit = self.web['webSource']
+        web = dict(self.web, webSourceTree='7'*40)
+        pins = {key: hashlib.sha256(key.encode()).hexdigest() for key in tool._INIT_WEB_RECORDS}
+        pins.update(self.pins)
+        recipe = dict(apiVersion='neon-init-control-release-source/v1', control=commit,
+                      materialSHA256=pins['carriers/summary.json'], apiWebHarborSHA256=pins['control/harbor.json'])
+        record = dict(apiVersion='neon-init-control-release/v1',
+                      sourceRecipeSHA256=hashlib.sha256(tool.encode(recipe)).hexdigest(),
+                      evidenceSHA256=pins, workloadImages=dict(web=web['webImage']),
+                      control=dict(controlPlaneCommit=commit, controlPlaneTree=web['webSourceTree'],
+                                   workloadCommits=dict(web=commit), auditedControlChartTree='8'*40))
+        source = dict(commit=commit, web_tree=web['webTree'], tree=web['webSourceTree'], control_chart_tree='8'*40)
+        build = dict(source=source, commit=commit, status='BUILT_VERIFIED',
+                     images=dict(web=self.docs['web/build.json']['web']))
+        harbor = dict(commit=commit, status='PUBLISHED_VERIFIED', build_sha256=pins['control/build.json'],
+                      tree=source['tree'], chart_tree=source['control_chart_tree'],
+                      images=dict(web=self.docs['web/harbor.json']['web']))
+        docs = {'carriers/summary.json': dict(status='VERIFIED_SIX_NATIVE_INIT_CARRIERS', carriers=list(range(6))),
+                'control/build.json': build, 'control/harbor.json': harbor,
+                'web/manifest.json': self.docs['web/manifest.json']}
+        verify = tool._init_web_publication
+        verify(web, recipe, record, docs, pins)
+        for key in ('materialSHA256', 'apiWebHarborSHA256'):
+            self.assertRaises(ValueError, verify, web, {**recipe, key:'1'*64}, record, docs, pins)
+        for key in ('webSource', 'webTree', 'webSourceTree'):
+            self.assertRaises(ValueError, verify, {**web, key:'2'*40}, recipe, record, docs, pins)
+        self.assertRaises(ValueError, verify, web, recipe, record, docs, {**pins, 'control/build.json':'1'*64})
+
+    def test_original_web_binds_tested_tree_and_source(self):
+        check = self.tool._web_publication
+        check(self.web, self.docs, self.pins)
+        for key, field, value in (
+                ('web/build.json', 'commit', 'd'*40), ('web/tests.json', 'webTree', 'a'*40),
+                ('web/tests.json', 'tests', True), ('web/harbor.json', 'status', 'DRAFT'),
+                ('control/integration.json', 'componentTreesMatchTestedSources', False),
+                ('web/manifest.json', 'layers', [])):
+            docs = {**self.docs, key: {**self.docs[key], field: value}}
+            self.assertRaises(ValueError, check, self.web, docs, self.pins)
+
+    def test_original_web_rejects_image_or_receipt_substitution(self):
+        check = self.tool._web_publication
+        self.assertRaises(ValueError, check, self.web, self.docs, {'web/manifest.json': 'e'*64})
+        for field, value in (('webImage', self.web['webImage'].replace('control-web', 'control-api')),
+                             ('webSource', 'd'*40), ('webTree', 'd'*40)):
+            self.assertRaises(ValueError, check, {**self.web, field: value}, self.docs, self.pins)
+
+
+class ControlSDKBinding(unittest.TestCase):
+    """以纯字节和字典核验控制面交接，未执行 Git 或镜像程序。"""
+
+    def setUp(self):
+        self.tool = load('package-qualified-site-successor')
+        self.commit, self.tree, self.chart, self.site = (s * 40 for s in 'abcd')
+        self.pins = dict(zip(self.tool.API_RECORDS, (s * 64 for s in 'abc')))
+        self.sdk = dict(module='github.com/neondatabase/autoscaling',
+                        replacementModule='github.com/william-lbn/autoscaling',
+                        git_commit='2' * 40, tree='3' * 40, version='v0.0.0-20260101000000-' + '2' * 12,
+                        sum='h1:' + 'A'*43 + '=', goModSum='h1:' + 'B'*43 + '=', zipSHA256='4'*64)
+        self.hashes = dict(goModSHA256='d'*64, goSumSHA256='e'*64)
+        self.proof = dict(self.hashes, controlCommit=self.commit, controlTree=self.tree, sdk=self.sdk,
+                          apiBuildSHA256=self.pins['api/build.json'], apiHarborSHA256=self.pins['api/harbor.json'],
+                          apiManifestSHA256=self.pins['api/manifest.json'],
+                          apiDockerfileSHA256=self.tool.API_DOCKERFILE_SHA256,
+                          programs={name: dict(elfSHA256=s*64, command='./cmd/' + name,
+                                               **{k: self.sdk[k] for k in ('module','replacementModule','version','sum')})
+                                    for name, s in zip(('control-api','control-worker'), 'ef')})
+
+    def test_rejects_swapped_producer_inputs_and_unverified_binary(self):
+        check = self.tool.sdk_programs
+        args = self.commit, self.tree, self.pins, self.hashes
+        check(self.proof, *args)
+        for field in ('apiHarborSHA256', 'apiManifestSHA256', 'apiBuildSHA256', 'apiDockerfileSHA256',
+                      'goModSHA256', 'goSumSHA256'):
+            self.assertRaises(ValueError, check, {**self.proof, field: '9'*64}, *args)
+        self.assertRaises(ValueError, check, dict(self.proof, programs={}), *args)
+        self.assertRaises(ValueError, self.tool._api_recipe, b'FROM scratch\n', b'100644 blob ' + b'0'*40 +
+                          b'\tDockerfile.api\0')
+
+    def test_rebuilt_image_requires_receipt_even_when_sdk_identical(self):
+        check = self.tool._sdk_proof_required
+        image = 'registry.invalid/neon/dsga403-control-api@sha256:' + 'a'*64
+        self.assertFalse(check(True, image, 'a'*64))
+        self.assertTrue(check(False, image, 'a'*64))
+        self.assertTrue(check(True, image, 'b'*64))
+        self.assertRaises(ValueError, check, True, image.replace('control-api', 'control-web'), 'a'*64)
+
+    def test_same_sdk_rebuild_permits_only_identical_locks(self):
+        sdk = self.sdk
+        mod = 'replace {module} => {replacementModule} {version}\n'.format(**sdk).encode()
+        lines = ('{replacementModule} {version} {sum}\n'
+                 '{replacementModule} {version}/go.mod {goModSum}\n').format(**sdk).encode()
+        check = self.tool.sdk_delta
+        row = check(sdk, sdk, mod, mod, lines, lines)
+        self.assertEqual(row['goSumSHA256'], hashlib.sha256(lines).hexdigest())
+        self.assertRaises(ValueError, check, sdk, sdk, mod, mod, lines, lines*2)
+        self.assertRaises(ValueError, check, sdk, dict(sdk, tree='1'*40), mod, mod, lines, lines)
+
+    def test_api_receipt_and_profile_refer_to_same_immutable_image(self):
+        cfg = 'sha256:' + '7'*64
+        digest = 'sha256:' + self.pins['api/manifest.json']
+        path = '/neon/dsga403-control-api@' + digest
+        image = dict(reference='catalog.example' + path, source_commit=self.commit, digest=digest,
+                     config=cfg, blobs_verified=2, staging_and_harbor_identical=True)
+        build = dict(status='BUILT_VERIFIED', commit=self.commit, integration_tests_sha256='f'*64,
+                     source=dict(tree=self.tree, control_chart_tree=self.chart), images=dict(api=dict(config_id=cfg)))
+        harbor = dict(status='PUBLISHED_VERIFIED', build_sha256=self.pins['api/build.json'], commit=self.commit,
+                      tree=self.tree, chart_tree=self.chart, opt_in_helm_commit=self.site, images=dict(api=image),
+                      cluster_deployed=False, integration_tests_sha256='f'*64)
+        data = {'api/build.json': build, 'api/harbor.json': harbor, 'api/manifest.json': dict(
+                schemaVersion=2, config=dict(digest=cfg), layers=[dict(digest='sha256:'+'e'*64)])}
+        args = self.pins, self.commit, self.tree, self.chart, self.site
+        check = self.tool._api_publication
+        self.assertEqual(check(data, *args), 'registry.invalid' + path)
+        for key, value in (('build_sha256','0'*64), ('commit','e'*40), ('tree','f'*40),
+                           ('chart_tree','d'*40), ('integration_tests_sha256','7'*64),
+                           ('cluster_deployed',True), ('opt_in_helm_commit','8'*40)):
+            replaced = {**data, 'api/harbor.json': {**harbor, key:value}}
+            self.assertRaises(ValueError, check, replaced, *args)
 
 
 if __name__ == '__main__':

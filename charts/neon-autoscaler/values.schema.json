@@ -472,6 +472,76 @@
                 }
               }
             },
+            "legacySiteNamespace": {
+              "type": "string",
+              "maxLength": 63,
+              "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+            },
+            "tenantSites": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "maxLength": 63,
+                "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+              },
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "namespaceUID",
+                  "gatewayService",
+                  "managementCASecret",
+                  "managementCAKey",
+                  "prewarmOwnerPublicKey",
+                  "runtimeSelectionNamespace"
+                ],
+                "properties": {
+                  "namespaceUID": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "gatewayService": {
+                    "type": "string",
+                    "maxLength": 63,
+                    "pattern": "^[a-z]([-a-z0-9]*[a-z0-9])?$"
+                  },
+                  "managementCASecret": {
+                    "type": "string",
+                    "maxLength": 253,
+                    "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+                  },
+                  "managementCAKey": {
+                    "type": "string",
+                    "maxLength": 253,
+                    "pattern": "^[A-Za-z0-9._-]+$",
+                    "not": {
+                      "anyOf": [
+                        {
+                          "const": "."
+                        },
+                        {
+                          "pattern": "^[.][.]"
+                        }
+                      ]
+                    }
+                  },
+                  "prewarmOwnerPublicKey": {
+                    "type": "string",
+                    "minLength": 43,
+                    "maxLength": 43,
+                    "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$",
+                    "not": {
+                      "const": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                    }
+                  },
+                  "runtimeSelectionNamespace": {
+                    "type": "string",
+                    "maxLength": 63,
+                    "pattern": "^neon-control-[-a-z0-9]*[a-z0-9]$"
+                  }
+                }
+              }
+            },
             "runtimeSelectionCreateNamespace": {
               "type": "boolean"
             },
@@ -559,6 +629,20 @@
                       }
                     }
                   },
+                  "memory_accounting_upgrade_mode": {"type": "string", "const": "original-physical-placement-snapshot-v1"},
+                  "system_huge_pools": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["page_size_bytes", "bytes"],
+                      "properties": {
+                        "page_size_bytes": {"type": "string", "pattern": "^[1-9][0-9]{0,18}$"},
+                        "bytes": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,18})$"}
+                      }
+                    }
+                  },
                   "cpu_accounting_upgrade_mode": {"type": "string", "const": "original-placement-snapshot-v1"},
                   "binding": {
                     "type": "object",
@@ -603,6 +687,7 @@
                     "type": "object",
                     "additionalProperties": false,
                     "dependencies": {
+                      "host_memory_accounting_version": ["cpu_accounting_version", "system_cpu_millicores"],
                       "cpu_accounting_version": ["system_cpu_millicores"],
                       "system_cpu_millicores": ["cpu_accounting_version"]
                     },
@@ -613,6 +698,7 @@
                       "pod_overhead_bytes"
                     ],
                     "properties": {
+                      "host_memory_accounting_version": {"type": "integer", "const": 1},
                       "cpu_accounting_version": {"const": 1},
                       "system_cpu_millicores": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
                       "id": {
@@ -658,7 +744,23 @@
                     ],
                     "properties": {
                       "protocol_version": {
-                        "enum": [1, 2]
+                        "enum": [1, 2, 3]
+                      },
+                      "kubelet_version": {"type": "string", "pattern": "^v1[.]36[.]6([+][^ \\t\\r\\n]*)?$"},
+                      "resource_semantics": {"const": "kubernetes-v1.36.6-container-resource-intersection-v1"},
+                      "huge_pools": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": ["page_size_bytes", "capacity_bytes", "allocatable_bytes"],
+                          "properties": {
+                            "page_size_bytes": {"type": "string", "pattern": "^[1-9][0-9]{0,18}$"},
+                            "capacity_bytes": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,18})$"},
+                            "allocatable_bytes": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,18})$"}
+                          }
+                        }
                       },
                       "capacity_cpu_millicores": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
                       "allocatable_cpu_millicores": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
@@ -706,8 +808,30 @@
                 },
                 "allOf": [
                   {
+                    "if": {"properties": {"profile": {"required": ["host_memory_accounting_version"]}}},
+                    "then": {
+                      "required": ["system_huge_pools", "kubernetes_budget"],
+                      "not": {"required": ["placement_floor_upgrade_mode"]},
+                      "properties": {
+                        "kubernetes_budget": {
+                          "required": ["kubelet_version", "resource_semantics", "huge_pools"],
+                          "properties": {"protocol_version": {"const": 3}}
+                        }
+                      }
+                    },
+                    "else": {
+                      "not": {"anyOf": [{"required": ["system_huge_pools"]}, {"required": ["memory_accounting_upgrade_mode"]}]},
+                      "properties": {
+                        "kubernetes_budget": {
+                          "properties": {"protocol_version": {"enum": [1, 2]}},
+                          "not": {"anyOf": [{"required": ["kubelet_version"]}, {"required": ["resource_semantics"]}, {"required": ["huge_pools"]}]}
+                        }
+                      }
+                    }
+                  },
+                  {
                     "if": {"properties": {"profile": {"required": ["cpu_accounting_version"]}}},
-                    "then": {"required": ["kubernetes_budget"], "properties": {"kubernetes_budget": {"required": ["capacity_cpu_millicores", "allocatable_cpu_millicores"], "properties": {"protocol_version": {"const": 2}}}}},
+                    "then": {"required": ["kubernetes_budget"], "properties": {"kubernetes_budget": {"required": ["capacity_cpu_millicores", "allocatable_cpu_millicores"], "properties": {"protocol_version": {"enum": [2, 3]}}}}},
                     "else": {"properties": {"kubernetes_budget": {"properties": {"protocol_version": {"const": 1}}, "not": {"anyOf": [{"required": ["capacity_cpu_millicores"]}, {"required": ["allocatable_cpu_millicores"]}]}}}}
                   },
                   {

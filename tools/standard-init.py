@@ -78,6 +78,14 @@ def generate(settings, output, profile=None, qualification=None):
         if type(reserve) is not int or not 0<reserve<2**63:
             raise ValueError('Explicit in-allocatable system CPU reservation is required for fixed-CPU Hosts')
         config['hostPolicy']['profile'].update(cpu_accounting_version=1, system_cpu_millicores=str(reserve))
+    # An explicit reservation vector selects physical accounting. An empty
+    # vector is meaningful. A missing vector preserves the historical mode.
+    if 'systemHugePools' in settings:
+        pools=settings['systemHugePools']
+        if 'systemCPUMillicores' not in settings or not isinstance(pools,list) or len(pools)>16:
+            raise ValueError('Physical Host policy requires an explicit CPU reserve and bounded system pools')
+        config['hostPolicy']['profile']['host_memory_accounting_version']=1
+        config['hostPolicy']['systemHugePools']=copy.deepcopy(pools)
     if 'pitrEnabled' in settings:
         if type(settings['pitrEnabled']) is not bool:
             raise RuntimeError('pitrEnabled 必须为布尔值')

@@ -1,14 +1,59 @@
-{{- $name := "neon-compute-management-gateway" -}}
+{{- $name := .Release.Name -}}
+{{- if or (gt (len $name) 53) (not (regexMatch "^[a-z]([-a-z0-9]*[a-z0-9])?$" $name)) -}}
+{{- fail "Gateway release must be a valid Service DNS label" -}}
+{{- end -}}
+{{- $selector := dict "app.kubernetes.io/component" "compute-management-gateway" "app.kubernetes.io/instance" $name -}}
+{{- $scope := printf "%s/%s" .Release.Namespace $name | sha256sum | trunc 32 -}}
+{{- $rolePrefix := printf "gw-%s" $scope -}}
+{{- $deploymentSelector := $selector -}}
+{{- $podLabels := $selector -}}
+{{- if .Release.IsUpgrade -}}
+{{- $current := lookup "apps/v1" "Deployment" .Release.Namespace $name -}}
+{{- $service := lookup "v1" "Service" .Release.Namespace $name -}}
+{{- if or (not $current) (not $service) -}}
+{{- fail "Gateway upgrade requires both original objects and a server-side lookup" -}}
+{{- end -}}
+{{- range $obj := list $current $service -}}
+{{- $meta := $obj.metadata -}}
+{{- $ann := default (dict) $meta.annotations -}}
+{{- $labels := default (dict) $meta.labels -}}
+{{- if or (not $meta.uid) $meta.deletionTimestamp (ne $meta.name $name) (ne $meta.namespace $.Release.Namespace) (ne (index $labels "app.kubernetes.io/managed-by") "Helm") (ne (index $ann "meta.helm.sh/release-name") $name) (ne (index $ann "meta.helm.sh/release-namespace") $.Release.Namespace) -}}
+{{- fail "Gateway upgrade cannot adopt missing, terminating or foreign objects" -}}
+{{- end -}}
+{{- end -}}
+{{- $original := dict "app.kubernetes.io/name" $name -}}
+{{- if deepEqual $current.spec.selector (dict "matchLabels" $original) -}}
+{{- if not (deepEqual $service.spec.selector $selector) -}}
+{{- fail "Gateway upgrade requires the qualified Service selector before binary rollout" -}}
+{{- end -}}
+{{- $deploymentSelector = $original -}}
+{{- $podLabels = merge (dict) $original $selector -}}
+{{- $rolePrefix = printf "%s-%s" $name .Release.Namespace -}}
+{{- else if or (not (deepEqual $current.spec.selector (dict "matchLabels" $selector))) (not (deepEqual $service.spec.selector $selector)) -}}
+{{- fail "Gateway selector change requires a separately qualified release" -}}
+{{- end -}}
+{{- range $key, $value := $podLabels -}}
+{{- if ne (index $current.spec.template.metadata.labels $key) $value -}}
+{{- fail "Gateway transition must first roll out the original and target labels" -}}
+{{- end -}}
+{{- end -}}
+{{- $desired := int64 $current.spec.replicas -}}
+{{- $generation := int64 $current.metadata.generation -}}
+{{- $status := default (dict) $current.status -}}
+{{- if or $current.spec.paused (lt $desired 1) (lt (int64 .Values.replicaCount) 1) (lt $generation 1) (ne (int64 $status.observedGeneration) $generation) (ne (int64 $status.replicas) $desired) (ne (int64 $status.updatedReplicas) $desired) (ne (int64 $status.readyReplicas) $desired) (ne (int64 $status.availableReplicas) $desired) (gt (int64 $status.unavailableReplicas) 0) (gt (int64 $status.terminatingReplicas) 0) -}}
+{{- fail "Gateway transition must be fully observed, updated, ready and available" -}}
+{{- end -}}
+{{- end -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ $name }}
-  labels: {app.kubernetes.io/name: {{ $name }}, app.kubernetes.io/managed-by: Helm}
+  name: {{ $name | quote }}
+  labels: {app.kubernetes.io/name: {{ $name | quote }}, app.kubernetes.io/managed-by: Helm}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ $name }}
+  name: {{ $name | quote }}
 rules:
   - apiGroups: [""]
     resources: [secrets, services]
@@ -25,32 +70,32 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ $name }}
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
+  name: {{ $name | quote }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name | quote }}}
 subjects:
-  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ .Release.Namespace }}}
+  - {kind: ServiceAccount, name: {{ $name | quote }}, namespace: {{ .Release.Namespace | quote }}}
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ $name }}
-  labels: {app.kubernetes.io/name: {{ $name }}, app.kubernetes.io/managed-by: Helm}
+  name: {{ $name | quote }}
+  labels: {app.kubernetes.io/name: {{ $name | quote }}, app.kubernetes.io/managed-by: Helm}
 spec:
   replicas: {{ .Values.replicaCount }}
   revisionHistoryLimit: 3
   selector:
-    matchLabels: {app.kubernetes.io/name: {{ $name }}}
+    matchLabels: {{ $deploymentSelector | toJson }}
   strategy:
     type: RollingUpdate
     rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
   template:
     metadata:
-      labels: {app.kubernetes.io/name: {{ $name }}}
+      labels: {{ $podLabels | toJson }}
       annotations:
         neon-control/binary-sha256: {{ .Values.runtime.binarySha256 | quote }}
     spec:
       {{- include "compute-management-gateway.placement.pod" $ | nindent 6 }}
-      serviceAccountName: {{ $name }}
+      serviceAccountName: {{ $name | quote }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets: {{ toYaml . | nindent 8 }}
       {{- end }}
@@ -69,6 +114,7 @@ spec:
             {{- end }}
             - {name: health, containerPort: 8081}
           env:
+            - {name: NEON_COMPUTE_GATEWAY_SERVICE, value: {{ $name | quote }}}
             - name: NEON_KUBE_NAMESPACE
               value: {{ .Release.Namespace | quote }}
             {{- if .Values.dsga.enabled }}
@@ -143,11 +189,11 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ $name }}
-  labels: {app.kubernetes.io/name: {{ $name }}, app.kubernetes.io/managed-by: Helm}
+  name: {{ $name | quote }}
+  labels: {app.kubernetes.io/name: {{ $name | quote }}, app.kubernetes.io/managed-by: Helm}
 spec:
   type: {{ .Values.service.type }}
-  selector: {app.kubernetes.io/name: {{ $name }}}
+  selector: {{ $selector | toJson }}
   ports:
     - name: management-tls
       port: 8443
@@ -165,7 +211,7 @@ spec:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ printf "%s-%s-tokenreview" $name .Release.Namespace }}
+  name: {{ printf "%s-tokenreview" $rolePrefix | quote }}
 rules:
   - apiGroups: [authentication.k8s.io]
     resources: [tokenreviews]
@@ -174,15 +220,15 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ printf "%s-%s-tokenreview" $name .Release.Namespace }}
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ printf "%s-%s-tokenreview" $name .Release.Namespace }}}
+  name: {{ printf "%s-tokenreview" $rolePrefix | quote }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ printf "%s-tokenreview" $rolePrefix | quote }}}
 subjects:
-  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ .Release.Namespace }}}
+  - {kind: ServiceAccount, name: {{ $name | quote }}, namespace: {{ .Release.Namespace | quote }}}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ printf "%s-%s-agent-observer" $name .Release.Namespace }}
+  name: {{ printf "%s-agent-observer" $rolePrefix | quote }}
   namespace: {{ .Values.dsga.agentNamespace | quote }}
 rules:
   - apiGroups: [""]
@@ -192,9 +238,9 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ printf "%s-%s-agent-observer" $name .Release.Namespace }}
+  name: {{ printf "%s-agent-observer" $rolePrefix | quote }}
   namespace: {{ .Values.dsga.agentNamespace | quote }}
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ printf "%s-%s-agent-observer" $name .Release.Namespace }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ printf "%s-agent-observer" $rolePrefix | quote }}}
 subjects:
-  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ .Release.Namespace }}}
+  - {kind: ServiceAccount, name: {{ $name | quote }}, namespace: {{ .Release.Namespace | quote }}}
 {{- end }}

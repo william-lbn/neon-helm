@@ -94,6 +94,11 @@ spec:
         - name: dsga-management-ca
           mountPath: /etc/neon-dsga/management
           readOnly: true
+        {{- range $ns, $site := .Values.dsga.agent.tenantSites }}
+        - name: {{ include "neon-autoscaler.tenant.volume" $ns | quote }}
+          mountPath: {{ include "neon-autoscaler.tenant.dir" $ns | quote }}
+          readOnly: true
+        {{- end }}
         - name: dsga-broker-token
           mountPath: /var/run/secrets/neon-dsga
           readOnly: true
@@ -119,6 +124,14 @@ spec:
           items:
           - key: {{ .Values.dsga.agent.managementCAKey | quote }}
             path: ca.crt
+      {{- range $ns, $site := .Values.dsga.agent.tenantSites }}
+      - name: {{ include "neon-autoscaler.tenant.volume" $ns | quote }}
+        secret:
+          secretName: {{ $site.managementCASecret | quote }}
+          items:
+          - key: {{ $site.managementCAKey | quote }}
+            path: ca.crt
+      {{- end }}
       - name: dsga-broker-token
         projected:
           defaultMode: 0400

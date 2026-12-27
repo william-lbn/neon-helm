@@ -2,6 +2,7 @@
 
 import argparse
 import gzip
+import json
 from hashlib import file_digest, sha256
 import importlib.util
 from pathlib import Path
@@ -414,7 +415,7 @@ GATEWAY_FIELD = 'foundations/gateway-field.json'
 
 
 def gateway_asset(base, control, lock, gateway, autoscaler, provenance, publication, site, harbor_sha, registry, version,
-                  namespace, cluster_uid):
+                  namespace, cluster_uid, expected_release):
     """原包资产、新来源和实际运行的镜像分别核对。OCI 基线与 Git 父提交不可互换。"""
     from standard_release_profile import digest as oci_digest, pinned
     previous = lock['managementGateway']
@@ -442,7 +443,9 @@ def gateway_asset(base, control, lock, gateway, autoscaler, provenance, publicat
     require(site['schema'] == 'neon-management-gateway-rollout/v1' and site['status'] == 'verified'
             and isinstance(namespace, str) and len(namespace) <= 63
             and re.fullmatch(r'[a-z0-9](?:[-a-z0-9]*[a-z0-9])?', namespace)
-            and site['namespace'] == namespace and site['release'] == GATEWAY_ROLE
+            and isinstance(expected_release, str) and len(expected_release) <= 53
+            and re.fullmatch(r'[a-z]([-a-z0-9]*[a-z0-9])?', expected_release)
+            and site['namespace'] == namespace and site['release'] == expected_release
             and isinstance(cluster_uid, str) and cluster_uid.strip() and cluster_uid == cluster_uid.strip()
             and site['clusterUID'] == cluster_uid
             and site['chartName'] == GATEWAY_CHART.split('/')[1] and site['chartVersion'] == version
@@ -491,9 +494,14 @@ def qualified_gateway(base, control, lock, gateway, autoscaler, provenance, evid
     chart = yaml.safe_load(base.git(HERE.parent, 'show', tree + ':Chart.yaml'))
     require(chart['name'] == 'compute-management-gateway' and isinstance(chart['version'], str) and chart['version'],
             'Gateway chart identity differs')
+    expected_release = selection.gateway_release
+    if expected_release is None:
+        # Use the same reviewed source as the chart. Never trust the name from the observed rollout.
+        profile = json.loads(base.git(HERE.parent, 'show', 'HEAD:profiles/standard-site/site.json'))
+        expected_release = profile['releases']['gateway']['release']
     asset = gateway_asset(base, control, lock, gateway, autoscaler, provenance, receipts[GATEWAY_ROLE], site,
                           evidence.sums[GATEWAY_HARBOR], registry, chart['version'],
-                          selection.gateway_namespace, selection.gateway_cluster_uid)
+                          selection.gateway_namespace, selection.gateway_cluster_uid, expected_release)
     return {'asset': asset, 'chart': GATEWAY_CHART, 'chartTree': tree,
             'clientCASecret': gateway['dsga']['pki']['agentCASecret'], 'listeners': [8443, 8444],
             'harborReceiptSHA256': evidence.sums[GATEWAY_HARBOR], 'fieldReceiptSHA256': evidence.sums[GATEWAY_FIELD]}
@@ -1048,6 +1056,8 @@ if __name__ == '__main__':
     cli.add_argument('--agent-build-sha256', help='Digest of independently verified Agent build evidence')
     cli.add_argument('--base-sha256', required=True)
     cli.add_argument('--site-commit', required=True)
+    # CI supplies the reviewed Helm release, never the observed rollout's name.
+    cli.add_argument('--gateway-release', help='Independently approved site release override')
     cli.add_argument('--gateway-namespace', required=True)
     cli.add_argument('--gateway-cluster-uid', required=True)
     cli.add_argument('--gateway-field-sha256', required=True)

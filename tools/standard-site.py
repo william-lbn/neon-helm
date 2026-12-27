@@ -23,7 +23,184 @@ def quantity(value):
  if number<=0 or number!=int(number) or number>2**63-1:raise ValueError('Memory must be positive integral int64 bytes')
  return int(number)
 
-def host_bootstrap_row(node,binding,profile,system_bytes):
+# Mirrors hostguard.NodeHugePools. The kubelet has already removed reserved
+# huge pages from normal allocatable memory. Never debit them a second time.
+def node_page_pools(node):
+ metadata=node['metadata']
+ if not metadata.get('uid') or not metadata.get('resourceVersion') or metadata.get('deletionTimestamp'):
+  raise ValueError('Physical budget requires a current, non-deleting Node')
+ capacity=node['status']['capacity']
+ allocatable=node['status']['allocatable']
+ names={name for name in capacity.keys()|allocatable.keys() if name.startswith('hugepages-')}
+ if len(names)>16:raise ValueError('Too many distinct page pools')
+ pools=[]
+ for name in names:
+  if name not in capacity or name not in allocatable:raise ValueError('Incomplete page pool')
+  size=quantity(name[len('hugepages-'):])
+  if size<4096 or size&(size-1):raise ValueError('Page sizes must be exact powers of two')
+  scale=size
+  index=0
+  while scale%1024==0 and index<6:
+   scale//=1024
+   index+=1
+  canonical='hugepages-'+str(scale)+('','Ki','Mi','Gi','Ti','Pi','Ei')[index]
+  if name!=canonical:raise ValueError('Noncanonical page pool')
+  cap,available=(0 if x[name]=='0' else quantity(x[name]) for x in (capacity,allocatable))
+  if cap%size or available%size or available>cap:raise ValueError('Invalid page capacity')
+  pools.append({'page_size_bytes':str(size),'capacity_bytes':str(cap),'allocatable_bytes':str(available)})
+ return sorted(pools,key=lambda p:int(p['page_size_bytes']))
+
+def physical_budget(node,policy,system_pools):
+ version=node['status']['nodeInfo']['kubeletVersion']
+ # This is a protocol capability, shared with budget_policy.go. Keep the
+ # complete reported version (including any vendor suffix) in the snapshot.
+ if not isinstance(version,str) or not re.fullmatch(r'v1\.36\.6(?:\+[^ \t\r\n]*)?',version):
+  raise ValueError('Unqualified kubelet resource semantics')
+ if not 0<int(policy['system_reservation_bytes'])<int(policy['allocatable_bytes'])<=int(policy['capacity_bytes']):
+  raise ValueError('System memory reservation exceeds normal allocatable capacity')
+ pools=node_page_pools(node)
+ available={p['page_size_bytes']:int(p['allocatable_bytes']) for p in pools}
+ if not isinstance(system_pools,list) or len(system_pools)>len(pools):
+  raise ValueError('Explicit system pool reservations required, including an empty list when none')
+ previous=0
+ for item in system_pools:
+  if type(item) is not dict or set(item)!={'page_size_bytes','bytes'}:
+   raise ValueError('Invalid system pool reservation')
+  page=item['page_size_bytes']
+  count=item['bytes']
+  if type(page) is not str or page not in available or int(page)<=previous:
+   raise ValueError('Unknown, duplicate or unordered system pool')
+  previous=int(page)
+  if type(count) is not str or not re.fullmatch('0|[1-9][0-9]{0,18}',count) or int(count)%previous or int(count)>available[page]:
+   raise ValueError('Invalid reserved page bytes')
+ policy.update(protocol_version=3,kubelet_version=version,
+               resource_semantics='kubernetes-v1.36.6-container-resource-intersection-v1',huge_pools=pools)
+
+def host_exact(a,b):
+ # Preserve JSON type boundaries. Python equates true, 1 and 1.0.
+ def canonical(obj):return json.dumps(obj,allow_nan=False,sort_keys=True,separators=(',',':'))
+ return canonical(a)==canonical(b)
+
+def host_require(ok,reason):
+ if not ok:raise RuntimeError('Physical Host confirmation: '+reason)
+
+def host_snapshot_hash(raw,rows):
+ # Bind both the exact initial ledger file and the approved v3 observations.
+ return digest(json.dumps([digest(raw),rows],sort_keys=True,allow_nan=False,separators=(',',':')).encode())
+
+def host_document(raw):
+ def unique(pairs):
+  out={}
+  for k,v in pairs:
+   host_require(k not in out,'duplicate ledger field')
+   out[k]=v
+  return out
+ def invalid(_):raise ValueError('Non-finite Host value')
+ obj=json.loads(raw,object_pairs_hook=unique,parse_constant=invalid)
+ host_require(type(obj) is dict,'expected a ledger object')
+ return obj
+
+def host_uint(value):
+ host_require(type(value) is str and re.fullmatch('[1-9][0-9]{0,19}',value) and int(value)<2**64,'invalid unsigned counter')
+ return int(value)
+
+def host_time(value):
+ from datetime import datetime
+ host_require(type(value) is str and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z',value),'Lease time')
+ return datetime.fromisoformat(value[:-1]+'+00:00').timestamp()
+
+def physical_lease(lease,b,now):
+ m=lease['metadata'];s=lease['spec']
+ host_require(lease.get('apiVersion')=='coordination.k8s.io/v1' and lease.get('kind')=='Lease'
+  and m.get('resourceVersion') and not m.get('deletionTimestamp') and m['namespace']==b['namespace']
+  and m['name']==b['lease_name'] and m['uid']==b['lease_uid']
+  and m['annotations']['internal.autoscaling.neon.tech/dsga-host-lease-v1']=='1:'+b['node_uid']+':'+b['node_name'],
+  'original Lease UID, namespace or marker differs')
+ owners=m['ownerReferences']
+ host_require(len(owners)==1 and owners[0].get('controller') is True and owners[0].get('apiVersion')=='v1'
+  and owners[0].get('kind')=='Node' and owners[0].get('name')==b['node_name'] and owners[0].get('uid')==b['node_uid'],
+  'Lease belongs to another Node')
+ holder=s.get('holderIdentity');duration=s.get('leaseDurationSeconds');transitions=s.get('leaseTransitions')
+ host_require(type(holder) is str and re.fullmatch('[!-~]{1,128}',holder)
+  and type(duration) is int and 1<=duration<=86400 and type(transitions) is int and 0<=transitions<2**31
+  and s.get('strategy') is None and s.get('preferredHolder') is None,'invalid original Lease holder')
+ acquired=host_time(s.get('acquireTime'));renewed=host_time(s.get('renewTime'))
+ host_require(acquired<=renewed<=now+5 and now<renewed+duration,'expired or inconsistent Lease')
+ return {'holder_id':holder,'epoch':str(transitions+1)},acquired,renewed
+
+def physical_bindings(rows,identities,namespace,report,access):
+ host_require(type(rows) is list and 1<=len(rows)<=16 and len(set(identities.values()))==len(identities)==len(rows),'domain membership')
+ selected=report['selectedHosts']
+ host_require(len(selected)==len(rows) and {m['name']:m['uid'] for m in selected}==identities,'selected Node UIDs')
+ by_name={};leases=set();lease_ids=set()
+ for row in rows:
+  b=row['binding'];name=b['node_name'];lease=b['lease_name']
+  host_require(set(b)=={'node_name','node_uid','namespace','lease_name','lease_uid'}
+   and all(isinstance(x,str) and re.fullmatch('[!-~]{1,128}',x) for x in b.values())
+   and all(re.fullmatch('[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?',x) for x in (namespace,name,lease))
+   and name not in by_name and lease not in leases and b['lease_uid'] not in lease_ids
+   and b['namespace']==namespace and identities.get(name)==b['node_uid'],'unbound Host or Lease')
+  originals=[item.get('uid') for item in report['createdResources'] if item.get('kind')=='Lease'
+             and item.get('name')==lease and item.get('namespace')==namespace]
+  host_require(originals==[b['lease_uid']],'Lease creation receipt')
+  leases.add(lease);lease_ids.add(b['lease_uid']);by_name[name]=row
+ host_require(sorted(access['allowedNodes'])==sorted(by_name) and access['hostLeaseNamespace']==namespace
+  and sorted(access['hostLeaseNames'])==sorted(leases),'catalog domain differs from activation')
+ return by_name
+
+def physical_objects(value,kind,names):
+ items=[value] if value.get('kind')==kind else value['items']
+ host_require(not value.get('metadata',{}).get('continue') and len(items)==len(names)
+  and all(x.get('kind')==kind for x in items),'incomplete '+kind+' observation')
+ observed={x['metadata']['name']:x for x in items}
+ host_require(set(observed)==set(names),'unexpected '+kind+' membership')
+ return observed
+
+def physical_snapshot(by_name,policy,before,nodes,after,now,prior=None):
+ # Only the scheduler validates allocations and decides admission. The installer
+ # checks original identities and refuses stale observations at the activation gates.
+ host_require(set(nodes)==set(by_name) and (prior is None or set(prior)==set(by_name)),'ledger membership')
+ seen={}
+ for name,row in by_name.items():
+  b=row['binding'];key=b['lease_name'];node=nodes[name];meta=node['metadata']
+  host_require(node.get('apiVersion')=='v1' and node.get('kind')=='Node' and not meta.get('deletionTimestamp')
+   and meta.get('resourceVersion') and meta.get('uid')==b['node_uid'] and meta.get('name')==name,'original Node')
+  observed=host_bootstrap_row(node,b,policy['profile'],policy['systemBytes'],policy['systemHugePools'])
+  host_require(host_exact(observed,row),'current capacity, profile or granted budget changed')
+  ann=meta.get('annotations',{});raw=ann.get('internal.autoscaling.neon.tech/dsga-host-ledger-v1')
+  host_require(isinstance(raw,str) and 0<len(raw.encode())<=192*1024
+   and 'autoscaling.neon.tech/dsga-host-ledger-protection' in meta.get('finalizers',[]),'unprotected Node ledger')
+  model=host_document(raw);origin=model['origin'];seq=host_uint(model['sequence'])
+  host_require(type(origin) is str and re.fullmatch('[a-f0-9]{32}',origin) and origin!='0'*32
+   and ann.get('internal.autoscaling.neon.tech/dsga-host-origin-v1')=='1:'+origin
+   and all(type(model.get(k)) is list and len(model[k])<=256 for k in ('holds','placements')),'original ledger shape or origin')
+  actor,acquired,first=physical_lease(before[key],b,now)
+  last,again,second=physical_lease(after[key],b,now)
+  host_require(first<=second and acquired==again and actor==last and model['lease_floor']==actor,
+               'Host Lease and original ledger fence do not agree')
+  if prior is not None:
+   saved=prior[name];old_epoch=host_uint(saved['lease_floor']['epoch']);epoch=host_uint(actor['epoch'])
+   host_require(saved['origin']==origin and host_uint(saved['sequence'])<=seq and old_epoch<=epoch
+    and (old_epoch<epoch or saved['lease_floor']==actor)
+    and (host_uint(saved['sequence'])<seq or host_exact(saved,model)),'ledger origin, sequence or fence regressed')
+  seen[name]=model
+ verify_physical_hosts(list(by_name.values()),seen)
+ return seen
+
+def verify_physical_hosts(rows,seen):
+ # A v11 record proves CPU coverage only. Compare every v12 binding and
+ # reservation, including explicit zeroes, before allowing catalog activation.
+ expected={row['binding']['node_name']:row for row in rows}
+ if not expected or len(expected)!=len(rows) or set(expected)!=set(seen):
+  raise RuntimeError('Physical Host membership differs from the approved snapshot')
+ for name,row in expected.items():
+  model=seen[name]
+  if (not host_exact(row['kubernetes_budget']['protocol_version'],3) or not host_exact(model.get('protocol_version'),12)
+   or model.get('binding')!=row['binding'] or not host_exact(model.get('profile'),row['profile'])
+   or model.get('outside_bytes')!=row['system_bytes'] or model.get('system_huge_pools')!=row['system_huge_pools']):
+   raise RuntimeError('Physical Host identity, profile or reservations changed before activation')
+
+def host_bootstrap_row(node,binding,profile,system_bytes,system_pools=None):
  # 原身份和预算策略是批准边界；本轮 RV 由实际 Scheduler 在启动时获取并 CAS。
  # 不把 Node 心跳或标签产生的版本推进误当成另一台 Host，也不刷新预算边界。
  if node['metadata']['name']!=binding['node_name'] or node['metadata']['uid']!=binding['node_uid']:raise RuntimeError('原 Host 身份变化')
@@ -37,8 +214,154 @@ def host_bootstrap_row(node,binding,profile,system_bytes):
   if not int(profile['system_cpu_millicores'])<allocatable<=capacity:raise ValueError('Original Node cannot cover explicit CPU reserve')
   fields=('cpu_accounting_version','system_cpu_millicores')+fields
   policy.update(protocol_version=2,capacity_cpu_millicores=str(capacity),allocatable_cpu_millicores=str(allocatable))
+ physical='host_memory_accounting_version' in profile
+ if physical:
+  fields=('host_memory_accounting_version',)+fields
+  if (type(profile['host_memory_accounting_version']) is not int or profile['host_memory_accounting_version']!=1
+   or type(profile.get('cpu_accounting_version')) is not int or profile['cpu_accounting_version']!=1
+   or type(profile.get('system_cpu_millicores')) is not str or set(profile)!=set(fields)):
+   raise ValueError('Physical memory requires the complete original CPU profile')
+  physical_budget(node,policy,system_pools)
+ elif system_pools is not None:
+  raise ValueError('Legacy accounting cannot carry an implicit pool policy')
  policy['profile_sha256']=digest(json.dumps({k:profile[k] for k in fields},separators=(',',':')).encode())
- return {'binding':copy.deepcopy(binding),'profile':profile,'system_bytes':system_bytes,'initialize_mode':'kubernetes-current-snapshot-v1','kubernetes_budget':policy}
+ row={'binding':copy.deepcopy(binding),'profile':profile,'system_bytes':system_bytes,'initialize_mode':'kubernetes-current-snapshot-v1','kubernetes_budget':policy}
+ if physical:row['system_huge_pools']=copy.deepcopy(system_pools)
+ return row
+
+def gateway_identity(namespace,release):
+ # One namespace-scoped identity also names the public CA projection in the Agent namespace.
+ for value in (namespace,release):
+  if not isinstance(value,str) or not value or len(value)>63 or not re.fullmatch('[a-z0-9]([-a-z0-9]*[a-z0-9])?',value):raise ValueError('Invalid Gateway identity')
+ if not release[0].isalpha() or len(release)>53:raise ValueError('Invalid Gateway release')
+ stem='gw-'+digest((namespace+'/'+release).encode())[:32]
+ return dict(selfSignedIssuerName=stem+'-bootstrap',rootCertificateName=stem+'-root',rootSecretName=stem+'-root',
+             caIssuerName=stem+'-issuer',certificateName=stem+'-leaf',agentCASecret=stem+'-public-ca')
+
+def gateway_history(history,stage):
+ expected={'install':['deployed'],'trust':['superseded','deployed']}
+ if stage not in expected or not isinstance(history,list) or len(history)!=len(expected[stage]):raise ValueError('Unconfirmed Gateway history')
+ for revision,(row,status) in enumerate(zip(history,expected[stage]),1):
+  if not isinstance(row,dict) or type(row.get('revision')) not in (int,str) or str(row['revision'])!=str(revision) or row.get('status')!=status:raise ValueError('Gateway revision requires reconciliation')
+ return len(history)
+
+def gateway_artifact(lock,registry,reference,ca):
+ # The registry changes with the site. The repository, manifest and source remain locked.
+ material=lock['managementGateway'];asset=material['asset'];role='neon-compute-management-gateway'
+ if (material!=lock['controlRelease']['managementGateway'] or material['chart']!='charts/compute-management-gateway'
+     or asset!=lock['dualFlavorRelease']['assets'][role] or material['listeners']!=[8443,8444]
+     or not ca or ca!=material['clientCASecret']):raise ValueError('Gateway release lock mismatch')
+ for key in ('sourceCommit','sourceTree','elfSHA256'):
+  size=64 if key=='elfSHA256' else 40
+  if not re.fullmatch('[a-f0-9]{%d}'%size,asset[key]) or not int(asset[key],16):raise ValueError('Gateway source identity')
+ for key in ('config','baseManifest'):
+  if not re.fullmatch('sha256:[0-9a-f]{64}',asset[key]):raise ValueError('Gateway carrier identity')
+ suffix='/neon/'+role+'@'
+ manifest=asset['reference'].rsplit('@',1)[-1]
+ if (not re.fullmatch('sha256:[0-9a-f]{64}',manifest) or manifest in (asset['config'],asset['baseManifest'])
+     or asset['reference']!='registry.invalid'+suffix+manifest or reference!=registry+suffix+manifest):
+  raise ValueError('Gateway manifest differs from the approved release')
+ return asset['elfSHA256']
+
+def gateway_routes(namespace,release,control,agent):
+ gateway_identity(namespace,release)
+ host=release+'.'+namespace+'.svc'
+ if (control['computeControlHost']!=host or control['computeGatewayURL']!='https://'+host+':8443'
+     or agent['gatewayURL']!='https://'+host+':8444'):
+  raise ValueError('Gateway service origins must match both listeners')
+ return host
+
+def gateway_progress(steps):
+ # Only a contiguous, successful prefix can resume automatically.
+ sequence=('helm-gateway','gateway-public-trust','helm-gateway-trust','gateway-trust-identity')
+ done=0
+ for i,name in enumerate(sequence):
+  if name not in steps:continue
+  if i!=done or steps[name].get('status')!='completed':
+   raise ValueError('Reconcile the original Gateway phase before continuing')
+  done+=1
+ return done
+
+def gateway_command(helm,stage,release,chart,namespace,values):
+ if stage is None:args=[helm,'install',release,chart]
+ elif stage=='gateway-trust':args=[helm,'upgrade',release,chart,'--reset-values']
+ else:raise ValueError('Unrecognized Gateway bootstrap phase')
+ return args+['-n',namespace,'-f',values,'--timeout','8m']
+
+def gateway_revision_values(expected,frozen,actual):
+ def canonical(values):return json.dumps(values,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
+ wanted=canonical(expected)
+ if canonical(frozen)!=wanted or canonical(actual)!=wanted:raise ValueError('Original Gateway revision values differ')
+ return digest(wanted)
+
+def gateway_owner(obj,kind,name,namespace,release,owner_ns):
+ m=obj['metadata'];a=m.get('annotations',{})
+ if (obj['kind']!=kind or m['name']!=name or m['namespace']!=namespace
+     or not isinstance(m.get('uid'),str) or not m['uid'] or m.get('deletionTimestamp') is not None
+     or m.get('labels',{}).get('app.kubernetes.io/managed-by')!='Helm'
+     or a.get('meta.helm.sh/release-name')!=release or a.get('meta.helm.sh/release-namespace')!=owner_ns):
+  raise ValueError('Gateway object identity or release ownership changed')
+ return m['uid']
+
+def gateway_observation(service,deploy,namespace,release,values):
+ labels={'app.kubernetes.io/component':'compute-management-gateway','app.kubernetes.io/instance':release}
+ ids={kind:gateway_owner(obj,kind,release,namespace,release,namespace)
+      for kind,obj in [('Service',service),('Deployment',deploy)]}
+ spec=service['spec'];pod=deploy['spec']['template'];template=pod['spec'];dsga=values['dsga']
+ if (spec.get('type')!='ClusterIP' or spec.get('clusterIP') in (None,'','None') or spec.get('externalName')
+     or spec.get('selector')!=labels or deploy['spec']['selector']!={'matchLabels':labels}
+     or any(pod['metadata']['labels'].get(k)!=v for k,v in labels.items())):
+  raise ValueError('Gateway selection is not isolated')
+ ports=spec['ports']
+ if (len(ports)!=2 or {(p['name'],p['port'],p['targetPort'],p.get('protocol','TCP')) for p in ports}
+     !={('management-tls',8443,'management-tls','TCP'),('dsga-tls',8444,'dsga-tls','TCP')}):
+  raise ValueError('Gateway ports changed')
+ matches=[c for c in template['containers'] if c['name']=='gateway']
+ if len(matches)!=1 or template.get('serviceAccountName')!=release:raise ValueError('Gateway workload identity')
+ c=matches[0];entry='/opt/neon-control/compute-gateway'
+ if (c.get('command')!=[entry] or c.get('args') or c['image']!=values['image']['reference']
+     or pod['metadata']['annotations'].get('neon-control/binary-sha256')!=values['runtime']['binarySha256']):
+  raise ValueError('Gateway program differs from the release')
+ env={'NEON_KUBE_NAMESPACE':namespace,'NEON_COMPUTE_GATEWAY_SERVICE':release,
+      'NEON_DSGA_AGENT_NAMESPACE':dsga['agentNamespace'],'NEON_DSGA_AGENT_SERVICE_ACCOUNT':dsga['agentServiceAccount'],
+      'NEON_DSGA_GATEWAY_BIND':':8444','NEON_DSGA_GATEWAY_CERT_FILE':'/etc/neon-dsga/gateway/tls.crt',
+      'NEON_DSGA_GATEWAY_KEY_FILE':'/etc/neon-dsga/gateway/tls.key'}
+ for k,v in env.items():
+  if [x.get('value') for x in c['env'] if x['name']==k]!=[v]:raise ValueError('Gateway environment differs')
+ mounts=c.get('volumeMounts',[])
+ tls=[m for m in mounts if m['name']=='dsga-dedicated-tls']
+ volumes=[v for v in template['volumes'] if v['name']=='dsga-dedicated-tls']
+ if (len(tls)!=1 or tls[0].get('readOnly') is not True or tls[0]['mountPath']!='/etc/neon-dsga/gateway'
+     or tls[0].get('subPath') or tls[0].get('subPathExpr') or len(volumes)!=1
+     or volumes[0]['secret']['secretName']!=dsga['tlsSecret']):
+  raise ValueError('Dedicated Gateway Secret binding differs')
+ items=volumes[0]['secret']['items']
+ if len(items)!=2 or {(i['key'],i['path']) for i in items}!={('tls.crt','tls.crt'),('tls.key','tls.key')}:
+  raise ValueError('Dedicated Gateway TLS projection differs')
+ for m in mounts:
+  path=m['mountPath'].rstrip('/')
+  if path==entry or entry.startswith(path+'/') or (m is not tls[0] and
+      (path.startswith('/etc/neon-dsga/gateway/') or '/etc/neon-dsga/gateway/'.startswith(path+'/'))):
+   raise ValueError('Gateway code or TLS mount covered')
+ return dict(namespace=namespace,release=release,uids=ids,image=c['image'],
+             binary=values['runtime']['binarySha256'],leaf=dsga['tlsSecret'])
+
+def gateway_certificate_scope(namespace,sans,usage):
+ # This is the control-plane-only listener. Compute-specific SNI remains mandatory.
+ names=[s.strip() for s in ','.join(sans.splitlines()[1:]).split(',') if s.strip()]
+ purposes=[s.strip() for s in ','.join(usage.splitlines()[1:]).split(',') if s.strip()]
+ if names!=['DNS:*.'+namespace+'.svc'] or 'TLS Web Server Authentication' not in purposes:
+  raise ValueError('Expected dedicated Gateway wildcard and server authentication')
+
+def gateway_frozen_values(initial,frozen,ca_digest):
+ bundle=frozen['dsga']['pki']['agentCABundle']
+ if (not bundle.startswith('-----BEGIN CERTIFICATE-----') or 'PRIVATE KEY' in bundle
+     or digest(bundle.encode('ascii'))!=ca_digest or initial['dsga']['pki'].get('agentCABundle')):
+  raise ValueError('Gateway public CA mismatch')
+ want=copy.deepcopy(initial);want['dsga']['pki']['agentCABundle']=bundle
+ if json.dumps(frozen,sort_keys=True)!=json.dumps(want,sort_keys=True):raise ValueError('Gateway frozen trust inputs changed')
+ return want
+
 
 class Site:
  def __init__(self,args):
@@ -73,10 +396,21 @@ class Site:
   scheduler=auto['dsga']['scheduler']
   scheduler['podProtectionNamespaces']=pod_protection_namespaces(scheduler.get('podProtectionNamespaces', []), (self.ns['agent'],self.ns['vmSystem'],platform))
   core['proxy']['computeAddress']='compute.'+ns+'.svc.'+self.domain+':'+core['proxy']['computeAddress'].rsplit(':',1)[1]
+  release=self.entries['gateway']['release']
+  if not isinstance(release,str) or len(release)>53 or not re.fullmatch('[a-z]([-a-z0-9]*[a-z0-9])?',release):raise RuntimeError('Invalid Gateway release identity')
+  # Only the standard installer derives these names. Never reuse a leaf or CA from a different release.
+  gateway=self.values['gateway']['dsga'];pki=gateway['pki']
+  if not gateway['enabled'] or not pki['enabled'] or pki['agentCASecret']!=auto['dsga']['agent']['managementCASecret']:raise RuntimeError('Gateway trust input differs from Agent')
+  self.gatewayInputCA=pki['agentCASecret']
+  if pki.get('agentCABundle') or auto['dsga']['agent'].get('managementCAKey')!='ca.crt':raise RuntimeError('Fresh Gateway requires an empty public projection and the CA key')
+  names=gateway_identity(ns,release)
+  pki.update(names);gateway['tlsSecret']=names['certificateName']
+  auto['dsga']['agent']['managementCASecret']=names['agentCASecret']
   for value,key in [(control['api'],'computeGatewayURL'),(auto['dsga']['agent'],'gatewayURL')]:
    u=urllib.parse.urlsplit(value[key])
    if u.scheme!='https' or u.port is None:raise RuntimeError('Explicit TLS Gateway port required')
    value[key]='https://'+self.entries['gateway']['release']+'.'+ns+'.svc:'+str(u.port)
+  gateway_routes(ns,release,control['api'],auto['dsga']['agent'])
   mgmt=core['storageController']['management'];self.values['pageserver']['config']['controllerEndpoint']='https://'+mgmt['serviceName']+'.'+ns+'.svc:'+str(mgmt['port'])+'/upcall/v1/';self.values['neonvm']['controller']['managedMemoryRetirement']['namespaces']=[ns]
  def save(self):
   if self.readonly:raise RuntimeError('只读检查不能修改安装收据')
@@ -253,6 +587,7 @@ class Site:
   for doc in docs:collect(doc)
   self.checkImages(refs);phase='helm-'+(stage or id)
   old=self.report['steps'].get(phase)
+  if id=='gateway' and old and old['status']!='completed':raise RuntimeError('Reconcile the original Gateway operation')
   if old and old['status']!='completed' and self.args.retry_phase==phase:
    resultFile=self.state/('helm/'+(stage or id)+'-result.json')
    if not resultFile.exists() or json.loads(resultFile.read_text())['exitCode']==0:raise RuntimeError('Retry requires a confirmed failed native Helm process')
@@ -260,13 +595,116 @@ class Site:
    if any(r['name']==e['release'] and r['namespace']==e['namespace'] for r in releases):raise RuntimeError('Original release exists; reconcile its exact history instead of replaying install')
    self.report.setdefault('reconciliations',[]).append({'phase':phase,'previous':copy.deepcopy(old),'proof':'known-failed-helm-exit-and-release-absent','unix':time.time()});del self.report['steps'][phase];self.save()
   def apply():
-   for doc in docs:self.claimBootstrapNamespace(doc,e)
-   args=[self.helm,'upgrade','--install',e['release'],str(chart),'-n',e['namespace'],'--reset-values','-f',str(valuesFile),'--timeout','8m']
+   if id=='control':self.currentPhysicalHosts()
+   if id=='gateway':
+    args=gateway_command(self.helm,stage,e['release'],str(chart),e['namespace'],str(valuesFile))
+    self.beforeGatewayApply(stage)
+   else:
+    for doc in docs:self.claimBootstrapNamespace(doc,e)
+    args=[self.helm,'upgrade','--install',e['release'],str(chart),'-n',e['namespace'],'--reset-values','-f',str(valuesFile),'--timeout','8m']
    if wait:args+=['--wait']
    result=subprocess.run(args,capture_output=True,timeout=520);self.private('helm/'+(stage or id)+'-result.json',{'exitCode':result.returncode,'stdoutSHA256':digest(result.stdout),'stderrSHA256':digest(result.stderr)});(self.state/('helm/'+(stage or id)+'.private.log')).write_bytes(result.stdout+result.stderr)
    if result.returncode:raise RuntimeError('Helm application failed; inspect original release history')
+   if id=='gateway':self.gatewayStage('trust' if stage else 'install',record=True)
   self.phase(phase,apply)
+ def bindGatewayArtifact(self):
+  self.checkContract()
+  package=pathlib.Path(__file__).resolve().parents[1]
+  lock=json.loads(safe_path(package/'standard-source-lock.json').read_text())
+  values=self.values['gateway'];runtime=values.setdefault('runtime',{})
+  binary=gateway_artifact(lock,self.config['registry'],values['image']['reference'],self.gatewayInputCA)
+  if (runtime.get('mode','image')!='image' or runtime.get('binaryHostPath') or
+      runtime.get('binarySha256') not in (None,'',binary) or values['service']['type']!='ClusterIP'):
+   raise RuntimeError('Gateway must use the frozen image and internal Service')
+  runtime.update(mode='image',binarySha256=binary)
+  self.gatewayInitial=copy.deepcopy(values)
+  entry=self.entries['gateway']
+  gateway_routes(entry['namespace'],entry['release'],self.values['control']['api'],self.values['autoscaler']['dsga']['agent'])
+  self.checkContract()
+
+ def gatewayPublicProjection(self,stage):
+  dsga=self.values['gateway']['dsga'];agent=dsga['agentNamespace'];name=dsga['pki']['agentCASecret']
+  entry=self.entries['gateway'];ns=entry['namespace'];release=entry['release']
+  # Never fetch data for an unrelated Secret. Only the single public CA key is projected.
+  if stage=='install':
+   raw=self.command('kubectl','-n',agent,'get','secret',name,'--ignore-not-found','-o','name')
+   if raw.strip():raise RuntimeError('Gateway public CA projection already exists')
+   return None
+  fields=('{{.metadata.uid}}','{{index .metadata.labels "app.kubernetes.io/managed-by"}}',
+          '{{index .metadata.annotations "meta.helm.sh/release-name"}}',
+          '{{index .metadata.annotations "meta.helm.sh/release-namespace"}}',
+          '{{if .metadata.deletionTimestamp}}deleting{{else}}current{{end}}',
+          '{{.type}}','{{len .data}}','{{index .data "ca.crt"}}')
+  raw=self.command('kubectl','-n',agent,'get','secret',name,'-o','go-template='+'|'.join(fields))
+  parts=raw.decode('ascii').split('|')
+  if (len(parts)!=8 or not parts[0] or parts[0]=='<no value>' or parts[1:7]!=['Helm',release,ns,'current','Opaque','1']
+      or digest(base64.b64decode(parts[7],validate=True))!=self.report['gatewayPublicCASHA256']):
+   raise RuntimeError('Gateway public trust projection identity differs')
+  return parts[0]
+
+ def gatewayStage(self,stage,record=False):
+  self.checkContract()
+  e=self.entries['gateway'];release=e['release'];ns=e['namespace']
+  def history():
+   return gateway_history(json.loads(self.command(self.helm,'history',release,'-n',ns,'--max','3','-o','json')),stage)
+  current=history()
+  def revision(number):
+   expected=self.gatewayInitial if number==1 else self.values['gateway']
+   key='gateway' if number==1 else 'gateway-trust'
+   frozen=json.loads(safe_path(self.state/'values'/(key+'.private.json')).read_text())
+   args=(release,'-n',ns,'--revision',str(number))
+   observed=json.loads(self.command(self.helm,'get','values',*args,'-o','json'))
+   values=gateway_revision_values(expected,frozen,observed)
+   return {'values':values,'manifest':digest(self.command(self.helm,'get','manifest',*args))}
+  first=revision(1)
+  selected=first if stage=='install' else revision(current)
+  service=self.kube('-n',ns,'get','service',release)
+  deployment=self.kube('-n',ns,'get','deployment',release)
+  identity=gateway_observation(service,deployment,ns,release,self.values['gateway'])
+  projection=self.gatewayPublicProjection(stage)
+  if history()!=current:raise RuntimeError('Gateway history changed during verification')
+  receipt={'revision':current,'identity':identity,'publicProjectionUID':projection,'content':selected}
+  stages=self.report.setdefault('gatewayStages',{})
+  if stage=='trust' and stages.get('install')!={'revision':1,'identity':identity,'publicProjectionUID':None,'content':first}:
+   raise RuntimeError('Original Gateway identity changed')
+  if record and stage not in stages:
+   stages[stage]=receipt
+   self.save()
+  if stages.get(stage)!=receipt:raise RuntimeError('Original Gateway receipt missing or changed')
+
+ def gatewayTrustCurrent(self):
+  dsga=self.values['gateway']['dsga'];namespace=self.entries['gateway']['namespace']
+  for key,secret in [('gatewayPublicCASHA256',dsga['pki']['rootSecretName']),('gatewayPublicLeafSHA256',dsga['tlsSecret'])]:
+   crt=self.command('kubectl','-n',namespace,'get','secret',secret,'-o',r'jsonpath={.data.tls\.crt}')
+   if digest(base64.b64decode(crt,validate=True))!=self.report[key]:raise RuntimeError('Gateway certificate changed during bootstrap')
+
+ def beforeGatewayApply(self,stage):
+  self.checkContract()
+  if stage is None:
+   e=self.entries['gateway'];release=e['release'];ns=e['namespace']
+   if self.get('service',release,ns) or self.get('deployment',release,ns):
+    raise RuntimeError('Gateway bootstrap cannot adopt existing resources')
+   self.gatewayPublicProjection('install')
+  else:
+   if stage!='gateway-trust':raise RuntimeError('Unexpected Gateway bootstrap stage')
+   self.gatewayTrustCurrent()
+   self.gatewayStage('install')
+
+ def bootstrapGateway(self):
+  # A confirmed second revision must never be checked as a first installation.
+  progress=gateway_progress(self.report['steps'])
+  if progress==0:self.helmApply('gateway')
+  if progress<2:self.phase('gateway-public-trust',self.trustGateway)
+  frozen=json.loads(safe_path(self.state/'gateway-trust-values.private.json').read_text())
+  self.values['gateway']=gateway_frozen_values(self.values['gateway'],frozen,self.report['gatewayPublicCASHA256'])
+  if progress<3:self.helmApply('gateway','gateway-trust')
+  self.gatewayTrustCurrent()
+  if progress<4:self.phase('gateway-trust-identity',lambda:self.gatewayStage('trust'))
+  else:self.gatewayStage('trust')
+
+
  def trustGateway(self):
+  self.gatewayStage('install')
   entry=self.entries['gateway'];gateway=self.values['gateway']['dsga'];pki=gateway['pki'];namespace=entry['namespace']
   root_name=pki.get('rootSecretName') or (entry['release']+'-dsga-root-ca')[:63].rstrip('-')
   leaf_name=gateway['tlsSecret']
@@ -280,9 +718,12 @@ class Site:
   text=self.command('openssl','x509','-in',str(ca_file),'-text','-noout').decode()
   if 'CA:TRUE' not in text or 'Certificate Sign' not in text:raise RuntimeError('Gateway trust requires a signing CA')
   service_host=entry['release']+'.'+namespace+'.svc'
+  if self.values['control']['api']['computeControlHost']!=service_host:raise RuntimeError('Gateway control host differs from the bound Service')
   for url,port in ((self.values['control']['api']['computeGatewayURL'],8443),(self.values['autoscaler']['dsga']['agent']['gatewayURL'],8444)):
    endpoint=urllib.parse.urlsplit(url)
    if (endpoint.scheme,endpoint.hostname,endpoint.port)!=('https',service_host,port):raise RuntimeError('Gateway Service routes differ from the release')
+  def extension(name):return self.command('openssl','x509','-in',str(leaf_file),'-noout','-ext',name).decode('ascii')
+  gateway_certificate_scope(namespace,extension('subjectAltName'),extension('extendedKeyUsage'))
   self.command('openssl','verify','-CAfile',str(ca_file),'-purpose','sslserver','-verify_hostname',service_host,str(leaf_file))
   pki['agentCABundle']=ca.decode('ascii');self.private('gateway-trust-values.private.json',self.values['gateway'])
   self.report.update(gatewayPublicCASHA256=digest(ca),gatewayPublicLeafSHA256=digest(leaf),gatewayServiceHost=service_host)
@@ -300,10 +741,18 @@ class Site:
   if not 1<=len(selected)<=16:raise RuntimeError('Current qualified Host protocol requires 1..16 eligible observed nodes')
   return sorted(selected,key=lambda n:n['metadata']['name'])
  def hosts(self):
-  selected=self.eligibleNodes();auto=self.values['autoscaler'];d=auto['dsga'];policy=self.config['hostPolicy'];profile=policy['profile'];profileHash=digest(json.dumps({k:profile[k] for k in ('id','scheduler_name','vm_overhead_bytes','pod_overhead_bytes')},separators=(',',':')).encode());rows=[];identities={}
+  selected=self.eligibleNodes();auto=self.values['autoscaler'];d=auto['dsga'];policy=self.config['hostPolicy'];profile=policy['profile']
+  # Check every selected node before creating the first Lease. The final
+  # binding uses the UID returned by the API, never a scheduler hint.
+  rows=[];identities={}
+  pools=policy.get('systemHugePools')
+  if 'systemHugePools' in policy and pools is None:raise ValueError('Missing system pools')
+  for n in selected:
+   meta=n['metadata']
+   host_bootstrap_row(n,{'node_name':meta['name'],'node_uid':meta['uid']},profile,policy['systemBytes'],pools)
   for n in selected:
    m=n['metadata'];name=m['name'];uid=m['uid'];lease=self.create({'apiVersion':'coordination.k8s.io/v1','kind':'Lease','metadata':{'name':'neon-dsga-host-'+name,'namespace':self.ns['workload'],'annotations':{'internal.autoscaling.neon.tech/dsga-host-lease-v1':'1:'+uid+':'+name},'ownerReferences':[{'apiVersion':'v1','kind':'Node','name':name,'uid':uid,'controller':True}]},'spec':{}})
-   binding={'node_name':name,'node_uid':uid,'namespace':self.ns['workload'],'lease_name':lease['metadata']['name'],'lease_uid':lease['metadata']['uid']};rows.append(host_bootstrap_row(n,binding,profile,policy['systemBytes']));identities[name]=uid
+   binding={'node_name':name,'node_uid':uid,'namespace':self.ns['workload'],'lease_name':lease['metadata']['name'],'lease_uid':lease['metadata']['uid']};rows.append(host_bootstrap_row(n,binding,profile,policy['systemBytes'],pools));identities[name]=uid
   d['hostIdentities']=identities;d['scheduler']['nodes']=rows;d['scheduler']['enabled']=False;pods=self.kube('get','pods','-A')['items'];d['scheduler']['podProtectionNamespaces']=pod_protection_namespaces(d['scheduler']['podProtectionNamespaces'], active_host_namespaces(pods, identities) - {self.ns['workload']});access=self.values['runtime-access'];access.update(allowedNodes=sorted(identities),hostLeaseNamespace=self.ns['workload'],hostLeaseNames=[r['binding']['lease_name'] for r in rows]);self.private('hosts.private.json',{'autoscaler':auto,'runtime-access':access});self.report['selectedHosts']=[{'name':n['metadata']['name'],'uid':n['metadata']['uid']} for n in selected];self.save()
  def prepareSockets(self):
   auto=self.values['autoscaler'];directories=[v['hostDirectory'] for v in [auto['dsga']['agent']['resourceReadSocket'],auto['dsga']['agent']['controlSocket']] if v['enabled']]
@@ -328,10 +777,34 @@ class Site:
   for row in d['scheduler']['nodes']:
    n=nodes[row['binding']['node_name']];m=n['metadata']
    if m['uid']!=row['binding']['node_uid'] or m.get('annotations',{}).get('internal.autoscaling.neon.tech/dsga-host-ledger-v1'):raise RuntimeError('First Host initialization requires original unused identity')
-   observed=host_bootstrap_row(n,row['binding'],row['profile'],row['system_bytes'])
+   approved=self.config['hostPolicy']
+   observed=host_bootstrap_row(n,row['binding'],approved['profile'],approved['systemBytes'],approved.get('systemHugePools'))
+   if (row['profile']!=observed['profile'] or row['system_bytes']!=observed['system_bytes']
+    or ('system_huge_pools' in row)!=('system_huge_pools' in observed)
+    or row.get('system_huge_pools')!=observed.get('system_huge_pools')):
+    raise RuntimeError('Approved Host profile or reserved pools changed before activation')
    if row.get('initialize_mode')!='kubernetes-current-snapshot-v1' or row['kubernetes_budget']!=observed['kubernetes_budget']:raise RuntimeError('原 Host 预算策略在激活前变化，禁止自动刷新批准边界')
    if m.get('annotations',{}).get('internal.autoscaling.neon.tech/dsga-host-origin-v1') or 'autoscaling.neon.tech/dsga-host-ledger-protection' in m.get('finalizers',[]):raise RuntimeError('原 Host 存在残缺保护状态，不能重新建账')
   d['scheduler']['enabled']=True;self.private('host-activation-values.private.json',auto)
+ def currentPhysicalHosts(self,first=False):
+  policy=self.config['hostPolicy']
+  if policy['profile'].get('host_memory_accounting_version')!=1:return None
+  d=self.values['autoscaler']['dsga'];scheduler=d['scheduler'];ns=self.ns['workload']
+  host_require(scheduler['enabled'] is True,'scheduler not activated')
+  rows=physical_bindings(scheduler['nodes'],d['hostIdentities'],ns,self.report,self.values['runtime-access'])
+  prior=None
+  if not first:
+   raw=safe_path(self.state/'initial-host-ledgers.private.json').read_bytes()
+   host_require(host_snapshot_hash(raw,scheduler['nodes'])==self.report.get('physicalHostSnapshotSHA256'),'original activation proof missing or changed')
+   prior=host_document(raw)
+   verify_physical_hosts(list(rows.values()),prior)
+  leases=sorted(row['binding']['lease_name'] for row in rows.values())
+  def observe():
+   return physical_objects(self.kube('-n',ns,'get','leases.coordination.k8s.io',*leases),'Lease',leases)
+  before=observe()
+  nodes=physical_objects(self.kube('get','nodes',*sorted(rows)),'Node',rows)
+  after=observe()
+  return physical_snapshot(rows,policy,before,nodes,after,time.time(),prior)
  def verifyHosts(self):
   deadline=time.monotonic()+120;expected=self.values['autoscaler']['dsga']['hostIdentities']
   while time.monotonic()<deadline:
@@ -341,9 +814,16 @@ class Site:
     if m['name'] in expected and m['uid']==expected[m['name']] and raw:seen[m['name']]=json.loads(raw)
    if len(seen)==len(expected):
     profile=self.config['hostPolicy']['profile']
-    if profile.get('cpu_accounting_version')==1 and any(model.get('protocol_version')!=11 or model.get('profile')!=profile for model in seen.values()):
+    if profile.get('host_memory_accounting_version')==1:
+     seen=self.currentPhysicalHosts(first=True)
+    elif profile.get('cpu_accounting_version')==1 and any(model.get('protocol_version')!=11 or model.get('profile')!=profile for model in seen.values()):
      raise RuntimeError('Original Host v11 and its explicit CPU reserve must be established before enabling the Catalog')
-    self.private('initial-host-ledgers.private.json',seen);return
+    self.private('initial-host-ledgers.private.json',seen)
+    if profile.get('host_memory_accounting_version')==1:
+     raw=safe_path(self.state/'initial-host-ledgers.private.json').read_bytes()
+     host_require(host_exact(host_document(raw),seen),'first observation readback')
+     self.report['physicalHostSnapshotSHA256']=host_snapshot_hash(raw,self.values['autoscaler']['dsga']['scheduler']['nodes'])
+    return
    time.sleep(3)
   raise RuntimeError('原 Host 首次建账未确认；保留原身份、预算策略与操作收据，只读核实后接续')
  def wireStorage(self):
@@ -359,7 +839,9 @@ class Site:
    elif isinstance(v,list):
     for x in v:collect(x)
    elif isinstance(v,str) and '@sha256:' in v:refs.add(v)
-  collect(catalog);self.checkImages(refs);self.secret(self.values['control']['dsga']['runtimeCatalogSecret'],{'catalog.json':json.dumps(catalog,separators=(',',':'))});self.private('catalog-bound.private.json',catalog)
+  collect(catalog);self.checkImages(refs)
+  self.currentPhysicalHosts()
+  self.secret(self.values['control']['dsga']['runtimeCatalogSecret'],{'catalog.json':json.dumps(catalog,separators=(',',':'))});self.private('catalog-bound.private.json',catalog)
  def verifySQLPublication(self):
   # 这里只核部署配置，实际拨号和数据库验收按原流程独立完成。
   sql=validate_sql_service(self.config['sqlService'],self.values['control']['service'])
@@ -375,6 +857,7 @@ class Site:
    if isinstance(doc,dict) and doc.get('kind') in ('Deployment','DaemonSet','StatefulSet'):
     ns=doc['metadata'].get('namespace',e['namespace']);self.command('kubectl','-n',ns,'rollout','status',doc['kind'].lower()+'/'+doc['metadata']['name'],'--timeout=300s',timeout=320)
  def reconcileRelease(self,id,attempt):
+  if id=='gateway':raise RuntimeError('A failed Gateway bootstrap requires its original release history and a qualified recovery plan')
   self.checkContract()
   if id not in self.entries or not re.fullmatch('[0-9]{3}',attempt):raise RuntimeError('Explicit selected release and reconciliation attempt required')
   phase='helm-'+id;old=self.report['steps'].get(phase);result=self.state/('helm/'+id+'-result.json');frozen=self.state/('values/'+id+'.private.json');entry=self.entries[id]
@@ -387,11 +870,12 @@ class Site:
   if intent in self.report.get('releaseReconciliations',{}):raise RuntimeError('Original reconciliation exists; inspect it instead of replaying')
   self.report.setdefault('releaseReconciliations',{})[intent]={'status':'submitted','originalPhase':phase,'originalFailedRevision':revision['revision'],'frozenValuesSHA256':digest(frozen.read_bytes()),'unix':time.time()};self.save();self.values[id]=values;self.helmApply(id,id+'-reconcile-'+attempt);self.rollout(id);old.update(status='completed',resolvedBy=intent,originalNativeExit=json.loads(result.read_text())['exitCode']);self.report['releaseReconciliations'][intent]['status']='completed';self.save();print(json.dumps({'status':'reconciled','originalPhase':phase,'reconciliation':intent,'originalFailurePreserved':True}))
  def install(self):
+  self.bindGatewayArtifact()
+  gateway_progress(self.report['steps'])
   self.phase('fresh-preflight',self.preflight);self.phase('new-credentials-and-pki',self.credentials)
   # 循环依赖只推迟等待，不用旧UID或降级认证填充；对象始终由其原Helm release创建。
-  self.helmApply('metadata');self.helmApply('neonvm');self.helmApply('gateway');self.phase('gateway-public-trust',self.trustGateway)
-  if 'gateway-public-trust' in self.report['steps'] and self.report['steps']['gateway-public-trust']['status']=='completed':self.values['gateway']=json.loads((self.state/'gateway-trust-values.private.json').read_text())
-  self.helmApply('gateway','gateway-trust');self.helmApply('pageserver','pageserver-pending-dependencies',False)
+  self.helmApply('metadata');self.helmApply('neonvm');self.bootstrapGateway()
+  self.helmApply('pageserver','pageserver-pending-dependencies',False)
   ps=self.values['core']['storageController']['externalManagedPageserver'];ps['serviceUID']=self.kube('-n',self.ns['workload'],'get','service',ps['serviceName'])['metadata']['uid'];self.helmApply('core','core-pending-adapter',False);self.phase('bind-new-storage-identities',self.wireStorage);self.values['adapter']=json.loads((self.state/'adapter-bound-values.private.json').read_text());self.helmApply('adapter')
   for id in ('core','pageserver','gateway','metadata','neonvm'):self.phase('rollout-'+id,lambda id=id:self.rollout(id))
   self.phase('discover-and-bind-new-hosts',self.hosts);hosts=json.loads((self.state/'hosts.private.json').read_text());self.values.update(hosts);self.phase('private-owner-socket-directories',self.prepareSockets);self.helmApply('runtime-access');self.helmApply('autoscaler','autoscaler-agent-warmup');self.phase('agent-warmup-ready',lambda:self.rollout('autoscaler'));self.phase('freeze-first-host-cas',self.activateHosts);self.values['autoscaler']=json.loads((self.state/'host-activation-values.private.json').read_text());self.helmApply('autoscaler','autoscaler-host-activation');self.phase('confirm-original-host-cas',self.verifyHosts);self.phase('bind-new-runtime-catalog',self.catalog)

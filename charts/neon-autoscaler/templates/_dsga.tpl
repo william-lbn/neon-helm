@@ -3,6 +3,7 @@
 {{- if .Values.dsga.enabled -}}
 {{- $a := .Values.dsga.agent -}}
 {{- $dsga := dict "gatewayURL" $a.gatewayURL "managementCAFile" "/etc/neon-dsga/management/ca.crt" "projectedTokenFile" "/var/run/secrets/neon-dsga/token" "requestTimeoutSeconds" $a.requestTimeoutSeconds "computeTimeoutSeconds" $a.computeTimeoutSeconds "pollIntervalSeconds" $a.pollIntervalSeconds "prepareQualifications" $a.prepareQualifications "automaticMemory" $a.automaticMemory -}}
+{{- include "neon-autoscaler.tenant.configure" (dict "agent" $a "config" $dsga) -}}
 {{- if $a.prewarmOwner.publicKey -}}
 {{- $_ := set $dsga "prewarmOwnerPublicKey" $a.prewarmOwner.publicKey -}}
 {{- end -}}
@@ -41,7 +42,60 @@
 {{- end -}}
 {{- end -}}
 
+{{- /* Huge-page fields are exact byte strings. Zero is allowed for capacity and reservations. */ -}}
+{{- define "neon-autoscaler.dsga.poolBytes" -}}
+{{- if not (and (kindIs "string" .) (eq . "0")) -}}
+{{- include "neon-autoscaler.dsga.decimal" (dict "value" . "maximum" "9223372036854775807") -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "neon-autoscaler.dsga.physicalBudget" -}}
+{{- $n := . -}}
+{{- $p := $n.kubernetes_budget -}}
+{{- if or (not (kindIs "string" $p.kubelet_version)) (not (regexMatch "^v1[.]36[.]6([+][^ \t\r\n]*)?$" $p.kubelet_version)) (ne $p.resource_semantics "kubernetes-v1.36.6-container-resource-intersection-v1") -}}
+{{- fail "Host physical budget requires supported kubelet version and resource semantics" -}}
+{{- end -}}
+{{- range $bytes := list $p.capacity_bytes $p.allocatable_bytes $p.system_reservation_bytes -}}
+{{- include "neon-autoscaler.dsga.decimal" (dict "value" $bytes "maximum" "9223372036854775807") -}}
+{{- end -}}
+{{- if or (gt (int64 $p.allocatable_bytes) (int64 $p.capacity_bytes)) (ge (int64 $p.system_reservation_bytes) (int64 $p.allocatable_bytes)) -}}
+{{- fail "Host physical budget normal reservation must fit original allocatable memory" -}}
+{{- end -}}
+{{- /* Check each pool independently. The kubelet has already deducted pools from normal memory. */ -}}
+{{- $available := dict -}}
+{{- range $axis, $pools := list $p.huge_pools $n.system_huge_pools -}}
+{{- if or (not (kindIs "slice" $pools)) (gt (len $pools) 16) -}}{{- fail "Host physical budget requires two explicit bounded pool vectors" -}}{{- end -}}
+{{- $previous := int64 0 -}}
+{{- range $pool := $pools -}}
+{{- include "neon-autoscaler.dsga.decimal" (dict "value" $pool.page_size_bytes "maximum" "9223372036854775807") -}}
+{{- $page := int64 $pool.page_size_bytes -}}
+{{- if or (lt $page 4096) (le $page $previous) -}}{{- fail "Host physical budget requires strictly ordered page sizes of at least 4096 bytes" -}}{{- end -}}
+{{- $factor := $page -}}
+{{- range until 62 -}}
+{{- if eq (mod $factor 2) 0 -}}{{- $factor = div $factor 2 -}}{{- end -}}
+{{- end -}}
+{{- if ne $factor 1 -}}{{- fail "Host physical budget requires power-of-two page sizes" -}}{{- end -}}
+{{- $previous = $page -}}
+{{- if eq $axis 0 -}}
+{{- include "neon-autoscaler.dsga.poolBytes" $pool.capacity_bytes -}}
+{{- include "neon-autoscaler.dsga.poolBytes" $pool.allocatable_bytes -}}
+{{- $capacity := int64 $pool.capacity_bytes -}}{{- $alloc := int64 $pool.allocatable_bytes -}}
+{{- if or (ne (mod $capacity $page) 0) (ne (mod $alloc $page) 0) (gt $alloc $capacity) -}}
+{{- fail "Host physical budget requires page-aligned capacity and allocatable bytes" -}}
+{{- end -}}
+{{- $_ := set $available $pool.page_size_bytes $alloc -}}
+{{- else -}}
+{{- include "neon-autoscaler.dsga.poolBytes" $pool.bytes -}}
+{{- $bytes := int64 $pool.bytes -}}
+{{- if or (not (hasKey $available $pool.page_size_bytes)) (ne (mod $bytes $page) 0) (gt $bytes (index $available $pool.page_size_bytes)) -}}
+{{- fail "Host physical budget system reservation must fit a matching original page pool" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- define "neon-autoscaler.dsga.guard" -}}
+{{- include "neon-autoscaler.tenant.guard" . -}}
 {{- $d := .Values.dsga -}}
 {{- if ne (int $d.pgVersion) 17 -}}{{- fail "DSGA qualification is PG17 only" -}}{{- end -}}
 {{- $resource := $d.agent.resourceReadSocket -}}
@@ -116,10 +170,21 @@
 {{- /* 显式 Host K8s 容量策略不是全 Host 内核物理认证；Guest 资格另行完整核验。 */ -}}
 {{- if and (hasKey $n "placement_floor_upgrade_mode") (or (ne $n.placement_floor_upgrade_mode "original-ordinary-placement-snapshot-v1") (hasKey $n "cpu_accounting_upgrade_mode") (hasKey $n "memory_accounting_upgrade_mode") (hasKey $n.profile "cpu_accounting_version") (hasKey $n.profile "host_memory_accounting_version") (not (hasKey $n "kubernetes_budget"))) -}}{{- fail "Original ordinary placement transition requires an existing memory-only profile and budget" -}}{{- end -}}
 {{- if and (hasKey $n "cpu_accounting_upgrade_mode") (or (ne $n.cpu_accounting_upgrade_mode "original-placement-snapshot-v1") (not (hasKey $n.profile "cpu_accounting_version")) (not (hasKey $n "kubernetes_budget"))) -}}{{- fail "Existing Host upgrade requires original placement snapshot and CPU policy" -}}{{- end -}}
+{{- $physical := hasKey $n.profile "host_memory_accounting_version" -}}
+{{- if $physical -}}
+{{- if or (ne (toString $n.profile.host_memory_accounting_version) "1") (not (hasKey $n.profile "cpu_accounting_version")) (not (hasKey $n "kubernetes_budget")) (not (hasKey $n "system_huge_pools")) -}}
+{{- fail "Host physical budget requires the original CPU profile, budget and system pools" -}}
+{{- end -}}
+{{- if and (hasKey $n "memory_accounting_upgrade_mode") (ne $n.memory_accounting_upgrade_mode "original-physical-placement-snapshot-v1") -}}
+{{- fail "Host physical budget requires the original physical placement snapshot for upgrades" -}}
+{{- end -}}
+{{- else if or (hasKey $n "system_huge_pools") (hasKey $n "memory_accounting_upgrade_mode") -}}
+{{- fail "Historical Host profiles cannot set physical system reservations or upgrades" -}}
+{{- end -}}
 {{- if hasKey $n "kubernetes_budget" -}}
 {{- $p := $n.kubernetes_budget -}}
 {{- $cpu := hasKey $n.profile "cpu_accounting_version" -}}
-{{- if or (not $p) (ne (int $p.protocol_version) (ternary 2 1 $cpu)) (ne $p.scope "kubernetes-node-memory-budget-v1") (ne $p.node_name $name) (ne $p.node_uid $n.binding.node_uid) (ne $p.system_reservation_bytes $n.system_bytes) -}}
+{{- if or (not $p) (ne (int $p.protocol_version) (ternary 3 (ternary 2 1 $cpu) $physical)) (ne $p.scope "kubernetes-node-memory-budget-v1") (ne $p.node_name $name) (ne $p.node_uid $n.binding.node_uid) (ne $p.system_reservation_bytes $n.system_bytes) -}}
 {{- fail "DSGA Kubernetes budget must match the explicit original Node and system reservation" -}}
 {{- end -}}
 {{- range $bytes := list $p.capacity_bytes $p.allocatable_bytes $p.system_reservation_bytes -}}
@@ -133,6 +198,12 @@
 {{- end -}}
 {{- if or (ne (int $n.profile.cpu_accounting_version) 1) (gt (int64 $p.allocatable_cpu_millicores) (int64 $p.capacity_cpu_millicores)) (ge (int64 $n.profile.system_cpu_millicores) (int64 $p.allocatable_cpu_millicores)) -}}{{- fail "Host CPU reserve exceeds its original capacity" -}}{{- end -}}
 {{- $profileRaw = printf "{\"cpu_accounting_version\":1,\"system_cpu_millicores\":%s,%s" (toJson $n.profile.system_cpu_millicores) (trimPrefix "{" $profileRaw) -}}
+{{- end -}}
+{{- if $physical -}}
+{{- include "neon-autoscaler.dsga.physicalBudget" $n -}}
+{{- $profileRaw = printf "{\"host_memory_accounting_version\":1,%s" (trimPrefix "{" $profileRaw) -}}
+{{- else if or (hasKey $p "huge_pools") (hasKey $p "resource_semantics") (hasKey $p "kubelet_version") -}}
+{{- fail "Historical Kubernetes policies cannot set physical memory fields" -}}
 {{- end -}}
 {{- if ne $p.profile_sha256 (sha256sum $profileRaw) -}}{{- fail "DSGA Kubernetes budget must match the original Host profile SHA256" -}}{{- end -}}
 {{- /* Capacity/Allocatable 的实际 Node 漂移与防超卖算术由 AS 生产入口核验。 */ -}}

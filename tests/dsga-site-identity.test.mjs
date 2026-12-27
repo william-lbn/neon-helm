@@ -294,3 +294,117 @@ for (const count of [1, 5, 16]) test(`open placement keeps Node authority bound 
     assert.ok(role.rules[0].resourceNames.length > 0);
   }
 });
+
+// Host budget fixtures use only synthetic Node identities, never an inferred placement.
+function hostBudgetFixture(versions = [3]) {
+  const v = valuesFor('neon-autoscaler', versions.length);
+  v.compatibility = {expectedKubernetesMinor: '36', allowUntestedKubernetes: false};
+  for (const [i, version] of versions.entries()) {
+    const n = v.dsga.scheduler.nodes[i];
+    if (version === 1) continue;
+    const p = n.kubernetes_budget;
+    // Match json.Marshal(hostguard.Profile), independent of input map key order.
+    const profile = {
+      ...(version === 3 ? {host_memory_accounting_version: 1} : {}),
+      cpu_accounting_version: 1, system_cpu_millicores: '500', ...n.profile,
+    };
+    n.profile = Object.fromEntries(Object.entries(profile).reverse());
+    Object.assign(p, {
+      protocol_version: version, capacity_cpu_millicores: '4000', allocatable_cpu_millicores: '3500',
+      profile_sha256: createHash('sha256').update(JSON.stringify(profile)).digest('hex'),
+    });
+    if (version === 3) {
+      n.system_huge_pools = [];
+      Object.assign(p, {
+        kubelet_version: 'v1.36.6', resource_semantics: 'kubernetes-v1.36.6-container-resource-intersection-v1',
+        huge_pools: [],
+      });
+    }
+  }
+  return v;
+}
+
+function hostPools(n) {
+  n.kubernetes_budget.huge_pools = [
+    {page_size_bytes: '2097152', capacity_bytes: '8388608', allocatable_bytes: '6291456'},
+    {page_size_bytes: '1073741824', capacity_bytes: '0', allocatable_bytes: '0'},
+  ];
+  n.system_huge_pools = [{page_size_bytes: '2097152', bytes: '2097152'}, {page_size_bytes: '1073741824', bytes: '0'}];
+}
+
+function checkHostBudget(v) {
+  const docs = render('neon-autoscaler', v, null, '1.36.6');
+  const cm = docs.find(d => d.kind === 'ConfigMap' && d.metadata.name === 'scheduler-plugin-config');
+  assert.deepEqual(JSON.parse(cm.data['autoscale-enforcer-config.json']).dsgaHost.nodes, v.dsga.scheduler.nodes);
+}
+
+function rejectHostBudget(mutate, expected, version = 3) {
+  const v = hostBudgetFixture([version]);
+  const n = v.dsga.scheduler.nodes[0];
+  if (version === 3) hostPools(n);
+  mutate(n, n.kubernetes_budget);
+  render('neon-autoscaler', v, expected, '1.36.6');
+}
+
+test('Host budget v3 preserves mixed v1 v2 and v3 domains with explicit empty arrays', () => {
+  const v = hostBudgetFixture([1, 2, 3]);
+  const [memory, cpu, physical] = v.dsga.scheduler.nodes;
+  memory.placement_floor_upgrade_mode = 'original-ordinary-placement-snapshot-v1';
+  cpu.cpu_accounting_upgrade_mode = 'original-placement-snapshot-v1';
+  physical.initialize_mode = 'kubernetes-current-snapshot-v1';
+  checkHostBudget(v);
+});
+
+test('Host budget v3 preserves original version suffix, physical upgrade and independent pools', () => {
+  const v = hostBudgetFixture([3, 3]);
+  const [upgrade, existing] = v.dsga.scheduler.nodes;
+  hostPools(upgrade);
+  upgrade.kubernetes_budget.kubelet_version = 'v1.36.6+offline.1';
+  upgrade.memory_accounting_upgrade_mode = 'original-physical-placement-snapshot-v1';
+  existing.kubernetes_budget.huge_pools.push({
+    page_size_bytes: '4611686018427387904', capacity_bytes: '4611686018427387904', allocatable_bytes: '4611686018427387904',
+  });
+  checkHostBudget(v);
+});
+
+test('Host budget v3 rejects mixed generations, unsupported versions and incorrect profile order', () => {
+  rejectHostBudget(n => { delete n.profile.cpu_accounting_version; }, /cpu_accounting_version/);
+  rejectHostBudget(n => { n.profile.host_memory_accounting_version = 2; }, /host_memory_accounting_version/);
+  rejectHostBudget((n, p) => { p.protocol_version = 2; }, /protocol_version/);
+  rejectHostBudget((n, p) => { delete p.capacity_cpu_millicores; }, /capacity_cpu_millicores/);
+  rejectHostBudget((n, p) => { p.allocatable_cpu_millicores = n.profile.system_cpu_millicores; }, /CPU reserve/);
+  rejectHostBudget((n, p) => { p.allocatable_bytes = n.system_bytes; }, /normal reservation/);
+  rejectHostBudget((n, p) => { p.kubelet_version = 'v1.36.7'; }, /kubelet_version/);
+  rejectHostBudget((n, p) => { p.kubelet_version = 'v1.36.6+bad suffix'; }, /kubelet_version/);
+  rejectHostBudget((n, p) => { p.resource_semantics = 'unknown'; }, /resource_semantics/);
+  rejectHostBudget(n => { n.memory_accounting_upgrade_mode = 'original-placement-snapshot-v1'; }, /memory_accounting_upgrade_mode/);
+  rejectHostBudget((n, p) => {
+    p.profile_sha256 = createHash('sha256').update(JSON.stringify(n.profile)).digest('hex');
+  }, /profile SHA256/);
+  rejectHostBudget(n => { n.system_huge_pools = []; }, /scheduler.nodes|Historical Host/, 1);
+  rejectHostBudget((n, p) => { p.huge_pools = []; }, /kubernetes_budget|Historical Kubernetes/, 2);
+  rejectHostBudget((n, p) => { p.protocol_version = 3; }, /protocol_version/, 2);
+});
+
+test('Host budget v3 requires explicit typed pool arrays and byte strings', () => {
+  rejectHostBudget(n => { delete n.system_huge_pools; }, /system_huge_pools/);
+  rejectHostBudget((n, p) => { delete p.huge_pools; }, /huge_pools/);
+  rejectHostBudget(n => { n.system_huge_pools = null; }, /system_huge_pools/);
+  rejectHostBudget((n, p) => { p.huge_pools = null; }, /huge_pools/);
+  rejectHostBudget((n, p) => { p.huge_pools = Array(17).fill(p.huge_pools[0]); }, /huge_pools/);
+  rejectHostBudget(n => { n.system_huge_pools[0].bytes = 0; }, /system_huge_pools/);
+  rejectHostBudget((n, p) => { p.huge_pools[0].allocatable_bytes = '00'; }, /allocatable_bytes/);
+  rejectHostBudget((n, p) => { p.huge_pools[0].capacity_bytes = '9223372036854775808'; }, /exact integer range/);
+});
+
+test('Host budget v3 rejects duplicate, unaligned, missing and overcommitted page sizes', () => {
+  rejectHostBudget((n, p) => { p.huge_pools.reverse(); }, /strictly ordered/);
+  rejectHostBudget(n => { n.system_huge_pools[1] = n.system_huge_pools[0]; }, /strictly ordered/);
+  rejectHostBudget((n, p) => { p.huge_pools[0].page_size_bytes = '2048'; }, /strictly ordered/);
+  rejectHostBudget((n, p) => { p.huge_pools[0].page_size_bytes = '12288'; }, /power-of-two/);
+  rejectHostBudget((n, p) => { p.huge_pools[0].capacity_bytes = '9007199254740993'; }, /page-aligned/);
+  rejectHostBudget((n, p) => { p.huge_pools[0].allocatable_bytes = '10485760'; }, /page-aligned/);
+  rejectHostBudget((n, p) => { p.huge_pools.pop(); }, /matching original page/);
+  rejectHostBudget(n => { n.system_huge_pools[0].bytes = '8388608'; }, /matching original page/);
+  rejectHostBudget(n => { n.system_huge_pools[0].bytes = '1'; }, /matching original page/);
+});

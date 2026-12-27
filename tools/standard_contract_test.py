@@ -982,6 +982,327 @@ class SchedulerForward(unittest.TestCase):
                 self.seal.current_scheduler(image, source, code, tree, ancestry, previous)
 
 
+class GatewaySiteIdentity(unittest.TestCase):
+    def test_gateway_scope_and_revision_history(self):
+        module = load('standard-site')
+        names = module.gateway_identity('a-b', 'c')
+        self.assertEqual(names, module.gateway_identity('a-b', 'c'))
+        self.assertNotEqual(names['agentCASecret'], module.gateway_identity('a', 'b-c')['agentCASecret'])
+        self.assertNotEqual(names['agentCASecret'], module.gateway_identity('a-b', 'd')['agentCASecret'])
+        self.assertNotEqual(names['agentCASecret'], names['rootSecretName'])
+        self.assertNotEqual(names['certificateName'], names['rootSecretName'])
+        for invalid in ('', None, 'a.b', '1bad', 'a' * 54, 'test/alt'):
+            with self.assertRaises(ValueError):
+                module.gateway_identity('site', invalid)
+        initial = [{'revision': 1, 'status': 'deployed'}]
+        trust = [{'revision': 1, 'status': 'superseded'}, {'revision': '2', 'status': 'deployed'}]
+        self.assertEqual(module.gateway_history(initial, 'install'), 1)
+        self.assertEqual(module.gateway_history(trust, 'trust'), 2)
+        for stage, rows in [('trust', initial), ('install', trust), ('trust', trust[::-1]),
+                            ('trust', trust + initial), ('install', []),
+                            ('install', [dict(initial[0], status='pending-install')]),
+                            ('install', [dict(initial[0], revision=True)])]:
+            with self.assertRaises(ValueError):
+                module.gateway_history(rows, stage)
+
+
+class GatewayBootstrap(unittest.TestCase):
+    def setUp(self):
+        self.m = load('standard-site')
+
+    def test_distinct_install_and_upgrade_commands(self):
+        def argv(stage):
+            return self.m.gateway_command('helm', stage, 'blue', 'chart', 'tenant', 'values')
+        self.assertEqual(argv(None), ['helm', 'install', 'blue', 'chart', '-n', 'tenant', '-f', 'values', '--timeout', '8m'])
+        self.assertEqual(argv('gateway-trust'), ['helm', 'upgrade', 'blue', 'chart', '--reset-values',
+                                                 '-n', 'tenant', '-f', 'values', '--timeout', '8m'])
+        with self.assertRaises(ValueError):
+            argv('other')
+
+    def test_resume_only_successful_prefix(self):
+        order = ['helm-gateway', 'gateway-public-trust', 'helm-gateway-trust', 'gateway-trust-identity']
+        steps = {'unrelated': {'status': 'completed'}}
+        for index, stage in enumerate(order):
+            self.assertEqual(self.m.gateway_progress(steps), index)
+            for status in ('submitted', 'failed', 'unknown'):
+                with self.assertRaises(ValueError):
+                    self.m.gateway_progress(dict(steps, **{stage: {'status': status}}))
+            steps[stage] = {'status': 'completed'}
+        self.assertEqual(self.m.gateway_progress(steps), 4)
+        for missing in order[:-1]:
+            with self.assertRaises(ValueError):
+                self.m.gateway_progress({k: v for k, v in steps.items() if k != missing})
+
+    def test_first_revision_values_are_immutable(self):
+        expected = {'scope': 'new', 'enabled': True}
+        frozen = {'enabled': True, 'scope': 'new'}
+        self.assertEqual(len(self.m.gateway_revision_values(expected, frozen, expected)), 64)
+        for changed in (dict(frozen, scope='foreign'), dict(frozen, enabled=1)):
+            with self.assertRaises(ValueError):
+                self.m.gateway_revision_values(expected, changed, expected)
+            with self.assertRaises(ValueError):
+                self.m.gateway_revision_values(expected, frozen, changed)
+
+    def test_approved_release_artifact(self):
+        from copy import deepcopy
+        m = self.m
+        role = 'neon-compute-management-gateway'
+        suffix = '/neon/' + role + '@sha256:' + 'a' * 64
+        asset = dict(reference='registry.invalid' + suffix, config='sha256:' + 'b' * 64,
+                     sourceCommit='a' * 40, sourceTree='b' * 40, baseManifest='sha256:' + 'c' * 64,
+                     elfSHA256='d' * 64)
+        material = dict(asset=asset, listeners=[8443, 8444], clientCASecret='public',
+                        chart='charts/compute-management-gateway')
+        lock = dict(managementGateway=material, controlRelease=dict(managementGateway=deepcopy(material)),
+                    dualFlavorRelease=dict(assets={role: deepcopy(asset)}))
+        image = 'registry.test:5000' + suffix
+        self.assertEqual(m.gateway_artifact(lock, 'registry.test:5000', image, 'public'), asset['elfSHA256'])
+        for name in (image + ':tag', image.replace('a' * 64, 'b' * 64), 'registry.invalid' + suffix):
+            with self.assertRaises(ValueError):
+                m.gateway_artifact(lock, 'registry.test:5000', name, 'public')
+        for obj in (material['asset'], lock['controlRelease']['managementGateway']['asset'],
+                    lock['dualFlavorRelease']['assets'][role]):
+            with patch.dict(obj, elfSHA256='e' * 64), self.assertRaises(ValueError):
+                m.gateway_artifact(lock, 'registry.test:5000', image, 'public')
+
+    def test_routes_and_compute_sni_scope(self):
+        for ns, name in [('east-1', 'gateway-a'), ('west-2', 'blue')]:
+            host = name + '.' + ns + '.svc'
+            control = dict(computeControlHost=host, computeGatewayURL='https://' + host + ':8443')
+            agent = dict(gatewayURL='https://' + host + ':8444')
+            self.assertEqual(self.m.gateway_routes(ns, name, control, agent), host)
+            for value in (agent['gatewayURL'] + '/', control['computeGatewayURL'], 'https://other.' + ns + '.svc:8444'):
+                with self.assertRaises(ValueError):
+                    self.m.gateway_routes(ns, name, control, dict(gatewayURL=value))
+            with self.assertRaises(ValueError):
+                self.m.gateway_routes(ns, name, dict(control, computeControlHost='other'), agent)
+            usage = 'X509v3 Extended Key Usage:\n    TLS Web Server Authentication\n'
+            san = 'X509v3 Subject Alternative Name:\n    DNS:'
+            wildcard = '*.' + ns + '.svc'
+            self.m.gateway_certificate_scope(ns, san + wildcard, usage)
+            for alternative in (host, '*.other.svc', wildcard + ', DNS:*.other.svc'):
+                with self.assertRaises(ValueError):
+                    self.m.gateway_certificate_scope(ns, san + alternative, usage)
+            with self.assertRaises(ValueError):
+                self.m.gateway_certificate_scope(ns, san + wildcard, 'usage\nTLS Web Client Authentication')
+
+    def test_public_ca_only_difference(self):
+        from copy import deepcopy
+        original = {'image': {'reference': 'fixture'}, 'dsga': {'pki': {'agentCABundle': ''}}}
+        frozen = deepcopy(original)
+        ca = '-----BEGIN CERTIFICATE-----\npublic-test\n-----END CERTIFICATE-----\n'
+        frozen['dsga']['pki']['agentCABundle'] = ca
+        expected = hashlib.sha256(ca.encode()).hexdigest()
+        self.assertEqual(self.m.gateway_frozen_values(original, frozen, expected), frozen)
+        self.assertEqual(original['dsga']['pki']['agentCABundle'], '')
+        with self.assertRaises(ValueError):
+            self.m.gateway_frozen_values(original, frozen, 'f' * 64)
+        with patch.dict(frozen['image'], reference='replacement'), self.assertRaises(ValueError):
+            self.m.gateway_frozen_values(original, frozen, expected)
+
+    def test_exact_gateway_ownership_selection_and_tls(self):
+        release, ns, binary = 'blue', 'tenant', 'a' * 64
+        labels = {'app.kubernetes.io/component': 'compute-management-gateway', 'app.kubernetes.io/instance': release}
+        def obj(kind, spec):
+            metadata = dict(name=release, namespace=ns, uid=kind + '-id',
+                            labels={'app.kubernetes.io/managed-by': 'Helm'},
+                            annotations={'meta.helm.sh/release-name': release, 'meta.helm.sh/release-namespace': ns})
+            return dict(kind=kind, metadata=metadata, spec=spec)
+        ports = [dict(name=k, targetPort=k, port=v) for k, v in [('management-tls', 8443), ('dsga-tls', 8444)]]
+        service = obj('Service', dict(type='ClusterIP', clusterIP='fixture', selector=labels.copy(), ports=ports))
+        dsga = dict(agentNamespace='agents', agentServiceAccount='runner', tlsSecret='leaf')
+        values = dict(dsga=dsga, image=dict(reference='image'), runtime=dict(binarySha256=binary))
+        env = dict(NEON_KUBE_NAMESPACE=ns, NEON_COMPUTE_GATEWAY_SERVICE=release, NEON_DSGA_AGENT_NAMESPACE='agents',
+                   NEON_DSGA_AGENT_SERVICE_ACCOUNT='runner', NEON_DSGA_GATEWAY_BIND=':8444',
+                   NEON_DSGA_GATEWAY_CERT_FILE='/etc/neon-dsga/gateway/tls.crt',
+                   NEON_DSGA_GATEWAY_KEY_FILE='/etc/neon-dsga/gateway/tls.key')
+        tls = dict(name='dsga-dedicated-tls', readOnly=True, mountPath='/etc/neon-dsga/gateway')
+        container = dict(name='gateway', image='image', command=['/opt/neon-control/compute-gateway'],
+                         env=[dict(name=k, value=v) for k,v in env.items()], volumeMounts=[tls])
+        secret = dict(secretName='leaf', items=[dict(key=k, path=k) for k in ('tls.crt', 'tls.key')])
+        pod = dict(serviceAccountName=release, containers=[container], volumes=[dict(name=tls['name'], secret=secret)])
+        template = dict(metadata=dict(labels=labels.copy(), annotations={'neon-control/binary-sha256': binary}), spec=pod)
+        deploy = obj('Deployment', dict(selector=dict(matchLabels=labels.copy()), template=template))
+        def observe():
+            return self.m.gateway_observation(service, deploy, ns, release, values)
+        initial = observe()
+        with patch.dict(service['metadata'], uid='replacement'):
+            self.assertNotEqual(initial, observe())
+        for target, mutation in [
+                (service['metadata'], dict(deletionTimestamp='now')),
+                (deploy['metadata']['annotations'], {'meta.helm.sh/release-name': 'old'}),
+                (deploy['metadata']['labels'], {'app.kubernetes.io/managed-by': 'foreign'}),
+                (service['spec'], dict(selector={'app.kubernetes.io/name': 'old'})),
+                (deploy['spec']['selector'], dict(matchExpressions=[])),
+                (ports[1], dict(targetPort='management-tls')),
+                (container, dict(image='other')), (container, dict(args=['extra'])),
+                (container['env'][0], dict(value='other')), (pod, dict(serviceAccountName='old')),
+                (tls, dict(readOnly=False)), (secret, dict(secretName='other'))]:
+            with self.subTest(change=mutation), patch.dict(target, mutation), self.assertRaises(ValueError):
+                observe()
+
+
+class GatewayUpgradeSource(unittest.TestCase):
+    def setUp(self):
+        chart = pathlib.Path(__file__).resolve().parents[1] / 'charts/compute-management-gateway'
+        self.template = (chart / 'templates/gateway.yaml').read_text()
+
+    def test_live_selector_not_a_values_override(self):
+        raw = self.template
+        self.assertEqual(raw.count('lookup "apps/v1" "Deployment" .Release.Namespace $name'), 1)
+        self.assertEqual(raw.count('lookup "v1" "Service" .Release.Namespace $name'), 1)
+        self.assertEqual(raw.count('matchLabels: {{ $deploymentSelector | toJson }}'), 1)
+        self.assertEqual(raw.count('labels: {{ $podLabels | toJson }}'), 1)
+        self.assertEqual(raw.count('selector: {{ $selector | toJson }}'), 1)
+        guard = raw[:raw.index('apiVersion: v1')]
+        self.assertNotIn('.Values', guard.replace('.Values.replicaCount', ''))
+        self.assertIn('deepEqual $current.spec.selector (dict "matchLabels" $original)', guard)
+        self.assertNotIn('deepEqual $service.spec.selector $original', guard)
+        self.assertIn('if not (deepEqual $service.spec.selector $selector)', guard)
+        self.assertIn('merge (dict) $original $selector', guard)
+        self.assertIn('maxSurge: 1, maxUnavailable: 0', raw)
+
+    def test_role_names_and_transition_checks_are_bound(self):
+        raw = self.template
+        self.assertIn('$rolePrefix = printf "%s-%s" $name .Release.Namespace', raw)
+        for suffix in ('tokenreview', 'agent-observer'):
+            self.assertEqual(raw.count('printf "%s-' + suffix + '" $rolePrefix | quote'), 3)
+        # Both immutable selector forms must reach the same pre-rollout checks.
+        guard = raw[:raw.index('apiVersion: v1')]
+        branches, shared = guard.split('{{- range $key, $value := $podLabels -}}')
+        self.assertIn('$podLabels := $selector', branches)
+        self.assertIn('$podLabels = merge (dict) $original $selector', branches)
+        self.assertIn('else if or (not (deepEqual $current.spec.selector (dict "matchLabels" $selector)))', branches)
+        self.assertTrue(branches.endswith('{{- end -}}\n'))
+        self.assertIn('index $current.spec.template.metadata.labels $key', shared)
+        self.assertIn('$current.spec.paused', shared)
+        for term in ('lt $desired 1', 'lt (int64 .Values.replicaCount) 1', 'lt $generation 1',
+                     'ne (int64 $status.observedGeneration) $generation'):
+            self.assertIn(term, shared)
+        for field in ('replicas', 'readyReplicas', 'updatedReplicas', 'availableReplicas'):
+            self.assertIn('ne (int64 $status.' + field + ') $desired', shared)
+        for field in ('unavailableReplicas', 'terminatingReplicas'):
+            self.assertIn('gt (int64 $status.' + field + ') 0', shared)
+
+
+class GatewayUpgradeRender(unittest.TestCase):
+    """Run only on an approved Helm test worker. The product chart has no fixture switch."""
+    release = 'gateway-east'
+    namespace = 'area-blue'
+    original = {'app.kubernetes.io/name': release}
+    target = {'app.kubernetes.io/component': 'compute-management-gateway', 'app.kubernetes.io/instance': release}
+    combined = dict(original, **target)
+
+    def before(self, *, modern=False):
+        def metadata(kind):
+            return dict(uid='fixture-' + kind, name=self.release, namespace=self.namespace, generation=8,
+                        annotations={'meta.helm.sh/release-name': self.release,
+                                     'meta.helm.sh/release-namespace': self.namespace},
+                        labels={'app.kubernetes.io/managed-by': 'Helm'})
+        dep = dict(metadata=metadata('deployment'),
+                   spec=dict(selector=dict(matchLabels=dict(self.target if modern else self.original)), replicas=2,
+                             template=dict(metadata=dict(labels=dict(self.target if modern else self.combined)))),
+                   status=dict(observedGeneration=8, replicas=2, readyReplicas=2, updatedReplicas=2, availableReplicas=2))
+        service = dict(metadata=metadata('service'), spec=dict(selector=dict(self.target)))
+        return dep, service
+
+    def render(self, objects=None, error=None):
+        # Restrict the substitution to the two API reads in an isolated copy.
+        import yaml
+        src = pathlib.Path(__file__).resolve().parents[1] / 'charts/compute-management-gateway'
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            chart = root / 'gateway'
+            shutil.copytree(src, chart)
+            file = chart / 'templates/gateway.yaml'
+            if objects is not None:
+                code = file.read_text()
+                for match, obj in zip(('lookup "apps/v1" "Deployment" .Release.Namespace $name',
+                                       'lookup "v1" "Service" .Release.Namespace $name'), objects):
+                    self.assertEqual(code.count(match), 1)
+                    text = json.dumps(obj, sort_keys=True, separators=(',', ':'))
+                    self.assertNotIn(chr(96), text)
+                    code = code.replace(match, 'fromJson ' + chr(96) + text + chr(96))
+                file.write_text(code)
+            values = root / 'render.json'
+            values.write_text(json.dumps(dict(dsga=dict(enabled=True, agentNamespace='system-agents',
+                                                        tlsSecret='dedicated-leaf'))))
+            args = [os.environ.get('HELM_BIN', 'helm'), 'template', self.release, str(chart), '-n', self.namespace,
+                    '-f', str(chart / 'ci/render-values.yaml'), '-f', str(values)]
+            if objects is not None:
+                args.append('--is-upgrade')
+            result = subprocess.run(args, capture_output=True, text=True, timeout=20)
+            if error:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                return
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return [d for d in yaml.safe_load_all(result.stdout) if d]
+
+    def check_objects(self, docs, legacy):
+        def pick(kind, namespace=None):
+            selected = [d for d in docs if d['kind'] == kind and d['metadata'].get('namespace') == namespace]
+            self.assertEqual(len(selected), 1)
+            return selected[0]
+        dep = pick('Deployment')
+        self.assertEqual(dep['spec']['selector'], {'matchLabels': self.original if legacy else self.target})
+        self.assertEqual(dep['spec']['template']['metadata']['labels'], self.combined if legacy else self.target)
+        self.assertEqual(pick('Service')['spec']['selector'], self.target)
+        self.assertEqual(pick('Service')['metadata']['name'], self.release)
+        scope = hashlib.sha256((self.namespace + '/' + self.release).encode()).hexdigest()[:32]
+        prefix = self.release + '-' + self.namespace if legacy else 'gw-' + scope
+        for kind, namespace, suffix in [('ClusterRole', None, 'tokenreview'), ('Role', 'system-agents', 'agent-observer')]:
+            expected = prefix + '-' + suffix
+            role = pick(kind, namespace)
+            binding = pick(kind + 'Binding', namespace)
+            self.assertEqual(role['metadata']['name'], expected)
+            self.assertEqual(binding['metadata']['name'], expected)
+            self.assertEqual(binding['roleRef']['name'], expected)
+            self.assertEqual(binding['subjects'], [dict(kind='ServiceAccount', name=self.release, namespace=self.namespace)])
+
+    def test_fresh_and_modern_upgrade_keep_scoped_roles(self):
+        self.check_objects(self.render(), False)
+        self.check_objects(self.render(self.before(modern=True)), False)
+
+    def test_transition_and_later_upgrade_keep_immutable_selector(self):
+        dep, service = self.before()
+        self.check_objects(self.render((dep, service)), True)
+        service['spec']['selector'] = dict(self.original)
+        self.render((dep, service), 'Gateway upgrade requires the qualified Service selector')
+
+    def test_missing_labels_or_incomplete_rollout_stop(self):
+        for modern in (False, True):
+            for label in (self.target if modern else self.combined):
+                for replacement in (None, 'foreign'):
+                    dep, service = self.before(modern=modern)
+                    labels = dep['spec']['template']['metadata']['labels']
+                    if replacement is None:
+                        del labels[label]
+                    else:
+                        labels[label] = replacement
+                    self.render((dep, service), 'Gateway transition must first roll out')
+            for section, key, value in (
+                    ('spec', 'paused', True), ('spec', 'replicas', 0), ('metadata', 'generation', 0),
+                    ('status', 'observedGeneration', 7), ('status', 'updatedReplicas', 1),
+                    ('status', 'readyReplicas', 1), ('status', 'availableReplicas', 1), ('status', 'replicas', 3),
+                    ('status', 'unavailableReplicas', 1), ('status', 'terminatingReplicas', 1)):
+                dep, service = self.before(modern=modern)
+                dep[section][key] = value
+                self.render((dep, service), 'Gateway transition must be fully observed')
+
+    def test_foreign_ownership_or_unknown_selector_stop(self):
+        dep, service = self.before()
+        self.render(({}, service), 'Gateway upgrade requires both original objects')
+        self.render((dep, {}), 'Gateway upgrade requires both original objects')
+        for obj in (dep, service):
+            with patch.dict(obj['metadata']['annotations'], {'meta.helm.sh/release-namespace': 'other'}):
+                self.render((dep, service), 'Gateway upgrade cannot adopt')
+        with patch.dict(dep['spec']['selector'], matchExpressions=[]):
+            self.render((dep, service), 'Gateway selector change requires')
+        with patch.dict(service['spec']['selector'], extra='unbound'):
+            self.render((dep, service), 'Gateway upgrade requires the qualified Service selector')
+
+
 class GatewayForward(unittest.TestCase):
     """只在内存检查发行条件，所有示例值都只用于测试，不产生现场回执。"""
     ROLE = 'neon-compute-management-gateway'
@@ -1043,10 +1364,20 @@ class GatewayForward(unittest.TestCase):
             return self.diff
         self.fail(args)
 
-    def check_asset(self, namespace='tenant-site-a', cluster_uid='fixture'):
+    def check_asset(self, namespace='tenant-site-a', cluster_uid='fixture', release=None):
         return self.tool.gateway_asset(self, 'control', self.lock, self.gateway, self.autoscaler, self.provenance,
                                        self.pub, self.site, self.receipt, self.REGISTRY, '0.1.32',
-                                       namespace, cluster_uid)
+                                       namespace, cluster_uid, self.ROLE if release is None else release)
+
+    def test_release_identity_is_independent_of_image_role(self):
+        with patch.dict(self.site, release='gateway-secondary'):
+            self.assertEqual(self.check_asset(release='gateway-secondary')['sourceCommit'], self.head)
+            with self.assertRaisesRegex(ValueError, 'rollout'):
+                self.check_asset()
+        for name in ('', 'gw/path', 'gw-', 'a' * 54, '1gw', 'gw.x'):
+            with self.subTest(name=name), patch.dict(self.site, release=name):
+                with self.assertRaisesRegex(ValueError, 'rollout'):
+                    self.check_asset(release=name)
 
     def test_rollout_identity_comes_from_the_selected_site(self):
         for namespace, uid in [('blue', 'first-cluster'), ('green-2', 'second-cluster'), ('a' * 63, 'third')]:

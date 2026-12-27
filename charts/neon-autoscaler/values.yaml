@@ -54,6 +54,14 @@ dsga:
     runtimeSelectionNamespace: ''
     # 平台命名空间通常由站点入口预先创建；仅独占管理时设为true。
     runtimeSelectionCreateNamespace: false
+    # With no sites, preserve the original Agent configuration. With sites, only
+    # the explicit legacy namespace uses the common URL, CA and selection.
+    legacySiteNamespace: ''
+    # Map trusted namespace names to namespaceUID, gatewayService, managementCASecret,
+    # managementCAKey, prewarmOwnerPublicKey and runtimeSelectionNamespace. Reference
+    # existing public CA projections in the Agent namespace. Provision tenant access,
+    # original Lease permissions and worker admission in the corresponding site.
+    tenantSites: {}
     prepareQualifications: {}
     automaticMemory: {}
     cacheShadow: {}

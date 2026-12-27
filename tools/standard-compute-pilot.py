@@ -42,7 +42,7 @@ def fixed_vm_schema(crd):
             'The live VM API must retain the original fixed CPU contract across updates')
 
 
-def snapshot(config,install,kube,helm):
+def snapshot(config,install,kube,helm,*,ordinary=False):
     require(install['status']=='installed' and install['site']==config['name'],'Original installation receipt required')
     ns=config['namespaces']['workload']
     release=config['releases']['control']['release']
@@ -90,8 +90,33 @@ def snapshot(config,install,kube,helm):
             nrows[node]={'uid':m['uid'],'leaseUID':lm['uid'],'hostProtocol':host.get('protocol_version'),'cpuAccounting':profile.get('cpu_accounting_version',0),
                          'systemCPUMillicores':str(profile.get('system_cpu_millicores','0')),'originalPlacementDomain':placed,'ready':ready,
                          'fixedCPUReady':bool(placed and ready and host.get('protocol_version')==11 and profile.get('cpu_accounting_version')==1 and int(profile.get('system_cpu_millicores',0))>0)}
+            if ordinary:
+                hp=host.get('protocol_version')
+                cpu=profile.get('cpu_accounting_version')
+                memory=profile.get('host_memory_accounting_version',0)
+                reserve=profile.get('system_cpu_millicores')
+                original=(placed and bind.get('namespace')==ns and lm.get('namespace')==ns and lm.get('name')==lease_name
+                          and not lm.get('deletionTimestamp') and m.get('name')==node)
+                supported=(type(hp) is int and type(cpu) is int and cpu==1 and type(memory) is int
+                           and (hp,memory) in ((11,0),(12,1)) and re.fullmatch('[1-9][0-9]*',str(reserve))
+                           and int(reserve)<1<<63)
+                nrows[node].update(scheduler=profile.get('scheduler_name'),
+                                   ordinaryCPUReady=bool(original and ready and supported))
+    if ordinary:
+        # Bind the two running deployments and reject ambiguous or rolling sources.
+        for role in ('api','worker'):
+            d=one([d for d in dep if d['metadata']['uid']==roles[role]['uid']], 'Original deployment UID differs')
+            status=d['status']
+            desired=d['spec']['replicas']
+            require(d['metadata']['labels']['app.kubernetes.io/instance']==release and
+                    status['replicas']==status['readyReplicas']==desired and not status.get('unavailableReplicas') and
+                    len({c['name'] for c in containers[role]['env']})==len(containers[role]['env']),
+                    'Ambiguous or changing control deployment')
+        require(not sec['metadata'].get('deletionTimestamp') and not ref.get('optional')
+                and sec['metadata']['namespace']==ns and sec['metadata']['name']==ref['name'],
+                'Original public catalog is not available')
     current['nodes']=nrows
-    return current,base
+    return current,(raw if ordinary else base)
 
 
 def values(current,base,request):
@@ -140,8 +165,9 @@ def confirm_carriers(current,request,material,package):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=('inspect','prepare'))
+    p.add_argument('action',choices=('inspect','prepare','inspect-ordinary','prepare-ordinary','verify-ordinary'))
     for field in ('site','receipt','out'):p.add_argument('--'+field,type=Path,required=True)
+    p.add_argument('--request-sha256',help='Independently reviewed private VM5 request')
     p.add_argument('--request',type=Path);p.add_argument('--material',type=Path);p.add_argument('--package',type=Path);args=p.parse_args()
     os.umask(0o077);config,_=document(args.site);install,_=document(args.receipt)
     require(install['inputSHA256']==digest(args.site.read_bytes()),'Original site config differs')
@@ -149,21 +175,45 @@ def main():
     def run(bin,*cmd):return subprocess.check_output([bin,*cmd],env=env,timeout=45)
     kube=lambda *cmd:json.loads(run('kubectl','--request-timeout=15s',*cmd,'-o','json'))
     helm=lambda *cmd:json.loads(run(os.environ.get('HELM_BIN','helm'),*cmd))
-    state,base=snapshot(config,install,kube,helm)
+    ordinary=args.action.endswith('-ordinary')
+    require(ordinary or args.request_sha256 is None,'An ordinary pin cannot authorize a fixed trial')
+    state,base=snapshot(config,install,kube,helm,ordinary=ordinary)
     artifact=state
-    if args.action=='prepare':
-        fixed_vm_schema(kube('get','customresourcedefinition','virtualmachines.vm.neon.tech'))
-        require(args.request is not None and args.material is not None and args.package is not None,'Private request, release and pilot material required')
-        request,_=document(args.request)
+    if args.action in ('prepare','prepare-ordinary','verify-ordinary'):
+        require(args.request is not None and args.material is not None and args.package is not None,
+                'Private request, release and pilot material required')
+        if ordinary:
+            from standard_compute_ordinary import values as private_values, verify_carrier
+            from standard_release_profile import pinned
+            require(pinned(args.request_sha256),'Independent private request digest required')
+            request,_=document(args.request,args.request_sha256)
+            require(pinned(request.get('sourceLockSHA256')) and pinned(request.get('pilotMaterialSHA256')),
+                    'Private request lacks original release pins')
+            lock,_=document(args.package/'standard-source-lock.json',request['sourceLockSHA256'])
+        else:
+            fixed_vm_schema(kube('get','customresourcedefinition','virtualmachines.vm.neon.tech'))
+            request,_=document(args.request)
         material,_=document(args.material,request['pilotMaterialSHA256'])
         confirm_carriers(state,request,material,args.package)
-        artifact=values(state,base,request)
+        if ordinary:
+            verify_carrier(lock,request,material)
+            artifact=private_values(state,base,request,time.time())
+        else:
+            artifact=values(state,base,request)
         # Only the UID, immutability bit, and key names are read for trial credentials.
         name=artifact['credentialsSecret']
         source=run('kubectl','-n',state['namespace'],'get','secret',name,'-o','go-template={{.metadata.uid}} {{.immutable}} {{range $k, $v := .data}}{{$k}} {{end}}').decode().split()
         require(len(source)==4 and source[:2]==[request['credentialSecret']['uid'],'true'] and set(source[2:])=={'owner-token','database-password'},
                 'A distinct immutable trial credential Secret with both original fields is required')
-    with args.out.open('xb') as fd:fd.write(encode(artifact))
+    if args.action=='verify-ordinary':
+        require(document(args.out)[1]==encode(artifact),'Existing ordinary trial values differ from the fresh projection')
+    else:
+        with args.out.open('xb') as fd:fd.write(encode(artifact))
+    if ordinary:
+        print(json.dumps({'status':args.action,'revision':state['revision'],'valuesSHA256':digest(encode(artifact)),
+              'ordinaryCPUReady':sum(v['ordinaryCPUReady'] for v in state['nodes'].values()),
+              'clusterMutations':0,'orders':0,'qualified':False}))
+        return
     print(json.dumps({'status':args.action,'revision':state['revision'],'publicRows':len(base['releases']),
           'fixedCPUNodes':sum(v['fixedCPUReady'] for v in state['nodes'].values()),'clusterMutations':0}))
 

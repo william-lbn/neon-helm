@@ -1,0 +1,184 @@
+"""Prepare one private VM5 trial. No site mutation, order or publication."""
+from copy import deepcopy
+from hashlib import sha256
+import json
+import re
+
+from standard_cache_capacity import GRANULE
+from standard_compute_profiles import MIB, identity
+from standard_compute_sizing import _bounds, _bytes, _keys, _positive, _runner, _targets
+from standard_guest_successor import native
+from standard_release_profile import encode, pinned, require, require_document
+
+
+REQUEST = 'neon-shared-ordinary-compute-pilot/v1'
+CONTRACT = 'neon-ordinary-compute-pilot/v1'
+SITE = ('clusterUID', 'namespaceUID', 'revision', 'namespace', 'release', 'image',
+        'api', 'worker', 'publicCatalog', 'apiSecret', 'serviceAccount')
+OWNER = ('actor', 'ownerKeyID', 'organization', 'project', 'projectName', 'requestKey', 'expiresUnix')
+
+
+def _budgets(row, sizes):
+    c = row['creation']
+    vm = c['vm']
+    budget, limits = c['budget'], vm['resource_limits']
+    guest = vm['generic_guest']
+    supply = guest['supply']
+    slot = _positive(c['memory_slot_bytes'])
+    minimum = sizes[0] * MIB
+    outside = _bytes(limits['outside_upper_bytes'])
+    require(slot % (8*MIB) == 0 and sizes[-1]*MIB // slot <= 512 and
+            budget['minimum_guest_memory_bytes'] == minimum and
+            _bytes(limits['system_memory_max_bytes']) <= outside,
+            'Slot, minimum guest or outside budget differs')
+    birth = native(row)
+    split, = (p['policy'] for p in guest['policy_templates']['templates'] if p['asset'] == 'dsga-normal-split.json')
+    partition = _bytes(split['private_memory_max_bytes']) + _bytes(split['initial_arrays_memory_max_bytes'])
+    start, maximum = _positive(birth['startup_buffers']), _positive(birth['max_buffers'])
+    require(birth['pg_major'] == c['postgres_version'] and
+            start * 8192 == budget['bootstrap_buffer_bytes'] and maximum * 8192 == budget['maximum_buffer_bytes'] and
+            _positive(budget['non_buffer_reserve_bytes']) + maximum * 8192 <= minimum and
+            (minimum - budget['non_buffer_reserve_bytes']) // 1024 < 1 << 31,
+            'Original native PG buffers and private reserve disagree')
+    # Any target may be selected as the first one. selectBirthTargets changes
+    # the normal ceiling, but the frozen minimum guest budget does not move.
+    before = start
+    for index, (target, policy) in enumerate(zip(supply['targets'], supply['automatic']['targets'], strict=True)):
+        buffers = _positive(policy['buffers'])
+        normal = _bytes(target['normal_memory_max_bytes'])
+        require(normal % GRANULE == 0 and before <= buffers <= maximum and (index or buffers == start) and
+                max(partition, buffers*8192) <= normal <= minimum - outside,
+                'A target cannot start within the frozen ordinary-page budget')
+        before = buffers
+
+
+def ordinary_row(original, offer, selection):
+    """Return a copy with only the reviewed resource fields projected."""
+    _keys(offer, 'postgresVersion region bounds default_bounds runner_floor runner_ceiling '
+                 'non_buffer_reserve_bytes outside_upper_bytes targets')
+    row = deepcopy(original)
+    c = row['creation']
+    vm = c['vm']
+    guest = vm['generic_guest']
+    supply = guest['supply']
+    require(identity(row) == (_positive(offer['postgresVersion']), 'standard') and row['region'] == offer['region']
+            and c['native_bootstrap_version'] == 3 and guest['protocol_version'] == 2
+            and guest['policy_templates']['protocol_version'] == 1
+            and not vm.get('runtime_contract_version'), 'Original ordinary runtime differs')
+    row.pop('compute_sizing', None)
+    _targets(row)
+    lo, hi, low, high = _bounds(offer['bounds'])
+    items = offer['targets']
+    require(lo < hi and low < high and type(items) is list and 2 <= len(items) <= 32,
+            'Private sizing needs a two-axis envelope and explicit tiers')
+    targets, policy = [], []
+    for item in items:
+        _keys(item, 'vm_memory_bytes normal_memory_max_bytes buffers')
+        targets.append({name: item[name] for name in ('vm_memory_bytes', 'normal_memory_max_bytes')})
+        policy.append(dict(vmMemoryBytes=item['vm_memory_bytes'], buffers=_positive(item['buffers'])))
+    top = _runner(offer['runner_ceiling'], hi, high)
+    floor = _runner(offer['runner_floor'], lo, low)
+    # The absolute extra request is largest relative to the smallest selection.
+    require(all(a <= b for a, b in zip(floor, top)) and top[0] - (hi-lo) <= 4*lo,
+            'Runner projection cannot cover both ends')
+    row['bounds'] = deepcopy(offer['bounds'])
+    vm['runner_pod_resources'] = deepcopy(offer['runner_ceiling'])
+    vm['resource_limits'].update(memory_max_bytes=targets[0]['normal_memory_max_bytes'],
+                                 outside_upper_bytes=offer['outside_upper_bytes'])
+    c['budget'].update(minimum_guest_memory_bytes=low*MIB,
+                       non_buffer_reserve_bytes=_positive(offer['non_buffer_reserve_bytes']))
+    supply['targets'] = targets
+    supply['automatic'].update(targets=policy, minimumVMMemoryBytes=str(low*MIB), maximumVMMemoryBytes=str(high*MIB))
+    sizes = _targets(row)
+    require((sizes[0], sizes[-1]) == (low, high), 'Birth targets do not cover the envelope')
+    _budgets(row, sizes)
+    for choice in (offer['default_bounds'], selection):
+        a, b, m, n = _bounds(choice)
+        require(lo <= a <= b <= hi and m in sizes and n in sizes, 'Selection outside private sizing')
+    row['compute_sizing'] = {k: deepcopy(offer[k]) for k in ('default_bounds', 'runner_floor')}
+    require(any(row[k] != original.get(k) for k in ('bounds', 'compute_sizing')) or
+            c['budget'] != original['creation']['budget'] or
+            any(vm[k] != original['creation']['vm'][k] for k in ('resource_limits', 'runner_pod_resources')) or
+            targets != original['creation']['vm']['generic_guest']['supply']['targets'] or
+            policy != original['creation']['vm']['generic_guest']['supply']['automatic']['targets'],
+            'Selection and placement alone are not a new qualification')
+    return row
+
+
+def _placement(row, approved, observed):
+    c = row['creation']
+    vm = c['vm']
+    supply = vm['generic_guest']['supply']
+    allowed = vm['placement']['allowed_node_names']
+    leases = supply['host_leases']
+    names = sorted(approved)
+    require(type(approved) is dict and 0 < len(names) <= 128 and set(names) <= set(allowed)
+            and len(set(allowed)) == len(allowed) == len(leases), 'Unknown or repeated placement')
+    original = {x['name']: x for x in leases}
+    require(len(original) == len(allowed), 'Ambiguous Host Lease')
+    chosen = []
+    for node in names:
+        host = observed.get(node, {})
+        lease = original.get('neon-dsga-host-' + node)
+        require(host.get('ordinaryCPUReady') is True and host['scheduler'] == vm['scheduler_name'] and
+                approved[node] == {k: host[k] for k in ('uid', 'leaseUID')} and
+                lease and lease['namespace'] == c['namespace'], 'Original Host placement or UID changed')
+        chosen.append(lease)
+    vm['placement']['allowed_node_names'] = names
+    supply['host_leases'] = chosen
+    return names
+
+
+def verify_carrier(lock, request, material):
+    """Check the dedicated child of the running control source, in addition to confirm_carriers."""
+    pilot = lock['qualifiedComputePilot']
+    parent = lock['controlPlaneCommit']
+    require(pinned(parent, 40) and pinned(pilot['source'], 40) and pinned(pilot['sourceTree'], 40) and
+            pilot == lock['controlRelease']['qualifiedComputePilot'] and
+            parent == pilot['sourceParent'] == material['source_parent'] and
+            pilot['source'] == material['source_commit'] and pilot['sourceTree'] == material['source_tree'] and
+            pilot['harborReceiptSHA256'] == request['pilotMaterialSHA256'] and
+            pilot['image'].split('@')[-1] == material['image'].split('@')[-1] and
+            material['base_manifest'] == request['site']['image'].split('@')[-1],
+            'Pilot command or API source does not match the reviewed release')
+
+
+def values(current, raw, request, now):
+    """The caller must independently pin the request, release and publication receipt."""
+    _keys(request, 'apiVersion site candidate selection nodes pilotImage pilotMaterialSHA256 sourceLockSHA256 '
+                   'credentialSecret ' + ' '.join(OWNER))
+    require(request['apiVersion'] == REQUEST and current['createEnabled'] is True and
+            request['site'] == {k: current[k] for k in SITE} and
+            pinned(request['sourceLockSHA256']) and pinned(request['pilotMaterialSHA256']) and
+            sha256(raw).hexdigest() == current['publicCatalog']['sha256'], 'Approved public site differs')
+    cred = request['credentialSecret']
+    _keys(cred, 'name uid')
+    require(re.fullmatch(r'[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?', cred['name']) and cred['uid'] and
+            cred['name'] not in (current['apiSecret'], current['publicCatalog']['name'])
+            and re.fullmatch('pilot-[0-9a-f]{32}', request['requestKey']) and
+            type(request['expiresUnix']) is int and now < request['expiresUnix'] <= now + 86400,
+            'Dedicated credential and bounded request window required')
+    require(all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,100}', request[k]) for k in ('actor', 'ownerKeyID', 'organization'))
+            and re.fullmatch(r'[A-Za-z][A-Za-z0-9 _.-]{0,63}', request['projectName'])
+            and request['projectName'] == request['projectName'].strip(), 'Invalid qualification owner or name')
+    scope = 'POST:/organizations/' + request['organization'] + '/projects'
+    key = '\0'.join((request['actor'], scope, request['requestKey'])).encode()
+    require(request['project'] == 'prj_' + sha256(key).hexdigest()[:16], 'Qualification project differs')
+    base = json.loads(raw, object_pairs_hook=require_document)
+    rows = base['releases']
+    offer = request['candidate']
+    matches = [i for i, row in enumerate(rows) if identity(row) == (offer['postgresVersion'], 'standard')
+               and row['region'] == offer['region'] and row['creation']['namespace'] == current['namespace']]
+    require(base['protocol_version'] == 3 and len(matches) == 1, 'Expected exactly one original standard row')
+    slot, = matches
+    rows[slot] = row = ordinary_row(rows[slot], offer, request['selection'])
+    selected = _placement(row, request['nodes'], current['nodes'])
+    candidate = encode(base)
+    contract = {k: current[k] for k in ('release', 'namespace', 'api', 'worker', 'image', 'publicCatalog')}
+    contract.update({k: request[k] for k in OWNER}, apiVersion=CONTRACT, candidateSHA256=sha256(candidate).hexdigest(),
+                    flavor='standard', postgresVersion=offer['postgresVersion'], region=row['region'],
+                    bounds=request['selection'], nodes=selected)
+    require(len(raw) <= 1 << 20 and len(encode(contract)) <= 32 << 10 and
+            len(encode(contract)) + len(candidate) <= 1 << 20, 'Private Pilot input exceeds the command or ConfigMap limit')
+    return dict(contract=contract, candidateJSON=candidate.decode(), image=request['pilotImage'],
+                apiSecret=current['apiSecret'], serviceAccount=current['serviceAccount'], credentialsSecret=cred['name'])

@@ -1,0 +1,63 @@
+// This overlay is built in the released control module. It only reads the
+// archived operation, public catalog and private selection. Never submit a
+// project or substitute the current clock for the time of original acceptance.
+package control
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestOriginalCompactComputeRelease(t *testing.T) {
+	dir := os.Getenv("NEON_COMPACT_PROOF_DIRECTORY")
+	if !filepath.IsAbs(dir) {
+		t.Fatal("private evidence directory required")
+	}
+	read := func(name string) []byte {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dir, name+".json"))
+		if err != nil || len(raw) == 0 || len(raw) > 1<<20 {
+			t.Fatal("missing or oversized private input", name)
+		}
+		return raw
+	}
+	var p computePilot
+	var plan dsgaCreationPlan
+	original := read("plan")
+	if decodeDSGAObject(read("contract"), &p) != nil || p.Version != compactPilotVersion ||
+		decodeDSGAObject(original, &plan) != nil {
+		t.Fatal("unrecognized original selection or plan")
+	}
+	now, err := time.Parse(time.RFC3339Nano, plan.AcceptedAt)
+	if err != nil || p.valid(now) != nil {
+		t.Fatal("qualification was not valid when the operation was accepted")
+	}
+	t.Setenv("NEON_DSGA_CREATION_POLICY", "")
+	candidate := read("candidate")
+	t.Setenv("NEON_DSGA_RUNTIME_CATALOG", string(candidate))
+	if p.checkCatalog(read("public"), candidate) != nil {
+		t.Fatal("original private selection differs")
+	}
+	trial, err := selectDSGAFlavorPolicy(p.Namespace, p.PG, p.Region, p.Flavor)
+	if err != nil {
+		t.Fatal("original selection unavailable")
+	}
+	frozen, ok := p.matchesPilotRecord(read("payload"), trial, true)
+	if !ok || !bytes.Equal(frozen, original) {
+		t.Fatal("operation, credentials or exact frozen plan differs")
+	}
+	// The release must re-bind the live site's whole eligible pool. The
+	// narrower trial pool is not a placement default for a fresh install.
+	t.Setenv("NEON_DSGA_RUNTIME_CATALOG", string(read("installed")))
+	selected, err := selectDSGAFlavorPolicy(p.Namespace, p.PG, p.Region, p.Flavor)
+	if err != nil {
+		t.Fatal("packaged selection unavailable")
+	}
+	base, err := selectDSGAFlavorPolicy(p.Namespace, p.PG, p.Region, "standard")
+	if err != nil || !p.compactProjection(base, selected) {
+		t.Fatal("packaged flavor differs from the reviewed material")
+	}
+}

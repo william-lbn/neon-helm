@@ -242,7 +242,15 @@ def fresh_catalog(profile, name, settings, qualification):
     if not source.exists():
         return template
     lock, _ = document(source)
+    effective = activated(root, lock, template, sha256(raw).hexdigest())
     if 'computeSizing' in lock.get('controlRelease', {}):
-        require(name == 'runtime-catalog-template.json' and not settings.get('computeProfiles') and qualification is None,
-                'Do not mix a sizing release with pilot or fixed additions')
-    return activated(root, lock, template, sha256(raw).hexdigest())
+        require(name == 'runtime-catalog-template.json' and qualification is None,
+                'Do not mix a sizing release and a qualification request')
+        if settings.get('computeProfiles'):
+            # A legacy pool covers only the original, unsized catalog.
+            from standard_compute_promotion import MODE
+            binding = lock.get('qualifiedComputeProfiles', {})
+            require(binding.get('apiVersion') == MODE and
+                    binding.get('effectiveCatalogSHA256') == canonical_sha(effective),
+                    'Profile pool does not cover the active sizing approval')
+    return effective

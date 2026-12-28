@@ -83,3 +83,148 @@ class Candidate(unittest.TestCase):
             with self.assertRaises(ValueError):node_millicores(invalid)
         profile['system_cpu_millicores']='15500'
         with self.assertRaises(ValueError):site.host_bootstrap_row(node,binding,profile,str(4<<30))
+
+
+class PlacementPolicy(unittest.TestCase):
+    """Pure policy vectors only. No Kubernetes client, network or external process."""
+
+    def setUp(self):
+        self.labels = {}
+        self.observed = {}
+        self.selector = {'kubernetes.io/os': 'linux', 'kubernetes.io/arch': 'amd64', 'pool': 'compute'}
+        self.vm = {'placement': {'node_selector': self.selector, 'allowed_node_names': []},
+                   'architecture': 'amd64', 'scheduler_name': 'scheduler',
+                   'generic_guest': {'supply': {'host_leases': []}}}
+        self.row = {'region': 'region', 'creation': {'namespace': 'work', 'postgres_version': 18, 'vm': self.vm}}
+        self.site = {k: k for k in ('clusterUID', 'namespaceUID', 'release', 'api', 'worker', 'image',
+                                    'serviceAccount', 'apiSecret')}
+        self.site.update(namespace='work', revision=2, publicCatalog={'sha256': 'b' * 64})
+
+    def facts(self, name, version):
+        uid, lid = 'node-' + name, 'lease-' + name
+        target = 'neon-dsga-host-' + name
+        owner = dict(apiVersion='v1', kind='Node', name=name, uid=uid, controller=True)
+        node = {'metadata': dict(name=name, uid=uid, annotations={
+            'internal.autoscaling.neon.tech/dsga-host-origin-v1': '1:' + 'a' * 32}),
+            'spec': {}, 'status': {'conditions': [{'type': 'Ready', 'status': 'True'}]}}
+        lease = {'apiVersion': 'coordination.k8s.io/v1', 'kind': 'Lease',
+                 'metadata': dict(name=target, namespace='work', uid=lid, ownerReferences=[owner],
+                                  annotations={'internal.autoscaling.neon.tech/dsga-host-lease-v1': '1:' + uid + ':' + name}),
+                 'spec': dict(holderIdentity='active', leaseDurationSeconds=30, leaseTransitions=1,
+                              acquireTime='2026-01-01T00:00:00Z', renewTime='2026-01-01T00:00:03Z')}
+        ledger = dict(protocol_version=version, origin='a' * 32, outside_bytes='8192', sequence='3',
+                      lease_floor={'holder_id': 'active', 'epoch': '2'}, holds=[], placements=[],
+                      profile=dict(id='tested-profile', cpu_accounting_version=1, system_cpu_millicores='500',
+                                   scheduler_name='scheduler', vm_overhead_bytes='4096', pod_overhead_bytes='4096'),
+                      binding=dict(namespace='work', node_name=name, node_uid=uid, lease_name=target, lease_uid=lid))
+        if version == 12:
+            ledger.update(system_huge_pools=[])
+            ledger['profile'].update(host_memory_accounting_version=1)
+        return node, lease, ledger
+
+    def add(self, name, version):
+        from standard_compute_candidate import host_observation
+        self.labels[name] = dict(self.selector, **{'kubernetes.io/hostname': name})
+        self.observed[name] = host_observation(name, 'work', *self.facts(name, version), 1767225610)
+        self.vm['placement']['allowed_node_names'].append(name)
+        self.vm['generic_guest']['supply']['host_leases'].append(
+            {'name': 'neon-dsga-host-' + name, 'namespace': 'work'})
+
+    def pool(self):
+        from standard_compute_candidate import placement_pool
+        return placement_pool(self.row, self.observed, self.labels)
+
+    def test_select_all_original_v11_and_v12_hosts_without_tenant_node(self):
+        from standard_compute_candidate import placement_offer, resolve_pool
+        self.add('z', 12)
+        self.add('a', 11)
+        pool = self.pool()
+        pin = placement_offer(self.site, pool)['placementSHA256']
+        for candidate in ({'postgresVersion': 18}, {'postgresVersion': 18, 'region': 'region'}):
+            request = dict(candidate=candidate, placementSHA256=pin)
+            result = resolve_pool(self.site, request, [pool])
+            self.assertEqual(list(result['nodes']), ['a', 'z'])
+            self.assertEqual(result['nodes']['z'], dict(uid='node-z', leaseUID='lease-z'))
+            self.assertNotIn('nodes', request)
+            self.assertNotIn('placementSHA256', result)
+        self.vm['placement']['allowed_node_names'].reverse()
+        self.assertEqual(placement_offer(self.site, self.pool())['placementSHA256'], pin)
+
+    def test_reject_incomplete_or_unrecognized_cpu_and_memory_accounting(self):
+        from standard_compute_candidate import host_observation
+        for key, value in [('cpu_accounting_version', True), ('system_cpu_millicores', '0'),
+                           ('host_memory_accounting_version', 0), ('system_cpu_millicores', '0500'),
+                           ('host_memory_accounting_version', True)]:
+            node, lease, ledger = self.facts('a', 12)
+            ledger['profile'][key] = value
+            self.assertFalse(host_observation('a', 'work', node, lease, ledger, 1767225610)['fixedCPUReady'])
+        for pools in [None, {}, [{'page_size_bytes': '4096', 'bytes': '3'}],
+                      [{'page_size_bytes': '4096', 'bytes': '0'}] * 2]:
+            node, lease, ledger = self.facts('a', 12)
+            ledger['system_huge_pools'] = pools
+            self.assertFalse(host_observation('a', 'work', node, lease, ledger, 1767225610)['ordinaryCPUReady'])
+        for invalid in (10, 13, '11', True):
+            self.assertFalse(host_observation('a', 'work', *self.facts('a', invalid), 1767225610)['fixedCPUReady'])
+
+    def test_require_fresh_matching_node_lease_and_ledger_epoch(self):
+        from standard_compute_candidate import host_observation
+        for part in ('holder', 'epoch', 'uid', 'owner', 'namespace', 'expired', 'cordon', 'status', 'origin'):
+            node, lease, ledger = self.facts('a', 12)
+            if part == 'holder': lease['spec']['holderIdentity'] = 'changed'
+            if part == 'epoch': ledger['lease_floor']['epoch'] = '1'
+            if part == 'uid': node['metadata']['uid'] = 'new'
+            if part == 'owner': lease['metadata']['ownerReferences'][0]['controller'] = False
+            if part == 'namespace': lease['metadata']['namespace'] = 'other'
+            if part == 'cordon': node['spec']['unschedulable'] = True
+            if part == 'status': node['status']['conditions'] *= 2
+            if part == 'origin': ledger['origin'] = '0' * 32
+            now = 1767225633 if part == 'expired' else 1767225610
+            item = host_observation('a', 'work', node, lease, ledger, now)
+            self.assertFalse(item['fixedCPUReady'] or item['ordinaryCPUReady'], part)
+
+    def test_renewal_and_usage_are_not_authority_changes(self):
+        from standard_compute_candidate import host_observation
+        node, lease, ledger = self.facts('a', 12)
+        def read():
+            return host_observation('a', 'work', node, lease, ledger, 1767225610)['hostIdentitySHA256']
+        initial = read()
+        self.assertTrue(initial)
+        ledger['sequence'] = '4'
+        lease['spec']['renewTime'] = '2026-01-01T00:00:09.001Z'
+        self.assertEqual(initial, read())
+        ledger['profile']['system_cpu_millicores'] = '600'
+        self.assertNotEqual(initial, read())
+
+    def test_intersect_selector_scheduler_and_authorized_lease_set(self):
+        for name in 'abcd':
+            self.add(name, 12)
+        self.labels['a']['pool'] = 'other'
+        self.labels['b']['kubernetes.io/hostname'] = 'a'
+        self.observed['c']['scheduler'] = 'other'
+        self.assertEqual(list(self.pool()['members']), ['d'])
+        self.vm['generic_guest']['supply']['host_leases'][0]['namespace'] = 'other'
+        with self.assertRaises(ValueError): self.pool()
+
+    def test_reject_ambiguous_replaced_or_expanded_membership(self):
+        from standard_compute_candidate import placement_offer, resolve_pool
+        self.add('a', 11)
+        pin = placement_offer(self.site, self.pool())['placementSHA256']
+        req = dict(candidate={'postgresVersion': 18}, placementSHA256=pin)
+        for request, pools in [(dict(req, nodes={}), [self.pool()]), (req, [self.pool()] * 2),
+                               (dict(req, candidate={'postgresVersion': 17}), [self.pool()])]:
+            with self.assertRaises(ValueError): resolve_pool(self.site, request, pools)
+        with self.assertRaises(ValueError): resolve_pool(dict(self.site, revision=3), req, [self.pool()])
+        self.add('b', 12)
+        with self.assertRaises(ValueError): resolve_pool(self.site, req, [self.pool()])
+        self.observed['b']['uid'] = self.observed['a']['uid']
+        with self.assertRaises(ValueError): self.pool()
+
+    def test_empty_pool_never_becomes_permission_to_use_all_hosts(self):
+        from standard_compute_candidate import placement_offer, resolve_pool
+        self.add('a', 10)
+        pool = self.pool()
+        offer = placement_offer(self.site, pool)
+        self.assertEqual(offer['eligible'], 0)
+        self.assertIsNone(offer['placementSHA256'])
+        with self.assertRaises(ValueError):
+            resolve_pool(self.site, dict(candidate={'postgresVersion': 18}, placementSHA256=None), [pool])

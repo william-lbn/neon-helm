@@ -1,0 +1,327 @@
+"""Promote a first birth from private evidence into the same standard site release.
+
+Run at packaging time, never from the tenant API. Reconstruct the approved
+profile from the portable base. The original site's wiring and private
+operation files are evidence, never package inputs for a future install.
+"""
+from copy import deepcopy
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+from tempfile import TemporaryDirectory
+
+from standard_b3_release import bind_wiring
+from standard_compute_acceptance import business_checksum, verify_receipts
+from standard_compute_compact import CONTRACT, image, keys, positive, project, released
+from standard_compute_profiles import MIB, POOL, ROLES, canonical_sha, identity
+from standard_release_profile import PLACEHOLDER, document, encode, pinned, require, require_document
+
+MODE = 'neon-qualified-compact-compute/v1'
+TEMPLATE = 'runtime-catalog-template.json'
+TOOLS = Path(__file__).resolve().parent
+SOURCES = 'export material public values accepted payload operation sql'
+STANDARD = {(pg, flavor) for pg in (17, 18) for flavor in ('standard', 'guest-hugetlb')}
+
+
+def digest(data):
+    return sha256(data).hexdigest()
+
+
+def original(directory, ref):
+    keys(ref, 'path sha256')
+    name, pin = ref['path'], ref['sha256']
+    require(type(name) is str and name and '\\' not in name and pinned(pin) and
+            all(x not in ('', '.', '..') for x in name.split('/')), 'Unpinned or non-relative original')
+    path = directory / name
+    require(path.is_relative_to(directory) and path.resolve(strict=True) == path, 'Aliased evidence')
+    doc, raw = document(path, pin)
+    return path, doc, raw
+
+
+def reference_paths(row):
+    vm = row['creation']['vm']
+    return ((row['creation'], 'image'), (vm, 'kernel_image'), (vm, 'runner_image'),
+            (vm['generic_guest']['supply'], 'qualifier_image'))
+
+
+def relocate(row, before, after):
+    """Change only immutable pull prefixes, never arbitrary strings in policies."""
+    rebound = deepcopy(row)
+    for holder, key in reference_paths(rebound):
+        value = holder[key]
+        repo, _ = image(value)
+        require(repo.startswith(before) and '/' not in repo[len(before):] and repo != before,
+                'A carrier is not from the original image project')
+        holder[key] = after + value[len(before):]
+    return rebound
+
+
+def site_profile(row, standard):
+    origin = standard['creation']['image']
+    prefix = image(origin)[0].rsplit('/', 1)[0] + '/'
+    projected = relocate(row, PLACEHOLDER, prefix)
+    c, src = projected['creation'], standard['creation']
+    require((c['postgres_version'], src['flavor_id']) == (src['postgres_version'], 'standard')
+            and src['vm']['runner_image'] == c['vm']['runner_image']
+            and src['vm']['generic_guest']['supply']['qualifier_image'] ==
+                c['vm']['generic_guest']['supply']['qualifier_image']
+            and all(image(old)[0] == image(new)[0] and old != new for old, new in (
+                (src['image'], c['image']), (src['vm']['kernel_image'], c['vm']['kernel_image']))),
+            'Site has a different original Guest, kernel, Runner or qualifier')
+    return bind_wiring(projected, standard)
+
+
+def check_base(template, public):
+    require(positive(template['protocol_version']) == positive(public['protocol_version']) == 3 and
+            len(template['releases']) == len(public['releases']) == len(STANDARD) and
+            {identity(r) for r in template['releases']} == STANDARD, 'Unexpected base catalog')
+    normalized = deepcopy(template)
+    for i, (src, bound) in enumerate(zip(template['releases'], public['releases'], strict=True)):
+        prefix = image(bound['creation']['image'])[0].rsplit('/', 1)[0] + '/'
+        normalized['releases'][i] = bind_wiring(relocate(src, PLACEHOLDER, prefix), bound)
+    require(canonical_sha(normalized) == canonical_sha(public), 'Qualification changed the original release')
+
+
+def check_outcome(selection, contract, plan, raw_plan, accepted, payload, operation, sql):
+    """A successful order, its exact credentials reference and real SQL all belong to one endpoint."""
+    pg = positive(selection['postgresVersion'])
+    project_id, endpoint = payload['project_id'], payload['endpoint_id']
+    require(pg in (17, 18) and accepted['status'] == 'accepted' and
+            accepted['candidateSHA256'] == contract['candidateSHA256'] and
+            accepted['frozenPlanSHA256'] == digest(raw_plan) and canonical_sha(payload['dsga_creation']) == canonical_sha(plan)
+            and accepted['operation'] == operation['operationID'] and operation['operationID']
+            and operation['operationStatus'] in ('completed', 'succeeded')
+            and operation['projectID'] == accepted['project'] == contract['project'] == project_id
+            and project_id and endpoint and contract['postgresVersion'] == positive(plan['postgres_version']) == pg
+            and plan['flavor_id'] == contract['flavor'] == selection['id']
+            and contract['namespace'] == plan['namespace'] and plan['credentials'], 'Mismatch in frozen acceptance')
+    require(sql['status'] == 'completed' and sql['sql'] == 'PASS' and sql['projectID'] == project_id
+            and sql['endpointID'] == endpoint and positive(sql['postgresVersion']) == pg
+            and sql['pgTLSMode'] == sql['proxyClientTLSMode'] == 'verify-full'
+            and re.fullmatch('[1-9][0-9]{5}', str(sql['actualVersionNum']))
+            and int(sql['actualVersionNum']) // 10000 == pg
+            and positive(sql['rowCount']) == 10000 and positive(sql['sumID']) == 50005000
+            and sql['dataChecksum'] == business_checksum(), 'Missing original business SQL receipt')
+
+
+def check_facts(entry, row, plan, facts):
+    c, limits = row['creation'], row['bounds']
+    vm, budget = c['vm'], c['budget']
+    cpu, memory = positive(facts['cpu']), positive(facts['memory'])
+    require(identity(row) == (entry['postgresVersion'], entry['id']) and
+            positive(limits['min_cpu_milli']) == positive(limits['max_cpu_milli']) == cpu and
+            limits['min_memory_mib'] * MIB == limits['max_memory_mib'] * MIB == memory and
+            positive(facts['slot']) == c['memory_slot_bytes'] == plan['memory_slot_bytes'] and
+            (facts['compute'], facts['incarnation'], facts['namespace']) ==
+            (plan['compute_instance_id'], plan['incarnation'], plan['namespace']) and
+            facts['guest'] == c['image'] == plan['image'] and facts['runner'] == vm['runner_image'] and
+            facts['kernel'] == vm['kernel_image'] and canonical_sha(facts['limits']) == canonical_sha(vm['resource_limits'])
+            and positive(facts['podMemory']) == positive(facts['podMemoryLimit']) ==
+            vm['runner_pod_resources']['memory_request_bytes'] and
+            positive(facts['initialBuffers']) * 8192 == budget['bootstrap_buffer_bytes'] and
+            positive(facts['maxBuffers']) * 8192 == budget['maximum_buffer_bytes'] and pinned(facts['qualificationSHA256']),
+            'Original Runner, VM or native PG measurements differ')
+
+
+def reconstruct(template, public, values, entry, material):
+    check_base(template, public)
+    contract = values['contract']
+    selection = dict(id=entry['id'], postgresVersion=entry['postgresVersion'], region=contract['region'])
+    actual, binding = project(public, selection, material)
+    full = actual['releases'][-1]
+    vm = full['creation']['vm']
+    # A pilot may have selected only an eligible subset. Reproduce the
+    # approved subset for receipt checks, without persisting that subset.
+    nodes = contract['nodes']
+    leases = vm['generic_guest']['supply']['host_leases']
+    by_name = {r['name']: r for r in leases}
+    require(type(nodes) is list and nodes and sorted(set(nodes)) == nodes and len(by_name) == len(leases)
+            and set(nodes) <= set(vm['placement']['allowed_node_names'])
+            and contract['apiVersion'] == CONTRACT and binding == contract['compact']
+            and contract['bounds'] == full['bounds'] and contract['namespace'] == full['creation']['namespace'],
+            'Different original authority or placement')
+    trial = deepcopy(actual)
+    tvm = trial['releases'][-1]['creation']['vm']
+    tvm['placement']['allowed_node_names'] = nodes
+    tvm['generic_guest']['supply']['host_leases'] = [by_name['neon-dsga-host-'+n] for n in nodes]
+    raw = values['candidateJSON'].encode()
+    require(digest(raw) == contract['candidateSHA256'] and
+            canonical_sha(json.loads(raw, object_pairs_hook=require_document)) == canonical_sha(trial),
+            'Pilot did not use the approved projection')
+    prefix = image(full['creation']['image'])[0].rsplit('/', 1)[0] + '/'
+    base, = [r for r in template['releases'] if identity(r) == (selection['postgresVersion'], 'standard')]
+    standard, = [r for r in public['releases'] if identity(r) == identity(base)]
+    portable = bind_wiring(relocate(full, prefix, PLACEHOLDER), base)
+    require(canonical_sha(site_profile(portable, standard)) == canonical_sha(full), 'Non-portable Compact policy')
+    return portable, full
+
+
+def check_unique(seen, tags):
+    require(all(type(v) is str and v for v in tags.values()) and
+            not seen.intersection(tags.items()), 'Do not reuse an original for another profile')
+    seen.update(tags.items())
+
+
+def offline(command, cwd, env, data=None):
+    return subprocess.run(command, input=data, cwd=cwd, env=env, check=True, timeout=600,
+                          stdout=subprocess.PIPE).stdout
+
+
+def verify_control(api, folder, env, sources, all_rows):
+    case = 'TestOriginalCompactComputeRelease'
+    overlay = folder / 'overlay.json'
+    target = api / 'internal/control/compute_compact_release_overlay_test.go'
+    require(not target.exists() and not target.is_symlink(), 'Do not replace a tracked control test')
+    overlay.write_bytes(encode(dict(Replace={
+        str(target): str(TOOLS / 'compute-profile-proof/compact_test.go.txt')})))
+    for name, content in dict(sources, installed=encode(all_rows)).items():
+        with (folder / (name + '.json')).open('xb') as fd:
+            fd.write(content)
+    raw = offline(['go', 'test', '-json', '-mod=readonly', '-overlay', str(overlay), '-count=1',
+                   '-run', '^'+case+'$', './internal/control'], api, dict(env, NEON_COMPACT_PROOF_DIRECTORY=str(folder)))
+    events = [json.loads(s) for s in raw.splitlines()]
+    require([e['Action'] for e in events if e.get('Test') == case and e['Action'] in ('run', 'pass', 'fail', 'skip')]
+            == ['run', 'pass'], 'Control parser did not verify the original record')
+
+
+def prepare(root, control, manifest, approval):
+    """Bind an independently pinned, private manifest to the unmodified source lock."""
+    lock_path = root / 'standard-source-lock.json'
+    lock, raw_lock = document(lock_path)
+    release = lock['dualFlavorRelease']
+    profile = root / 'profiles/standard-site'
+    from standard_compute_sizing import fresh_catalog
+    template = fresh_catalog(profile, TEMPLATE, {}, None)
+    require('qualifiedComputeProfiles' not in lock and pinned(approval) and raw_lock == encode(lock)
+            and not (profile / POOL).exists(), 'Unexpected prior profile pool or missing review')
+    require(manifest.absolute() == manifest.resolve(strict=True)
+            and not manifest.resolve(strict=True).is_relative_to(root.resolve(strict=True)),
+            'Private manifest must be external to the release')
+    manifest = manifest.resolve(strict=True)
+    desc, _ = document(manifest, approval)
+    keys(desc, 'apiVersion sourceLockSHA256 controlCommit profiles')
+    entries = desc['profiles']
+    parent = digest(raw_lock)
+    require(desc['apiVersion'] == MODE and desc['sourceLockSHA256'] == parent and
+            desc['controlCommit'] == lock['controlPlaneCommit'] == release['source']['controlPlaneCommit']
+            and type(entries) is list and 1 <= len(entries) <= 32-len(STANDARD), 'Wrong base or profile count')
+    api = control.resolve(strict=True) / 'api'
+    env = dict(os.environ, GOWORK='off', GOFLAGS='', GOTOOLCHAIN='local', GOPROXY='off', GONOPROXY='none')
+    seen, rows, held_hashes, validations = set(), [], {}, []
+    installed = None
+    with TemporaryDirectory() as tmp:
+        verifier = Path(tmp) / 'compute-profile-proof'
+        offline(['go', 'build', '-mod=readonly', '-o', str(verifier),
+                 str(TOOLS / 'compute-profile-proof/main.go')], api, env)
+        for index, item in enumerate(entries):
+            keys(item, 'id postgresVersion sources')
+            keys(item['sources'], SOURCES)
+            proof = {k: original(manifest.parent, v) for k, v in item['sources'].items()}
+            export_path, record, _ = proof['export']
+            keys(record, 'apiVersion controlCommit profiles')
+            require(record['apiVersion'] == 'neon-qualified-compute/v1' and record['controlCommit'] == desc['controlCommit']
+                    and len(record['profiles']) == 1, 'Wrong original export')
+            entry, = record['profiles']
+            keys(entry, 'id postgresVersion nonce sources')
+            require(entry['id'] == item['id'] and positive(entry['postgresVersion']) == positive(item['postgresVersion'])
+                    and set(entry['sources']) == ROLES, 'Exported shape differs')
+            docs = {k:original(export_path.parent, ref) for k, ref in entry['sources'].items()}
+            plan = docs['plan'][1]
+            values, payload, accepted = (proof[k][1] for k in ('values', 'payload', 'accepted'))
+            contract = values['contract']
+            public = proof['public'][1]
+            require(pinned(contract['publicCatalog']['sha256']) and
+                    digest(proof['public'][2]) == contract['publicCatalog']['sha256'] and
+                    image(contract['image'])[1] == image(release['workloadImages']['apiWorker'])[1] and
+                    image(values['image'])[1] == image(lock['qualifiedComputePilot']['image'])[1],
+                    'Wrong public catalog or pilot carrier')
+            pin = item['sources']['material']['sha256']
+            material = released(proof['material'][0], pin, dict(compactReleaseSHA256=pin, sourceLockSHA256=parent))
+            check_outcome(item, contract, plan, docs['plan'][2], accepted, payload, proof['operation'][1], proof['sql'][1])
+            portable, full = reconstruct(template, public, values, item, material)
+            facts = json.loads(offline([str(verifier)], api, env, encode(dict(
+                {k:v[1] for k,v in docs.items() if k != 'plan'}, nonce=entry['nonce']))), object_pairs_hook=require_document)
+            check_facts(item, full, plan, facts)
+            verify_receipts(contract, accepted, payload, proof['operation'][1], proof['sql'][1],
+                            docs['vm'][1], docs['pod'][1])
+            pg, name = identity(portable)
+            token = f'{pg}/{name}'
+            check_unique(seen, dict(profile=token, plan=plan['operation_uuid'], compute=facts['compute'],
+                                    project=accepted['project'], operation=accepted['operation'], nonce=entry['nonce'],
+                                    vm=docs['vm'][1]['metadata']['uid'], pod=docs['pod'][1]['metadata']['uid'],
+                                    birth=entry['sources']['birth']['sha256'], cpu=entry['sources']['cpu']['sha256']))
+            if installed is None:
+                installed = deepcopy(public)
+            require(canonical_sha(public) == canonical_sha(dict(installed, releases=installed['releases'][:len(STANDARD)])),
+                    'Profiles refer to different original sites')
+            installed['releases'].append(full)
+            held_hashes[token] = canonical_sha(full)
+            rows.append(dict(row=portable, qualificationSHA256=facts['qualificationSHA256'],
+                             sources={k:v['sha256'] for k,v in item['sources'].items()},
+                             originals={k:v['sha256'] for k,v in entry['sources'].items()}))
+            folder = Path(tmp) / str(index)
+            folder.mkdir(mode=0o700)
+            validations.append((folder, dict(contract=encode(contract), candidate=values['candidateJSON'].encode(),
+                public=proof['public'][2], plan=docs['plan'][2], payload=proof['payload'][2])))
+        for folder, inputs in validations:
+            verify_control(api, folder, env, inputs, installed)
+
+    require(document(lock_path, parent)[1] == raw_lock and document(manifest, approval)[0] == desc,
+            'Release or approval changed')
+    catalog = release['profileSHA256']['profiles/standard-site/'+TEMPLATE]
+    require(pinned(catalog) and digest((profile / TEMPLATE).read_bytes()) == catalog,
+            'Base template changed during packaging')
+    data = encode(dict(apiVersion=MODE, baseSHA256=catalog, profiles=rows))
+    with (profile / POOL).open('xb') as fd:
+        fd.write(data)
+    lock['qualifiedComputeProfiles'] = dict(apiVersion=MODE, parentLockSHA256=parent, poolSHA256=digest(data),
+        manifestSHA256=approval, count=len(rows), controlCommit=desc['controlCommit'],
+        apiWorkerImage=release['workloadImages']['apiWorker'], effectiveCatalogSHA256=canonical_sha(template),
+        retainedBaseSHA256=canonical_sha(public), retainedRowsSHA256=held_hashes)
+    lock_path.write_bytes(encode(lock))
+    return lock['qualifiedComputeProfiles']
+
+
+def bind_pool(lock, binding, catalog, pool):
+    """Re-compute all identities after reopening, including optional sizing."""
+    parent = {k:v for k,v in lock.items() if k != 'qualifiedComputeProfiles'}
+    require(binding['apiVersion'] == pool['apiVersion'] == MODE and pinned(binding['manifestSHA256'])
+            and digest(encode(pool)) == binding['poolSHA256']
+            and digest(encode(parent)) == binding['parentLockSHA256']
+            and binding['effectiveCatalogSHA256'] == canonical_sha(catalog)
+            and positive(binding['count']) == len(pool['profiles']) == len(binding['retainedRowsSHA256']),
+            'Mismatched or stale Compact package')
+    found = set()
+    for entry in pool['profiles']:
+        row = entry['row']
+        pg, name = identity(row)
+        token = f'{pg}/{name}'
+        keys(entry, 'row qualificationSHA256 sources originals')
+        keys(entry['sources'], SOURCES)
+        require(set(entry['originals']) == ROLES and all(pinned(h) for h in
+                [entry['qualificationSHA256'], *entry['sources'].values(), *entry['originals'].values()])
+                and token not in found and pinned(binding['retainedRowsSHA256'].get(token))
+                and not row['default_flavor'] and row['creation']['vm']['compact_boot']
+                and 'compute_sizing' not in row, 'Unqualified or repeated Compact row')
+        found.add(token)
+
+
+def verify_package(root, approval, binding):
+    from standard_compute_profiles import select_profiles, pool_binding
+    from standard_compute_sizing import fresh_catalog
+    lock, _ = document(root / 'standard-source-lock.json')
+    profile = root / 'profiles/standard-site'
+    require(pool_binding(lock) == binding and binding['manifestSHA256'] == approval, 'Different profile receipt')
+    selections = [dict(postgresVersion=int(k.split('/')[0]), id=k.split('/')[1])
+                  for k in binding['retainedRowsSHA256']]
+    base = fresh_catalog(profile, TEMPLATE, dict(computeProfiles=selections), None)
+    result = select_profiles(profile, base, selections)
+    pool, _ = document(profile / POOL, binding['poolSHA256'])
+    approved = {identity(e['row']): e['row'] for e in pool['profiles']}
+    expected = [approved[s['postgresVersion'], s['id']] for s in selections]
+    require(len(approved) == len(selections)
+            and encode(result) == encode(dict(base, releases=base['releases'] + expected)),
+            'Reopened catalog differs from the qualified rows')

@@ -74,3 +74,32 @@ NEON_SITE_ROOT="$ACCEPTANCE" KUBECONFIG="$QUALIFICATION_KUBECONFIG" sh tools/acc
 ```
 
 导出器通过原 VM 的 UID、incarnation 和 compute ID 调用生产 CPU 读者。SDK 生成新 nonce，并在两次读取原身份之间完成同 Runner cgroup 与 Node 承诺核对。导出包含原计划、六份只读来源和 `manifest.json`。一次可将同一控制面提交下的独立来源整合为多个 profiles。拿该 manifest 执行正式发行步骤，然后在业务站点通过 `computeProfiles` 选择。资格集群的 VM/Pod/节点 UID 仅存在于被核对的私有原件中。
+
+## 已通过首次启动的 Compact 规格
+
+小规格沿用 [同站点首次启动](shared-compute-pilot.zh-CN.md) 的独立内核、Guest 和普通页资源合同。每个主版本与规格各自取得资格。常规的 `--qualified-compute` 输入继续限于原固定规格。新增路径在标准站点接续打包程序中启用，原四条发行记录和已批准的弹性范围都要保留。
+
+### 取证时点与最小材料
+
+先从已冻结的控制面和 Helm 提交生成标准包。使用原来源锁在真实站点执行已批准的小规格首次启动。在释放实例前取得原 `compute-profile-export` 导出、公开操作终态和该端点的业务 SQL 成功回执。沿用已有订单及 SQL 结果。遇到不明结果只查询原件。
+
+`--foundations` 指向的私有材料目录下增加 `compact-compute/manifest.json`。清单仅含 `apiVersion`、`sourceLockSHA256`、`controlCommit`、`profiles`。版本为 `neon-qualified-compact-compute/v1`，其余两项分别为未加入规格池的原标准包来源锁原字节摘要和控制面提交全号。每个条目仅含 `id`、`postgresVersion` 与 `sources`。每份来源用清单所在目录下的相对 `path` 和原字节 `sha256` 定位。导出清单引用的文件以导出清单所在目录为准。
+
+| 来源 | 要保留的原件 |
+|---|---|
+| export | 该笔订单的原生导出清单及七份原件，同一次 Runner 挑战和 Host 记账 |
+| material | 资格准备时核准的小规格描述，以及原装盘回执、根盘读回、真实内核与镜像清单 |
+| public | 当时运行的公开目录原字节 |
+| values | 已验收的私有 Chart values，含批准合同与目录内容 |
+| accepted | 试点程序成功输出的受理回执，含项目、操作、候选及冻结计划摘要 |
+| payload | 同一操作的原 `operations.payload`，其中 `dsga_creation` 与原导出计划逐字节相同 |
+| operation | 公开创建终态，含 `projectID operationID operationStatus` |
+| sql | 同一项目和端点的原 `verify-business-sql.sh` 成功结果，含实际主版本、双端校验证书和有序数据校验值 |
+
+私有资料置于包、源码和日志目录之外。按原始 JSON 保存，不重排计划键或添加换行，不附密码、令牌、连接串或 Secret 内容。每次启动只支持自己的资格证据。未取得终态、原 VM 已替换、身份变化、SQL 失败或制品不同均停止签发。不会因原件不足再次提交操作。
+
+### 发行和重装
+
+在同一来源、相同参数的 `package-qualified-site-successor.py` 正式打包过程中加入 `--compact-compute-sha256`，取值为独立核准的上述清单原字节 SHA-256。准备配方时不带此参数。打包器先复现之前的来源锁，然后用原模块核对实测数据和整份已接受计划，复算纯发行行与当前站点投影。核对工作使用离线依赖，不接触集群。证据核验与新包解压均成功后才认可新包回执。
+
+新包通过 `qualifiedComputeProfiles` 绑定前置来源锁、审核清单、普通规格的有效目录和新增池。随包只保留可搬迁模板与摘要。确认两版数据库各自的规格已具备真实证据后，使用标准 `computeProfiles` 选择已批准的主版本和 ID。站点安装按实时发现重新绑定命名空间、存储、调度节点和租约，保留镜像摘要。旧站点增量操作仍按正式维护流程执行。每个小规格只承诺其实际资源组合，用户可选范围仍需完整的独立弹性矩阵。打包不能代替从零安装后的前端、SQL、伸缩、退役与回滚验收。

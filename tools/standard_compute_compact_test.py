@@ -1,0 +1,144 @@
+"""Pure release and budget checks. No credentials, service clients or orders."""
+from copy import deepcopy
+import json
+from pathlib import Path
+import unittest
+
+from standard_compute_compact import MIB, project, verify_build
+
+
+def inputs(pg=17, cpu=500, mib=1024, version=2):
+    template = Path(__file__).resolve().parents[1] / "profiles/standard-site/runtime-catalog-template.json"
+    base = json.loads(template.read_bytes())
+    row, = (r for r in base["releases"] if r["creation"]["postgres_version"] == pg and
+            r["creation"]["flavor_id"] == "standard")
+    choice = dict(id="compact-trial", region=row["region"], postgresVersion=pg)
+    vm = row["creation"]["vm"]
+    limits = deepcopy(vm["resource_limits"])
+    limits.update(memory_max_bytes=str(352*MIB), outside_upper_bytes=str(600*MIB),
+                  system_memory_max_bytes=str(16*MIB), address_space_max_bytes=str(768*MIB), pids_max_tasks="128")
+    budget = dict(minimum_guest_memory_bytes=(mib-48)*MIB, non_buffer_reserve_bytes=256*MIB,
+                  bootstrap_buffer_bytes=2*MIB, maximum_buffer_bytes=128*MIB)
+    split = dict(private_memory_max_bytes=str(128*MIB), initial_arrays_memory_max_bytes=str(128*MIB),
+                 private_pids_max_tasks="64")
+    boot = dict(protocol_version=version, cpu_millicores=cpu, memory_bytes=str(mib*MIB), kernel_core_kib="262144",
+                kernel_sha256="a"*64, pid_hard_limit=301)
+    if version == 2:
+        boot.update(pid_hard_limit=4096, concurrent_task_limit=300)
+    physical = dict(profile_id=f"neon-linux-6.12.26-dsga-compact-fixed-v{version}",
+                    kernel_release=f"6.12.26-neon-dsga-compact-fixed-v{version}",
+                    kernel_artifact_sha256="a"*64, kernel_config_sha256="b"*64, kernel_notes_sha256="c"*64)
+    shape = dict(id=choice["id"], postgresVersion=pg, cpuMilli=cpu, memoryMiB=mib,
+                 memorySlotBytes=16*MIB, runnerMemoryBytes=(mib+3072)*MIB, budget=budget,
+                 resourceLimits=limits, split=split, compactBoot=boot,
+                 postgresBirth=dict(protocol_version=1, max_connections=16, max_worker_processes=4))
+
+    def updated(image, digit):
+        return image.split("@")[0] + "@sha256:" + digit*64
+
+    descriptor = dict(assemblySHA256="2"*64, shape=shape, guest=updated(row["creation"]["image"], "4"),
+                      kernel=updated(vm["kernel_image"], "5"), runner=vm["runner_image"],
+                      qualifier=vm["generic_guest"]["supply"]["qualifier_image"])
+    assembly = dict(physical_kernel=physical, native_birth_manifest_sha256="3"*64)
+    return base, choice, (descriptor, assembly, "1"*64)
+
+
+class CompactRelease(unittest.TestCase):
+    def test_both_majors_inherit_authority_and_distinct_resources(self):
+        for pg, cpu, mib, version in ((17, 500, 1024, 1), (18, 750, 1280, 2)):
+            base, choice, material = inputs(pg, cpu, mib, version)
+            before = deepcopy(base)
+            result, binding = project(base, choice, material)
+            self.assertEqual(before, base)
+            self.assertEqual(result["releases"][:-1], base["releases"])
+            row = result["releases"][-1]
+            self.assertFalse(row["default_flavor"])
+            self.assertNotIn("compute_sizing", row)
+            self.assertEqual(row["bounds"], dict(min_cpu_milli=cpu, max_cpu_milli=cpu,
+                                                min_memory_mib=mib, max_memory_mib=mib))
+            original, = (r["creation"] for r in before["releases"] if r["creation"]["postgres_version"] == pg
+                         and r["creation"]["flavor_id"] == "standard")
+            c = row["creation"]
+            self.assertEqual(c["storage"], original["storage"])
+            vm = c["vm"]
+            for name in ("placement", "runner_image", "service_account"):
+                self.assertEqual(vm[name], original["vm"][name])
+            self.assertEqual(vm["runner_pod_resources"]["cpu_request_milli"], cpu)
+            self.assertEqual(vm["runner_pod_resources"]["memory_request_bytes"], (mib+3072)*MIB)
+            supply = vm["generic_guest"]["supply"]
+            self.assertEqual(supply["automatic"], {})
+            self.assertEqual(supply["targets"], [dict(vm_memory_bytes=str(mib*MIB),
+                                                      normal_memory_max_bytes=str(352*MIB))])
+            self.assertEqual(supply["host_leases"], original["vm"]["generic_guest"]["supply"]["host_leases"])
+            self.assertEqual(binding["guest"], c["image"])
+            self.assertEqual(binding["kernel"], vm["kernel_image"])
+            self.assertEqual(binding["nativeSHA256"], "3"*64)
+
+    def test_selection_cannot_supply_site_values_or_another_major(self):
+        base, choice, material = inputs()
+        for patch in (dict(postgresVersion=18), dict(id="other"), dict(region="unapproved"),
+                      dict(nodes=[]), dict(cpuMilli=1000), dict(guest=material[0]["guest"])):
+            with self.assertRaises(ValueError):
+                project(base, dict(choice, **patch), material)
+        expanded, _ = project(base, choice, material)
+        with self.assertRaises(ValueError):
+            project(expanded, choice, material)
+
+    def test_different_issuer_source_or_reused_authority(self):
+        base, choice, (descriptor, assembly, pin) = inputs()
+        for patch in (dict(assemblySHA256=pin), dict(assemblySHA256="0"*64),
+                      dict(guest="other/site@sha256:" + "4"*64), dict(runner=descriptor["guest"]),
+                      dict(qualifier=descriptor["guest"]), dict(kernel=descriptor["kernel"][:-64]+"4"*64)):
+            with self.assertRaises(ValueError):
+                project(base, choice, (dict(descriptor, **patch), assembly, pin))
+
+    def test_physical_and_postgres_ceilings_are_checked_together(self):
+        for group, key, value in (
+                (None, "cpuMilli", True), (None, "memorySlotBytes", 24*MIB),
+                (None, "runnerMemoryBytes", 4096*MIB-1), ("resourceLimits", "huge_pools", []),
+                ("resourceLimits", "memory_max_bytes", str(400*MIB)), ("split", "private_pids_max_tasks", "128"),
+                ("split", "initial_arrays_memory_max_bytes", str(225*MIB)),
+                ("budget", "bootstrap_buffer_bytes", 8192), ("budget", "maximum_buffer_bytes", 800*MIB),
+                ("postgresBirth", "max_connections", 5), ("postgresBirth", "max_worker_processes", 9)):
+            base, choice, material = inputs()
+            spec = material[0]["shape"]
+            (spec[group] if group else spec)[key] = value
+            with self.assertRaises(ValueError, msg=key):
+                project(base, choice, material)
+
+    def test_kernel_task_protocol_and_vm_cpu_cannot_drift(self):
+        for key, value in (("protocol_version", 1), ("concurrent_task_limit", 301), ("pid_hard_limit", 300),
+                           ("cpu_millicores", 750), ("memory_bytes", str(768*MIB)), ("kernel_sha256", "f"*64)):
+            base, choice, material = inputs()
+            material[0]["shape"]["compactBoot"][key] = value
+            with self.assertRaises(ValueError, msg=key):
+                project(base, choice, material)
+
+    def test_actual_disk_and_runtime_must_match_assembly(self):
+        _, _, (release, assembly, _) = inputs()
+        physical = assembly["physical_kernel"]
+        runtime = dict(compute_ctl="7"*64, neonvmd="8"*64, dsga_resource_guard="9"*64)
+        assembly.update(kind="normal-guest-assembly", protocol_version=1, postgres_major=17, architecture="amd64",
+                        build_mode="normal-split-v3", image=release["guest"], physical_kernel_profile=physical["profile_id"],
+                        kernel_sha256="a"*64, system_manifest_sha256="c"*64, disk_sha256="d"*64,
+                        compute_source="6"*40, guest_autoscaling_source="7"*40, packaging_source="8"*40,
+                        postgres_source="9"*40, runtime_elf_sha256=runtime)
+        source = dict(postgres_major=17, physical_kernel=physical, kernel_image=release["kernel"], kernel_sha256="a"*64,
+                      base_sources={"locked": "e"*40}, neon_source="6"*40, guest_autoscaling_source="7"*40,
+                      builder_sha256="e"*64, runtime_elf_sha256=runtime, postgres_elf_sha256="f"*64)
+        root = dict(kind="normal-guest-root-readback", protocol_version=1, architecture="amd64", postgres_major=17,
+                    physical_kernel=physical, runtime_elf_sha256=deepcopy(runtime), postgres_elf_sha256="f"*64,
+                    system_manifest_sha256="c"*64, native_birth_manifest_sha256="3"*64)
+        assets = {"disk.qcow2": [{"material": {"sha256": "d"*64}}], "vmlinuz": [{"material": {"sha256": "a"*64}}]}
+        oci = dict(architecture="amd64", image_digest="sha256:"+"4"*64, assets=assets)
+        readback = dict(kind="normal-guest-oci-readback", protocol_version=1, builder_sha256="e"*64, root=root, oci=oci)
+        system = dict(kernel=physical)
+        verify_build(release, assembly, source, readback, system)
+        for original, key in ((root["runtime_elf_sha256"], "compute_ctl"), (root, "native_birth_manifest_sha256"),
+                              (assets["disk.qcow2"][0]["material"], "sha256"), (root, "postgres_elf_sha256"),
+                              (oci, "image_digest"), (root, "postgres_major"), (source, "kernel_image")):
+            saved = original[key]
+            original[key] = 18 if key == "postgres_major" else "1"*64
+            with self.assertRaises(ValueError, msg=key):
+                verify_build(release, assembly, source, readback, system)
+            original[key] = saved

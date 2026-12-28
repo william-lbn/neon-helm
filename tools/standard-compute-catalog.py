@@ -9,7 +9,8 @@ from standard_compute_profiles import identity, pool_binding, select_profiles, s
 from standard_release_profile import document, encode, require
 
 def project(profile, original, selections):
-    template,_=document(profile/'runtime-catalog-template.json')
+    from standard_compute_sizing import fresh_catalog
+    template=fresh_catalog(profile,'runtime-catalog-template.json',dict(computeProfiles=selections),None)
     full=select_profiles(profile,template,selections)
     extra=full['releases'][len(template['releases']):]
     require(extra,'Expected at least one additional qualified profile')

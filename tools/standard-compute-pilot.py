@@ -10,9 +10,10 @@ import re
 import subprocess
 import time
 
-from standard_compute_candidate import trial_catalog
+from standard_compute_candidate import (host_observation, placement_offer, placement_pool,
+                                        resolve_pool, trial_catalog)
 from standard_compute_profiles import identity
-from standard_release_profile import document, encode, require
+from standard_release_profile import document, encode, pinned, require, require_document
 
 
 def digest(data):
@@ -64,9 +65,10 @@ def snapshot(config,install,kube,helm,*,ordinary=False):
             api_spec=d['spec']['template']['spec'];account=api_spec['serviceAccountName']
     image=containers['api']['image'];require(image==containers['worker']['image'] and '@sha256:' in image,'API and Worker need one immutable compatible carrier')
     env={v['name']:v for v in containers['api']['env']}
+    require(len(env)==len(containers['api']['env']),'Duplicate API environment keys')
     ref=env['NEON_DSGA_RUNTIME_CATALOG']['valueFrom']['secretKeyRef'];require(ref['key']=='catalog.json','Unexpected public Catalog key')
     sec=kube('-n',ns,'get','secret',ref['name']);raw=base64.b64decode(sec['data']['catalog.json'],validate=True)
-    base=json.loads(raw)
+    base=json.loads(raw,object_pairs_hook=require_document)
     source=env['NEON_V2_DATABASE_URL']['valueFrom']['secretKeyRef'];require(source['key']=='database-url','Original metadata credential differs')
     signed=Path(env['NEON_V2_IDEMPOTENCY_KEY_FILE']['value'])
     mount=one([m for m in containers['api']['volumeMounts'] if m['mountPath']==str(signed.parent) and m.get('readOnly') and not m.get('subPath')], 'Original HMAC file mount required')
@@ -75,63 +77,86 @@ def snapshot(config,install,kube,helm,*,ordinary=False):
     current={'clusterUID':cluster,'namespaceUID':target,'namespace':ns,'release':release,'revision':int(history['revision']),'image':image,
              'api':roles['api'],'worker':roles['worker'],'publicCatalog':{'name':ref['name'],'uid':sec['metadata']['uid'],'sha256':digest(raw)},
              'serviceAccount':account,'apiSecret':source['name'],'createEnabled':all(env.get(k,{}).get('value')=='true' for k in ('NEON_V2_CREATE_ENABLED','NEON_DSGA_CREATE_ENABLED'))}
-    nrows={}
-    for row in base['releases']:
-        if identity(row)[1]!='standard':continue
-        for node in row['creation']['vm']['placement']['allowed_node_names']:
-            if node in nrows:continue
-            n=kube('get','node',node);m=n['metadata'];host=json.loads(m.get('annotations',{}).get('internal.autoscaling.neon.tech/dsga-host-ledger-v1','{}'))
-            bind=host.get('binding',{});profile=host.get('profile') or {}
-            lease_name='neon-dsga-host-'+node
-            lease=kube('-n',ns,'get','lease',lease_name);lm=lease['metadata']
-            placed=(bind.get('node_uid')==m['uid'] and bind.get('lease_uid')==lm['uid'] and bind.get('node_name')==node and bind.get('lease_name')==lease_name and
-                    any(o.get('uid')==m['uid'] and o.get('kind')=='Node' for o in lm.get('ownerReferences',[])))
-            ready=not n['spec'].get('unschedulable') and not m.get('deletionTimestamp') and any(c['type']=='Ready' and c['status']=='True' for c in n['status']['conditions'])
-            nrows[node]={'uid':m['uid'],'leaseUID':lm['uid'],'hostProtocol':host.get('protocol_version'),'cpuAccounting':profile.get('cpu_accounting_version',0),
-                         'systemCPUMillicores':str(profile.get('system_cpu_millicores','0')),'originalPlacementDomain':placed,'ready':ready,
-                         'fixedCPUReady':bool(placed and ready and host.get('protocol_version')==11 and profile.get('cpu_accounting_version')==1 and int(profile.get('system_cpu_millicores',0))>0)}
-            if ordinary:
-                hp=host.get('protocol_version')
-                cpu=profile.get('cpu_accounting_version')
-                memory=profile.get('host_memory_accounting_version',0)
-                reserve=profile.get('system_cpu_millicores')
-                original=(placed and bind.get('namespace')==ns and lm.get('namespace')==ns and lm.get('name')==lease_name
-                          and not lm.get('deletionTimestamp') and m.get('name')==node)
-                supported=(type(hp) is int and type(cpu) is int and cpu==1 and type(memory) is int
-                           and (hp,memory) in ((11,0),(12,1)) and re.fullmatch('[1-9][0-9]*',str(reserve))
-                           and int(reserve)<1<<63)
-                nrows[node].update(scheduler=profile.get('scheduler_name'),
-                                   ordinaryCPUReady=bool(original and ready and supported))
-    if ordinary:
-        # Bind the two running deployments and reject ambiguous or rolling sources.
-        for role in ('api','worker'):
-            d=one([d for d in dep if d['metadata']['uid']==roles[role]['uid']], 'Original deployment UID differs')
-            status=d['status']
-            desired=d['spec']['replicas']
-            require(d['metadata']['labels']['app.kubernetes.io/instance']==release and
-                    status['replicas']==status['readyReplicas']==desired and not status.get('unavailableReplicas') and
-                    len({c['name'] for c in containers[role]['env']})==len(containers[role]['env']),
-                    'Ambiguous or changing control deployment')
-        require(not sec['metadata'].get('deletionTimestamp') and not ref.get('optional')
-                and sec['metadata']['namespace']==ns and sec['metadata']['name']==ref['name'],
-                'Original public catalog is not available')
+    # Freeze the installed authority, not a node chosen by the tenant. Take
+    # the lease time after collection so expired early samples never qualify.
+    sources = [row for row in base['releases'] if identity(row)[1] == 'standard']
+    allowed = sorted({n for row in sources for n in row['creation']['vm']['placement']['allowed_node_names']})
+    require(allowed and all(row['creation']['namespace'] == ns for row in sources), 'Unknown placement')
+    observations = {}
+    labels = {}
+    for name in allowed:
+        node = kube('get', 'node', name)
+        labels[name] = node['metadata'].get('labels', {})
+        raw_host = node['metadata'].get('annotations', {}).get(
+            'internal.autoscaling.neon.tech/dsga-host-ledger-v1', '{}')
+        ledger = json.loads(raw_host, object_pairs_hook=require_document)
+        lease = kube('-n', ns, 'get', 'lease', 'neon-dsga-host-' + name)
+        observations[name] = (node, lease, ledger)
+    observed_at = time.time()
+    # Reusing a name cannot adopt a different installed Host or Lease.
+    for name, (node, lease, _) in observations.items():
+        original = [x['uid'] for x in install['selectedHosts'] if x['name'] == name]
+        created = [x['uid'] for x in install['createdResources'] if x['kind'] == 'Lease'
+                   and x['namespace'] == ns and x['name'] == 'neon-dsga-host-' + name]
+        require(original == [node['metadata']['uid']] and created == [lease['metadata']['uid']],
+                'Installed Host or Lease replaced since original installation')
+    nrows = {name: host_observation(name, ns, *objects, observed_at)
+             for name, objects in observations.items()}
+    pools = [placement_pool(row, nrows, labels) for row in sources]
+    current['placementPools'] = [placement_offer(current, pool) for pool in pools]
+    # Bind the two running deployments and reject ambiguous or rolling sources.
+    for role in ('api','worker'):
+        d=one([d for d in dep if d['metadata']['uid']==roles[role]['uid']], 'Original deployment UID differs')
+        status=d['status']
+        desired=d['spec']['replicas']
+        require(d['metadata']['labels']['app.kubernetes.io/instance']==release and
+                status['replicas']==status['readyReplicas']==desired and not status.get('unavailableReplicas') and
+                len({c['name'] for c in containers[role]['env']})==len(containers[role]['env']),
+                'Ambiguous or changing control deployment')
+    require(not sec['metadata'].get('deletionTimestamp') and not ref.get('optional')
+            and sec['metadata']['namespace']==ns and sec['metadata']['name']==ref['name'],
+            'Original public catalog is not available')
     current['nodes']=nrows
-    return current,(raw if ordinary else base)
+    return current,(raw if ordinary else base),pools
 
 
-def values(current,base,request):
-    require(request.get('apiVersion')=='neon-shared-compute-pilot/v1' and current['createEnabled'],'Pilot or original creation gate unavailable')
+def values(current,base,request,*,compact=None):
+    version = 'neon-shared-compute-pilot/v1'
+    if compact is not None:
+        from standard_compute_compact import REQUEST, CONTRACT, project as compact_project, keys
+        from standard_compute_ordinary import OWNER, SITE
+        version = REQUEST
+        keys(request, 'apiVersion site candidate nodes pilotImage pilotMaterialSHA256 sourceLockSHA256 '
+                      'credentialSecret compactReleaseSHA256 ' + ' '.join(OWNER))
+        require(request['site'] == {k:current[k] for k in SITE} and
+                request['compactReleaseSHA256'] == compact[2] and pinned(compact[2]),
+                'Compact site or approved input changed')
+        require(current['createEnabled'] is True and
+                all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,100}', request[k])
+                    for k in ('actor', 'ownerKeyID', 'organization')) and
+                re.fullmatch(r'[A-Za-z][A-Za-z0-9 _.-]{0,63}', request['projectName']) and
+                request['projectName'] == request['projectName'].strip(), 'Invalid Compact owner or name')
+    require(request.get('apiVersion')==version and current['createEnabled'],'Pilot or original creation gate unavailable')
     for k in ('clusterUID','namespaceUID','revision','image','publicCatalog'):
         require(request['site'][k]==current[k],'Approved original site differs at '+k)
     original_inputs=request['credentialSecret']
     require(set(original_inputs)=={'name','uid'} and original_inputs['name']!=current['apiSecret'],'Use a dedicated credential Secret')
-    require(re.fullmatch(r'pilot-[0-9a-f]{32}',request['requestKey']) and time.time()<request['expiresUnix']<=time.time()+86400,
+    now = time.time()
+    require(re.fullmatch(r'pilot-[0-9a-f]{32}',request['requestKey']) and
+            type(request['expiresUnix']) is int and now<request['expiresUnix']<=now+86400,
             'Fresh, bounded trial window and stable request key required')
     source=request['candidate'];nodes=request['nodes']
-    require(isinstance(nodes,dict) and nodes and all(n in current['nodes'] and current['nodes'][n]['fixedCPUReady'] and
+    require(type(nodes) is dict and 0<len(nodes)<=128 and all(n in current['nodes'] and current['nodes'][n]['fixedCPUReady'] is True and
+            type(bind) is dict and set(bind)=={'uid','leaseUID'} and
             current['nodes'][n]['uid']==bind['uid'] and current['nodes'][n]['leaseUID']==bind['leaseUID'] for n,bind in nodes.items()),
-            'Original selected nodes lack a verified v11 CPU placement domain')
-    result=trial_catalog(base,[source]);trial=result['releases'][-1];vm=trial['creation']['vm']
+            'Original Host CPU placement or Lease identity changed')
+    if compact is None:
+        result=trial_catalog(base,[source])
+    else:
+        result, binding = compact_project(base, source, compact)
+        require(result['releases'][-1]['creation']['namespace'] == current['namespace'],
+                'Selected Compact source is not from the installed namespace')
+    trial=result['releases'][-1];vm=trial['creation']['vm']
     require(set(nodes)<=set(vm['placement']['allowed_node_names']),'Selected node is outside the original material')
     ordered=sorted(nodes);vm['placement']['allowed_node_names']=ordered
     sup=vm['generic_guest']['supply'];allowed={l['name']:l for l in sup['host_leases']}
@@ -143,12 +168,15 @@ def values(current,base,request):
     contract.update({k:request[k] for k in ('actor','ownerKeyID','organization','project','projectName','requestKey','expiresUnix')},
                     apiVersion='neon-compute-pilot/v1',candidateSHA256=digest(candidate),flavor=source['id'],postgresVersion=source['postgresVersion'],
                     region=trial['region'],bounds=trial['bounds'],nodes=ordered)
+    if compact is not None:
+        contract.update(apiVersion=CONTRACT, compact=binding)
     return {'contract':contract,'candidateJSON':candidate.decode(),'image':request['pilotImage'],'apiSecret':current['apiSecret'],
             'serviceAccount':current['serviceAccount'],'credentialsSecret':original_inputs['name']}
 
 
-def confirm_carriers(current,request,material,package):
-    lock,_=document(package/'standard-source-lock.json')
+def confirm_carriers(current,request,material,package,*,lock=None):
+    if lock is None:
+        lock,_=document(package/'standard-source-lock.json')
     release=lock['dualFlavorRelease']
     tree=release['source'].get('controlPlaneTree')
     same_tree=isinstance(tree,str) and re.fullmatch('[a-f0-9]{40}',tree) and tree==material.get('source_tree')
@@ -165,48 +193,82 @@ def confirm_carriers(current,request,material,package):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=('inspect','prepare','inspect-ordinary','prepare-ordinary','verify-ordinary'))
+    p.add_argument('action',choices=('inspect','prepare','verify','inspect-ordinary','prepare-ordinary','verify-ordinary',
+                                     'prepare-compact','verify-compact'))
     for field in ('site','receipt','out'):p.add_argument('--'+field,type=Path,required=True)
-    p.add_argument('--request-sha256',help='Independently reviewed private VM5 request')
+    p.add_argument('--request-sha256',help='Independently reviewed pilot request')
+    p.add_argument('--compact-release',type=Path)
+    p.add_argument('--compact-release-sha256',help='Independent approval of Compact assembly and limits')
     p.add_argument('--request',type=Path);p.add_argument('--material',type=Path);p.add_argument('--package',type=Path);args=p.parse_args()
     os.umask(0o077);config,_=document(args.site);install,_=document(args.receipt)
     require(install['inputSHA256']==digest(args.site.read_bytes()),'Original site config differs')
     env=dict(os.environ,KUBECONFIG=config['kubeconfig'])
     def run(bin,*cmd):return subprocess.check_output([bin,*cmd],env=env,timeout=45)
-    kube=lambda *cmd:json.loads(run('kubectl','--request-timeout=15s',*cmd,'-o','json'))
+    kube=lambda *cmd:json.loads(run('kubectl','--request-timeout=15s',*cmd,'-o','json'), object_pairs_hook=require_document)
     helm=lambda *cmd:json.loads(run(os.environ.get('HELM_BIN','helm'),*cmd))
     ordinary=args.action.endswith('-ordinary')
-    require(ordinary or args.request_sha256 is None,'An ordinary pin cannot authorize a fixed trial')
-    state,base=snapshot(config,install,kube,helm,ordinary=ordinary)
+    compact = args.action.endswith('-compact')
+    require((compact and args.compact_release and pinned(args.compact_release_sha256)) or
+            (not compact and args.compact_release is None and args.compact_release_sha256 is None),
+            'Compact approval is exclusive to the Compact path')
+    state,base,pools=snapshot(config,install,kube,helm,ordinary=ordinary)
     artifact=state
-    if args.action in ('prepare','prepare-ordinary','verify-ordinary'):
+    if compact or args.action in ('prepare','verify','prepare-ordinary','verify-ordinary'):
         require(args.request is not None and args.material is not None and args.package is not None,
                 'Private request, release and pilot material required')
-        if ordinary:
-            from standard_compute_ordinary import values as private_values, verify_carrier
-            from standard_release_profile import pinned
-            require(pinned(args.request_sha256),'Independent private request digest required')
-            request,_=document(args.request,args.request_sha256)
-            require(pinned(request.get('sourceLockSHA256')) and pinned(request.get('pilotMaterialSHA256')),
-                    'Private request lacks original release pins')
-            lock,_=document(args.package/'standard-source-lock.json',request['sourceLockSHA256'])
-        else:
+        if not ordinary:
             fixed_vm_schema(kube('get','customresourcedefinition','virtualmachines.vm.neon.tech'))
-            request,_=document(args.request)
+        request,_=document(args.request,args.request_sha256)
+        auto = 'placementSHA256' in request
+        require((compact and auto and 'nodes' not in request) or
+                (not compact and 'compactReleaseSHA256' not in request),
+                'Compact requires the approved dynamic pool, never explicit nodes')
+        lock = None
+        if auto or ordinary:
+            from standard_compute_ordinary import values as private_values, verify_carrier
+            require(pinned(args.request_sha256) and pinned(request.get('sourceLockSHA256')) and
+                    pinned(request.get('pilotMaterialSHA256')), 'Independent request and release pins required')
+            lock,_=document(args.package/'standard-source-lock.json',request['sourceLockSHA256'])
+        if auto:
+            request = resolve_pool(state, request, pools)
+            if not ordinary and not compact:
+                require('region' not in request['candidate'], 'Unexpected fixed candidate region')
+        elif not ordinary:
+            require(args.request_sha256 is None, 'A placement pin cannot authorize an explicit node list')
+        if not auto:
+            # Older requests retain their exact, narrower approval. They may
+            # never fall back to all compatible Hosts or extend a v11 approval.
+            selected = request['candidate']
+            domain = one([v for v in pools if v['postgresVersion'] == selected['postgresVersion']
+                          and (not ordinary or v['region'] == selected['region'])], 'Ambiguous original placement')
+            require(type(request['nodes']) is dict and set(request['nodes']) <= set(domain['members']) and
+                    (ordinary or all(state['nodes'][n]['hostProtocol'] == 11 for n in request['nodes'])),
+                    'Original node identities are no longer eligible')
         material,_=document(args.material,request['pilotMaterialSHA256'])
-        confirm_carriers(state,request,material,args.package)
-        if ordinary:
+        confirm_carriers(state,request,material,args.package,lock=lock)
+        if auto or ordinary:
             verify_carrier(lock,request,material)
+            if not ordinary:
+                from standard_compute_ordinary import _chart_inputs
+                _chart_inputs(state,request['credentialSecret'],request['pilotImage'])
+        if ordinary:
             artifact=private_values(state,base,request,time.time())
+        elif compact:
+            from standard_compute_compact import released
+            artifact=values(state, base, request,
+                            compact=released(args.compact_release, args.compact_release_sha256, request))
         else:
             artifact=values(state,base,request)
+        require(0 < len(encode(artifact['contract'])) <= 32 << 10 and
+                len(encode(artifact['contract'])) + len(artifact['candidateJSON'].encode()) <= 1 << 20,
+                'Pilot contract or candidate exceeds its delivery limit')
         # Only the UID, immutability bit, and key names are read for trial credentials.
         name=artifact['credentialsSecret']
         source=run('kubectl','-n',state['namespace'],'get','secret',name,'-o','go-template={{.metadata.uid}} {{.immutable}} {{range $k, $v := .data}}{{$k}} {{end}}').decode().split()
         require(len(source)==4 and source[:2]==[request['credentialSecret']['uid'],'true'] and set(source[2:])=={'owner-token','database-password'},
                 'A distinct immutable trial credential Secret with both original fields is required')
-    if args.action=='verify-ordinary':
-        require(document(args.out)[1]==encode(artifact),'Existing ordinary trial values differ from the fresh projection')
+    if args.action in ('verify','verify-ordinary','verify-compact'):
+        require(document(args.out)[1]==encode(artifact),'Existing trial values differ from the fresh projection')
     else:
         with args.out.open('xb') as fd:fd.write(encode(artifact))
     if ordinary:

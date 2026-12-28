@@ -86,6 +86,9 @@ def fixed_row(base, plan, fact, flavor):
 
 
 def site_row(row, ordinary):
+    if 'compact_boot' in row['creation']['vm']:
+        from standard_compute_promotion import site_profile
+        return site_profile(row, ordinary)
     relative = row['creation']['image'].removeprefix(PLACEHOLDER)
     actual = ordinary['creation']['image']
     require(row['creation']['image'].startswith(PLACEHOLDER) and actual.endswith('/' + relative),
@@ -194,8 +197,15 @@ def select_profiles(profile, catalog, requested):
     lock,_=document(profile.parents[1]/'standard-source-lock.json')
     binding=pool_binding(lock)
     pool,_=document(profile/POOL,binding['poolSHA256'])
-    require(pool['apiVersion']=='neon-qualified-compute-pool/v1' and
-            sha256((profile/'runtime-catalog-template.json').read_bytes()).hexdigest()==pool['baseSHA256'], 'Base Catalog or profile pool differs')
+    require(sha256((profile/'runtime-catalog-template.json').read_bytes()).hexdigest()==pool['baseSHA256'],
+            'Base Catalog differs')
+    if 'apiVersion' in binding:
+        from standard_compute_promotion import bind_pool
+        bind_pool(lock, binding, catalog, pool)
+    else:
+        require(pool['apiVersion']=='neon-qualified-compute-pool/v1' and
+                all('compact_boot' not in p['row']['creation']['vm'] for p in pool['profiles']),
+                'Original fixed qualification cannot authorize a Compact release')
     available={identity(item['row']):item['row'] for item in pool['profiles']}
     result=deepcopy(catalog)
     seen={identity(row) for row in result['releases']}

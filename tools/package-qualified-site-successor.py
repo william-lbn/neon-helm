@@ -1342,6 +1342,9 @@ def verify_control_inputs(root, descriptor, expected):
 
 
 def pack(args):
+    compact_approval = getattr(args, 'compact_compute_sha256', None)
+    require(not args.prepare or compact_approval is None,
+            'Compact promotion requires a previously frozen and tested qualification package')
     helper = load_packaging()
     base = helper.base
     helm = HERE.parent
@@ -1454,6 +1457,13 @@ def pack(args):
         verify_scheduler_seal(root, descriptor['schedulerPodProtectionRelease'], descriptor)
         verify_agent_seal(root, descriptor, args.agent_native_sha256, args.agent_build_sha256)
         require(scheduler_source(base, args.autoscaling) == args.scheduler_source, 'Scheduler source changed')
+    if compact_approval is not None:
+        from standard_compute_promotion import prepare as promote_compact, verify_package
+        # Reproduce the same source lock before adding the qualified profiles.
+        manifest = args.foundations / 'compact-compute' / 'manifest.json'
+        compact_binding = promote_compact(root, control, manifest, compact_approval)
+        verify_package(root, compact_approval, compact_binding)
+        source_lock = lock_path.read_bytes()
     inventory = root / 'SHA256SUMS'
     files = sorted(p for p in root.rglob('*') if p.is_file() and p != inventory)
     inventory_bytes = ''.join(f'{digest(p)}  {p.relative_to(root).as_posix()}\n' for p in files).encode()
@@ -1472,6 +1482,8 @@ def pack(args):
             tar.add(root, arcname='neon-standard', filter=normalize)
     verified_digest = verify_standard_archive(archive, members)
     reopened = base.unpack(archive, args.out / 'verify')
+    if compact_approval is not None:
+        verify_package(reopened, compact_approval, compact_binding)
     verify_migration_seal(reopened, prepared_recipe, descriptor)
     verify_control_inputs(reopened, descriptor, args.control_sdk_sha256)
     if args.compute_sizing_sha256 is not None:
@@ -1497,6 +1509,9 @@ def pack(args):
               'siteCatalogSHA256': release['siteCatalogSHA256'], 'helm': head, 'control': commit, 'controlChartTree': chart,
               'maintainedControlChartTree': maintained_chart,
               'workloads': workloads, 'pilot': pilot['image'], 'forwardMigrations': versions, 'clusterWrites': 0}
+    if compact_approval is not None:
+        result['qualifiedComputeProfiles'] = {k:compact_binding[k] for k in
+            ('apiVersion','manifestSHA256','poolSHA256','count','parentLockSHA256')}
     (args.out / 'result.json').write_bytes(encode(result))
     print(encode(result).decode(), end='')
 
@@ -1507,6 +1522,7 @@ if __name__ == '__main__':
         cli.add_argument('--' + field, type=Path, required=True)
     cli.add_argument('--control-sdk-sha256', help='Approved receipt for the final API and Worker image')
     cli.add_argument('--compute-sizing-sha256', help='Independent approval of the reviewed ordinary compute matrix')
+    cli.add_argument('--compact-compute-sha256', help='SHA-256 of the reviewed private first-birth manifest')
     cli.add_argument('--web-control', type=Path, help='Repository containing the original Web build commit')
     cli.add_argument('--pilot', type=Path)
     cli.add_argument('--autoscaling', type=Path)

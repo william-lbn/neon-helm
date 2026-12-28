@@ -201,12 +201,12 @@ def select_profiles(profile, catalog, requested):
             'Base Catalog differs')
     if 'apiVersion' in binding:
         from standard_compute_promotion import bind_pool
-        bind_pool(lock, binding, catalog, pool)
+        available=bind_pool(lock, binding, catalog, pool)
     else:
         require(pool['apiVersion']=='neon-qualified-compute-pool/v1' and
                 all('compact_boot' not in p['row']['creation']['vm'] for p in pool['profiles']),
                 'Original fixed qualification cannot authorize a Compact release')
-    available={identity(item['row']):item['row'] for item in pool['profiles']}
+        available={identity(item['row']):item['row'] for item in pool['profiles']}
     result=deepcopy(catalog)
     seen={identity(row) for row in result['releases']}
     for item in requested:

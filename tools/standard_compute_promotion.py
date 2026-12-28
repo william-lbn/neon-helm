@@ -16,10 +16,11 @@ from tempfile import TemporaryDirectory
 from standard_b3_release import bind_wiring
 from standard_compute_acceptance import business_checksum, verify_receipts
 from standard_compute_compact import CONTRACT, image, keys, positive, project, released
-from standard_compute_profiles import MIB, POOL, ROLES, canonical_sha, identity
+from standard_compute_profiles import MIB, POOL, ROLES, canonical_sha, identity, valid_runner_memory
 from standard_release_profile import PLACEHOLDER, document, encode, pinned, require, require_document
 
 MODE = 'neon-qualified-compact-compute/v1'
+CHOICES = 'neon-qualified-compact-compute/v2'
 TEMPLATE = 'runtime-catalog-template.json'
 TOOLS = Path(__file__).resolve().parent
 SOURCES = 'export material public values accepted payload operation sql'
@@ -165,6 +166,69 @@ def check_unique(seen, tags):
     seen.update(tags.items())
 
 
+def fixed_cpu(row):
+    """A private measurement always describes exactly one immutable CPU quota."""
+    from standard_compute_sizing import QUANTUM
+    vm = row['creation']['vm']
+    boot, pod = vm['compact_boot'], vm['runner_pod_resources']
+    b = row['bounds']
+    keys(b, 'min_cpu_milli max_cpu_milli min_memory_mib max_memory_mib')
+    n = positive(b['min_cpu_milli'])
+    memory = positive(b['min_memory_mib'])
+    require('compute_sizing' not in row and row['default_flavor'] is False
+            and row['creation']['retained_catalog'] is True
+            and positive(vm['protocol_version']) == 6 and positive(vm['runtime_contract_version']) == 1
+            and n % QUANTUM == 0 and n == positive(b['max_cpu_milli']) == positive(boot['cpu_millicores'])
+            and n == positive(pod['cpu_request_milli']) == positive(pod['cpu_limit_milli'])
+            and memory == positive(b['max_memory_mib']) and boot['memory_bytes'] == str(memory*MIB)
+            and valid_runner_memory(pod['memory_request_bytes'], pod['memory_limit_bytes'], memory*MIB),
+            'Qualification requires a fixed guest, exact quota and matching Runner')
+    return n
+
+
+def measured_rows(version, rows):
+    """Fold only independently verified, contiguous fixed CPU measurements.
+
+    A single row is never broadened. The earlier format retains its original
+    one-measurement-per-ID contract, even when several IDs share a kernel.
+    """
+    from standard_compute_sizing import QUANTUM
+    require(version in (MODE, CHOICES) and rows, 'Missing compute measurements')
+    grouped = {}
+    for row in rows:
+        key = identity(row)
+        require(key not in STANDARD and (version == CHOICES or key not in grouped),
+                'Unexpected or duplicate compute identity')
+        grouped.setdefault(key, []).append(row)
+    out = {}
+    for key, group in grouped.items():
+        if version == MODE:
+            out[key] = deepcopy(group[0])
+            continue
+        by_cpu = {fixed_cpu(r): r for r in group}
+        cpus = sorted(by_cpu)
+        lo, hi = cpus[0], cpus[-1]
+        require(len(group) == len(cpus) == (hi-lo)//QUANTUM+1,
+                'Missing or repeated fixed CPU qualification')
+        offer = deepcopy(by_cpu[hi])
+        for n, measured in by_cpu.items():
+            # Prove equality of every non-CPU field, including memory,
+            # kernel, bootstrap budget, image digests and placement policy.
+            projected = deepcopy(offer)
+            projected['bounds'].update(min_cpu_milli=n, max_cpu_milli=n)
+            vm = projected['creation']['vm']
+            vm['compact_boot']['cpu_millicores'] = n
+            vm['runner_pod_resources'].update(cpu_request_milli=n, cpu_limit_milli=n)
+            require(encode(projected) == encode(measured), 'Non-CPU policies differ across the interval')
+        if len(group) > 1:
+            offer['bounds']['min_cpu_milli'] = lo
+            floor = by_cpu[lo]
+            offer['compute_sizing'] = dict(default_bounds=deepcopy(floor['bounds']),
+                runner_floor=deepcopy(floor['creation']['vm']['runner_pod_resources']))
+        out[key] = offer
+    return out
+
+
 def offline(command, cwd, env, data=None):
     return subprocess.run(command, input=data, cwd=cwd, env=env, check=True, timeout=600,
                           stdout=subprocess.PIPE).stdout
@@ -205,12 +269,13 @@ def prepare(root, control, manifest, approval):
     keys(desc, 'apiVersion sourceLockSHA256 controlCommit profiles')
     entries = desc['profiles']
     parent = digest(raw_lock)
-    require(desc['apiVersion'] == MODE and desc['sourceLockSHA256'] == parent and
+    version = desc['apiVersion']
+    require(version in (MODE, CHOICES) and desc['sourceLockSHA256'] == parent and
             desc['controlCommit'] == lock['controlPlaneCommit'] == release['source']['controlPlaneCommit']
             and type(entries) is list and 1 <= len(entries) <= 32-len(STANDARD), 'Wrong base or profile count')
     api = control.resolve(strict=True) / 'api'
     env = dict(os.environ, GOWORK='off', GOFLAGS='', GOTOOLCHAIN='local', GOPROXY='off', GONOPROXY='none')
-    seen, rows, held_hashes, validations = set(), [], {}, []
+    seen, rows, measured, validations = set(), [], [], []
     installed = None
     with TemporaryDirectory() as tmp:
         verifier = Path(tmp) / 'compute-profile-proof'
@@ -249,6 +314,8 @@ def prepare(root, control, manifest, approval):
                             docs['vm'][1], docs['pod'][1])
             pg, name = identity(portable)
             token = f'{pg}/{name}'
+            if version == CHOICES:
+                token += '/' + str(fixed_cpu(portable))
             check_unique(seen, dict(profile=token, plan=plan['operation_uuid'], compute=facts['compute'],
                                     project=accepted['project'], operation=accepted['operation'], nonce=entry['nonce'],
                                     vm=docs['vm'][1]['metadata']['uid'], pod=docs['pod'][1]['metadata']['uid'],
@@ -257,8 +324,7 @@ def prepare(root, control, manifest, approval):
                 installed = deepcopy(public)
             require(canonical_sha(public) == canonical_sha(dict(installed, releases=installed['releases'][:len(STANDARD)])),
                     'Profiles refer to different original sites')
-            installed['releases'].append(full)
-            held_hashes[token] = canonical_sha(full)
+            measured.append(full)
             rows.append(dict(row=portable, qualificationSHA256=facts['qualificationSHA256'],
                              sources={k:v['sha256'] for k,v in item['sources'].items()},
                              originals={k:v['sha256'] for k,v in entry['sources'].items()}))
@@ -266,6 +332,16 @@ def prepare(root, control, manifest, approval):
             folder.mkdir(mode=0o700)
             validations.append((folder, dict(contract=encode(contract), candidate=values['candidateJSON'].encode(),
                 public=proof['public'][2], plan=docs['plan'][2], payload=proof['payload'][2])))
+        approved = measured_rows(version, [e['row'] for e in rows])
+        actual = measured_rows(version, measured)
+        require(approved.keys() == actual.keys(), 'Site and portable selections differ')
+        held_hashes = {}
+        for (pg, name), full in actual.items():
+            standard, = [r for r in public['releases'] if identity(r) == (pg, 'standard')]
+            require(encode(site_profile(approved[pg, name], standard)) == encode(full),
+                    'Qualified CPU interval changed during site binding')
+            installed['releases'].append(full)
+            held_hashes[f'{pg}/{name}'] = canonical_sha(full)
         for folder, inputs in validations:
             verify_control(api, folder, env, inputs, installed)
 
@@ -274,11 +350,11 @@ def prepare(root, control, manifest, approval):
     catalog = release['profileSHA256']['profiles/standard-site/'+TEMPLATE]
     require(pinned(catalog) and digest((profile / TEMPLATE).read_bytes()) == catalog,
             'Base template changed during packaging')
-    data = encode(dict(apiVersion=MODE, baseSHA256=catalog, profiles=rows))
+    data = encode(dict(apiVersion=version, baseSHA256=catalog, profiles=rows))
     with (profile / POOL).open('xb') as fd:
         fd.write(data)
-    lock['qualifiedComputeProfiles'] = dict(apiVersion=MODE, parentLockSHA256=parent, poolSHA256=digest(data),
-        manifestSHA256=approval, count=len(rows), controlCommit=desc['controlCommit'],
+    lock['qualifiedComputeProfiles'] = dict(apiVersion=version, parentLockSHA256=parent, poolSHA256=digest(data),
+        manifestSHA256=approval, count=len(approved), controlCommit=desc['controlCommit'],
         apiWorkerImage=release['workloadImages']['apiWorker'], effectiveCatalogSHA256=canonical_sha(template),
         retainedBaseSHA256=canonical_sha(public), retainedRowsSHA256=held_hashes)
     lock_path.write_bytes(encode(lock))
@@ -288,11 +364,13 @@ def prepare(root, control, manifest, approval):
 def bind_pool(lock, binding, catalog, pool):
     """Re-compute all identities after reopening, including optional sizing."""
     parent = {k:v for k,v in lock.items() if k != 'qualifiedComputeProfiles'}
-    require(binding['apiVersion'] == pool['apiVersion'] == MODE and pinned(binding['manifestSHA256'])
+    version = binding['apiVersion']
+    require(version == pool['apiVersion'] and version in (MODE, CHOICES) and pinned(binding['manifestSHA256'])
             and digest(encode(pool)) == binding['poolSHA256']
             and digest(encode(parent)) == binding['parentLockSHA256']
             and binding['effectiveCatalogSHA256'] == canonical_sha(catalog)
-            and positive(binding['count']) == len(pool['profiles']) == len(binding['retainedRowsSHA256']),
+            and positive(binding['count']) == len(binding['retainedRowsSHA256'])
+            and type(pool['profiles']) is list and 0 < len(pool['profiles']) <= 32-len(STANDARD),
             'Mismatched or stale Compact package')
     found = set()
     for entry in pool['profiles']:
@@ -303,10 +381,18 @@ def bind_pool(lock, binding, catalog, pool):
         keys(entry['sources'], SOURCES)
         require(set(entry['originals']) == ROLES and all(pinned(h) for h in
                 [entry['qualificationSHA256'], *entry['sources'].values(), *entry['originals'].values()])
-                and token not in found and pinned(binding['retainedRowsSHA256'].get(token))
+                and pinned(binding['retainedRowsSHA256'].get(token))
                 and not row['default_flavor'] and row['creation']['vm']['compact_boot']
                 and 'compute_sizing' not in row, 'Unqualified or repeated Compact row')
-        found.add(token)
+        claims = dict(profile=token)
+        if version == CHOICES:
+            claims.update(profile=token+'/'+str(fixed_cpu(row)),
+                          **{k:entry['originals'][k] for k in ('plan','vm','pod','birth','cpu')},
+                          **{k:entry['sources'][k] for k in ('accepted','operation','sql')})
+        check_unique(found, claims)
+    approved = measured_rows(version, [e['row'] for e in pool['profiles']])
+    require(len(approved) == binding['count'], 'Missing published profile')
+    return approved
 
 
 def verify_package(root, approval, binding):
@@ -320,7 +406,7 @@ def verify_package(root, approval, binding):
     base = fresh_catalog(profile, TEMPLATE, dict(computeProfiles=selections), None)
     result = select_profiles(profile, base, selections)
     pool, _ = document(profile / POOL, binding['poolSHA256'])
-    approved = {identity(e['row']): e['row'] for e in pool['profiles']}
+    approved = bind_pool(lock, binding, base, pool)
     expected = [approved[s['postgresVersion'], s['id']] for s in selections]
     require(len(approved) == len(selections)
             and encode(result) == encode(dict(base, releases=base['releases'] + expected)),

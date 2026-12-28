@@ -10,7 +10,7 @@ from standard_compute_compact_test import inputs
 from standard_compute_profiles import POOL, ROLES, canonical_sha, identity, select_profiles, site_row
 from standard_compute_promotion import (
     MODE, SOURCES, TEMPLATE, bind_pool, business_checksum, check_facts, check_outcome, check_unique, digest,
-    original, reconstruct, verify_package,
+    original, reconstruct, verify_package, CHOICES, measured_rows,
 )
 from standard_release_profile import PLACEHOLDER, encode
 
@@ -58,6 +58,122 @@ def binding(lock, template, row):
                   retainedRowsSHA256={f'{pg}/{flavor}':'c'*64})
     lock['qualifiedComputeProfiles'] = record
     return record, pool
+
+
+class CompactChoice(unittest.TestCase):
+    """Only data transformations. Private startup and SQL qualification stay mandatory."""
+
+    @staticmethod
+    def row(cpu, pg=17, memory=1024):
+        catalog, selected, material = inputs(pg, cpu, memory)
+        return project(catalog, selected, material)[0]['releases'][-1]
+
+    def test_contiguous_measured_values_only(self):
+        for pg in (17, 18):
+            rows = [self.row(cpu, pg) for cpu in (750, 1000, 500)]
+            frozen = encode(rows)
+            key = identity(rows[0])
+            offer = measured_rows(CHOICES, rows)[key]
+            self.assertEqual(offer, measured_rows(CHOICES, rows[::-1])[key])
+            self.assertEqual(offer['bounds'], dict(rows[-1]['bounds'], max_cpu_milli=1000))
+            self.assertEqual(offer['compute_sizing']['default_bounds'], rows[-1]['bounds'])
+            self.assertEqual(offer['compute_sizing']['runner_floor'],
+                             rows[-1]['creation']['vm']['runner_pod_resources'])
+            self.assertEqual(offer['creation'], rows[1]['creation'])
+            offer['compute_sizing']['runner_floor'].clear()
+            offer['creation']['vm'].clear()
+            self.assertEqual(encode(rows), frozen)
+
+    def test_no_interpolation_or_disguised_duplicates(self):
+        for cpus in ((500, 1000), (500, 500), (500, 750, 750, 1000)):
+            rows = [self.row(cpu) for cpu in cpus]
+            with self.assertRaises(ValueError):
+                measured_rows(CHOICES, rows)
+
+    def test_one_measurement_stays_exact_and_old_format_remains_strict(self):
+        first = self.row(750)
+        for version in (MODE, CHOICES):
+            self.assertEqual(measured_rows(version, [first]), {identity(first): first})
+        with self.assertRaises(ValueError):
+            measured_rows(MODE, [first, self.row(1000)])
+        independent = self.row(500, 18, 1280)
+        self.assertEqual(len(measured_rows(CHOICES, [first, independent])), 2)
+
+    def test_inconsistent_quota_or_unqualified_default(self):
+        for field in ('cpu', 'max', 'request', 'limit', 'default', 'contract', 'sizing'):
+            row = self.row(750)
+            vm = row['creation']['vm']
+            if field == 'cpu':
+                vm['compact_boot']['cpu_millicores'] = 1000
+            elif field == 'max':
+                row['bounds']['max_cpu_milli'] = 1000
+            elif field == 'request':
+                vm['runner_pod_resources']['cpu_request_milli'] = 500
+            elif field == 'limit':
+                vm['runner_pod_resources']['cpu_limit_milli'] = 1000
+            elif field == 'default':
+                row['default_flavor'] = True
+            elif field == 'contract':
+                vm['runtime_contract_version'] = True
+            else:
+                row['compute_sizing'] = {}
+            with self.assertRaises(ValueError):
+                measured_rows(CHOICES, [row])
+
+    def test_material_budget_placement_and_memory_must_match(self):
+        before = self.row(500)
+        for field in ('image', 'kernel', 'memory', 'pod', 'selection', 'budget'):
+            row = self.row(750, memory=1280 if field == 'memory' else 1024)
+            vm = row['creation']['vm']
+            if field == 'image':
+                row['creation']['image'] += '-different'
+            elif field == 'kernel':
+                vm['compact_boot']['kernel_sha256'] = '6'*64
+            elif field == 'pod':
+                vm['runner_pod_resources']['memory_request_bytes'] += 1
+                vm['runner_pod_resources']['memory_limit_bytes'] += 1
+            elif field == 'selection':
+                vm['placement']['allowed_node_names'] = ['unreviewed']
+            elif field == 'budget':
+                row['creation']['budget']['maximum_buffer_bytes'] += 8192
+            with self.assertRaises(ValueError):
+                measured_rows(CHOICES, [before, row])
+
+    def test_reopen_uses_verified_measurements_not_last_row(self):
+        # Test the package reader with a temporary unit-only catalog. It cannot
+        # create receipts, authorize a release or run the private qualification.
+        template, _, _ = inputs()
+        for r in template['releases']:
+            r.pop('compute_sizing', None)
+        lock = dict(controlPlaneCommit='a'*40, dualFlavorRelease=dict(
+            source=dict(controlPlaneCommit='a'*40), workloadImages=dict(apiWorker='api@sha256:'+'6'*64)))
+        approved, pool = binding(lock, template, self.row(750))
+        approved['apiVersion'] = pool['apiVersion'] = CHOICES
+        extra = deepcopy(pool['profiles'][0])
+        extra['row'] = self.row(500)
+        for table in ('sources', 'originals'):
+            extra[table] = {k:digest(k.encode()) for k in extra[table]}
+        pool['profiles'].append(extra)
+        approved['poolSHA256'] = digest(encode(pool))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve(strict=True)
+            profile = root/'profiles/standard-site'
+            profile.mkdir(parents=True)
+            for path, value in ((profile/TEMPLATE, template), (profile/POOL, pool),
+                                (root/'standard-source-lock.json', lock)):
+                path.write_bytes(encode(value))
+            verify_package(root, approved['manifestSHA256'], approved)
+            selection = dict(postgresVersion=17, id='compact-trial')
+            offer = select_profiles(profile, template, [selection])['releases'][-1]
+            self.assertEqual(offer['bounds']['max_cpu_milli'], 750)
+            self.assertEqual(offer['bounds']['min_cpu_milli'], 500)
+            self.assertEqual(offer['compute_sizing']['default_bounds'], extra['row']['bounds'])
+        for table, field in [('originals','cpu'), ('originals','pod'), ('sources','operation'), ('sources','sql')]:
+            same = deepcopy(pool)
+            same['profiles'][1][table][field] = same['profiles'][0][table][field]
+            record = dict(approved, poolSHA256=digest(encode(same)))
+            with self.assertRaises(ValueError):
+                bind_pool(dict(lock, qualifiedComputeProfiles=record), record, template, same)
 
 
 class CompactPromotion(unittest.TestCase):

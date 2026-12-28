@@ -6,7 +6,7 @@ import re
 import unittest
 
 from standard_cache_capacity import GRANULE
-from standard_compute_ordinary import ordinary_row, _placement, _chart_inputs
+from standard_compute_ordinary import ordinary_row, _placement, _chart_inputs, verify_carrier, verify_pilot_source
 from standard_compute_sizing import QUANTUM
 
 
@@ -32,6 +32,47 @@ def offer_from(row):
                 default_bounds=deepcopy(envelope), runner_floor=floor, runner_ceiling=top,
                 non_buffer_reserve_bytes=c['budget']['non_buffer_reserve_bytes'],
                 outside_upper_bytes=vm['resource_limits']['outside_upper_bytes'], targets=targets)
+
+
+class PilotSource(unittest.TestCase):
+    def test_same_checkout_keeps_its_real_parent(self):
+        commit, tree, parent = 'a'*40, 'b'*40, 'c'*40
+        pilot = dict(source=commit, sourceTree=tree, sourceParent=parent,
+                     harborReceiptSHA256='d'*64, image='registry.invalid/neon/pilot@sha256:'+'e'*64)
+        source = dict(controlPlaneCommit=commit, controlPlaneTree=tree)
+        lock = dict(controlPlaneCommit=commit, dualFlavorRelease=dict(source=source),
+                    controlRelease=dict(qualifiedComputePilot=deepcopy(pilot)), qualifiedComputePilot=pilot)
+        base = 'sha256:'+'f'*64
+        request = dict(pilotMaterialSHA256=pilot['harborReceiptSHA256'], site=dict(image='api@'+base))
+        material = dict(source_commit=commit, source_tree=tree, source_parent=parent,
+                        image=pilot['image'], base_manifest=base)
+        verify_carrier(lock, request, material)
+        for field in ('source_commit', 'source_tree', 'source_parent', 'image', 'base_manifest'):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verify_carrier(lock, request, dict(material, **{field: '1'*40}))
+        with self.assertRaises(ValueError):
+            verify_carrier(lock, dict(request, pilotMaterialSHA256='1'*64), material)
+        lock['controlRelease']['qualifiedComputePilot']['sourceParent'] = '1'*40
+        with self.assertRaises(ValueError):
+            verify_carrier(lock, request, material)
+
+    def test_direct_child_preserves_historical_source(self):
+        verify_pilot_source('a'*40, None, 'b'*40, 'c'*40, 'a'*40)
+
+    def test_unrelated_commit_never_inherits_a_tree(self):
+        with self.assertRaises(ValueError):
+            verify_pilot_source('a'*40, 'b'*40, 'c'*40, 'b'*40, 'd'*40)
+
+    def test_integrated_checkout_rejects_invalid_identity(self):
+        control = 'a'*40
+        tree = 'b'*40
+        parent = 'c'*40
+        for key, value in (('control_tree', None), ('control_tree', 'd'*40), ('parent', control),
+                           ('parent', '0'*40), ('parent', None), ('tree', ''), ('control', 'a'*39)):
+            with self.subTest(field=key, invalid=value), self.assertRaises(ValueError):
+                inputs = dict(control=control, control_tree=tree, commit=control, tree=tree, parent=parent)
+                inputs[key] = value
+                verify_pilot_source(**inputs)
 
 
 class OrdinaryTrial(unittest.TestCase):

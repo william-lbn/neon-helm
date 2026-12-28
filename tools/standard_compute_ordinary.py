@@ -129,13 +129,29 @@ def _placement(row, approved, observed):
     return names
 
 
+def verify_pilot_source(control, control_tree, commit, tree, parent):
+    """The standalone command can now be built from the exact API checkout.
+
+    Earlier releases added the command in a direct child. Keep its real parent
+    in both layouts. A matching tree alone cannot promote an unrelated commit.
+    """
+    require(all(pinned(v, 40) for v in (control, commit, tree, parent)) and parent != commit,
+            'Missing or invalid pilot source identity')
+    if commit == control:
+        require(tree == control_tree, 'Integrated pilot and control trees differ')
+    else:
+        require(parent == control, 'Pilot is not a direct child of the deployed control source')
+
+
 def verify_carrier(lock, request, material):
-    """Check the dedicated child of the running control source, in addition to confirm_carriers."""
+    """Match the signed command, source ancestry and running API carrier."""
     pilot = lock['qualifiedComputePilot']
-    parent = lock['controlPlaneCommit']
-    require(pinned(parent, 40) and pinned(pilot['source'], 40) and pinned(pilot['sourceTree'], 40) and
-            pilot == lock['controlRelease']['qualifiedComputePilot'] and
-            parent == pilot['sourceParent'] == material['source_parent'] and
+    control = lock['controlPlaneCommit']
+    source = lock['dualFlavorRelease']['source']
+    verify_pilot_source(control, source.get('controlPlaneTree'), pilot['source'],
+                        pilot['sourceTree'], pilot['sourceParent'])
+    require(control == source['controlPlaneCommit'] and pilot == lock['controlRelease']['qualifiedComputePilot'] and
+            pilot['sourceParent'] == material['source_parent'] and
             pilot['source'] == material['source_commit'] and pilot['sourceTree'] == material['source_tree'] and
             pilot['harborReceiptSHA256'] == request['pilotMaterialSHA256'] and
             pilot['image'].split('@')[-1] == material['image'].split('@')[-1] and

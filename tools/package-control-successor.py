@@ -85,14 +85,22 @@ def compute_sdk(evidence, args, lock, sources, api):
 
 
 def pilot(evidence, args, sources, integrated, api_digest):
+    from standard_compute_ordinary import verify_pilot_source
+
     build = evidence.read("pilot/build.json", args.pilot / "pilot-control-build.json")
     harbor = evidence.read("pilot/harbor.json", args.pilot / "harbor/result.json")
     manifest = evidence.read("pilot/manifest.json", args.pilot / "harbor/manifest.json")
     config = evidence.read("pilot/config.json", args.pilot / "harbor/config.json")
     path = "/opt/neon-control/control-compute-pilot"
     repo = args.pilot / "control"
+    # Read the actual first parent. An integrated build must not record itself
+    # as its own parent to satisfy the historical separate-command layout.
+    parent = git(repo, "rev-parse", "HEAD^")
+    verify_pilot_source(integrated, git(args.control, "rev-parse", integrated + "^{tree}"),
+                        build["source_commit"], build["source_tree"], parent)
     require(harbor["source_commit"] == build["source_commit"] == sources["pilot"] == git(repo, "rev-parse", "HEAD")
-            and harbor["source_parent"] == build["source_parent"] == integrated == git(repo, "rev-parse", "HEAD^")
+            and harbor["source_parent"] == build["source_parent"] == parent
+            and not git(repo, "status", "--porcelain", "--untracked-files=all")
             and harbor["source_tree"] == build["source_tree"] == git(repo, "rev-parse", "HEAD^{tree}")
             and build["status"] == "PASS_118_SINGLE_OWNER_COMPUTE_PILOT" and build["unit_pass"] and not build["public_startup_changed"]
             and harbor["build_receipt_sha256"] == evidence.sums["pilot/build.json"] and harbor["status"] == "PUBLISHED_VERIFIED"
@@ -103,7 +111,7 @@ def pilot(evidence, args, sources, integrated, api_digest):
             and harbor["image"].endswith("@sha256:" + evidence.sums["pilot/manifest.json"])
             and harbor["verified_descriptors"] == len({i["digest"] for i in (manifest["config"], *manifest["layers"])}),
             "dedicated pilot source, API parent, ELF, config, or OCI content differs")
-    return {"source": harbor["source_commit"], "sourceTree": harbor["source_tree"], "sourceParent": integrated,
+    return {"source": harbor["source_commit"], "sourceTree": harbor["source_tree"], "sourceParent": parent,
             "image": published_reference(harbor["image"], harbor["image"].split("/",1)[0], "dsga403-control-compute-pilot"),
             "harborReceipt": evidence.directory.relative_to(args.root).as_posix() + "/pilot/harbor.json",
             "harborReceiptSHA256": evidence.sums["pilot/harbor.json"]}

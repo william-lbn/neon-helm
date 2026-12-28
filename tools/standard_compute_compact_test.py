@@ -114,25 +114,62 @@ class CompactRelease(unittest.TestCase):
             with self.assertRaises(ValueError, msg=key):
                 project(base, choice, material)
 
-    def test_actual_disk_and_runtime_must_match_assembly(self):
-        _, _, (release, assembly, _) = inputs()
+    @staticmethod
+    def evidence(pg=17):
+        _, _, (release, assembly, _) = inputs(pg)
         physical = assembly["physical_kernel"]
         runtime = dict(compute_ctl="7"*64, neonvmd="8"*64, dsga_resource_guard="9"*64)
-        assembly.update(kind="normal-guest-assembly", protocol_version=1, postgres_major=17, architecture="amd64",
+        assembly.update(kind="normal-guest-assembly", protocol_version=1, postgres_major=pg, architecture="linux/amd64",
                         build_mode="normal-split-v3", image=release["guest"], physical_kernel_profile=physical["profile_id"],
                         kernel_sha256="a"*64, system_manifest_sha256="c"*64, disk_sha256="d"*64,
                         compute_source="6"*40, guest_autoscaling_source="7"*40, packaging_source="8"*40,
                         postgres_source="9"*40, runtime_elf_sha256=runtime)
-        source = dict(postgres_major=17, physical_kernel=physical, kernel_image=release["kernel"], kernel_sha256="a"*64,
+        source = dict(postgres_major=pg, physical_kernel=physical, kernel_image=release["kernel"], kernel_sha256="a"*64,
                       base_sources={"locked": "e"*40}, neon_source="6"*40, guest_autoscaling_source="7"*40,
                       builder_sha256="e"*64, runtime_elf_sha256=runtime, postgres_elf_sha256="f"*64)
-        root = dict(kind="normal-guest-root-readback", protocol_version=1, architecture="amd64", postgres_major=17,
+        root = dict(kind="normal-guest-root-readback", protocol_version=1, architecture="linux/amd64", postgres_major=pg,
                     physical_kernel=physical, runtime_elf_sha256=deepcopy(runtime), postgres_elf_sha256="f"*64,
                     system_manifest_sha256="c"*64, native_birth_manifest_sha256="3"*64)
         assets = {"disk.qcow2": [{"material": {"sha256": "d"*64}}], "vmlinuz": [{"material": {"sha256": "a"*64}}]}
-        oci = dict(architecture="amd64", image_digest="sha256:"+"4"*64, assets=assets)
+        oci = dict(architecture="linux/amd64", image_digest="sha256:"+"4"*64, assets=assets,
+                   root_disk_init=dict(protocol_version=1, commands=["sh", "mv", "chown", "sysctl"],
+                                       outer_userspace_executed=True))
         readback = dict(kind="normal-guest-oci-readback", protocol_version=1, builder_sha256="e"*64, root=root, oci=oci)
         system = dict(kernel=physical)
+        return release, assembly, source, readback, system
+
+    def test_guest_platform_must_be_an_exact_match(self):
+        for pg in (17, 18):
+            evidence = self.evidence(pg)
+            _, assembly, _, readback, _ = evidence
+            verify_build(*evidence)
+            for part in (assembly, readback["root"], readback["oci"]):
+                for invalid in ("amd64", "linux/arm64", "other/amd64", ""):
+                    with self.subTest(pg=pg, invalid=invalid), self.assertRaises(ValueError):
+                        part["architecture"] = invalid
+                        verify_build(*evidence)
+                part["architecture"] = "linux/amd64"
+            for part in (assembly, readback["root"], readback["oci"]):
+                part["architecture"] = "amd64"
+            with self.assertRaises(ValueError):
+                verify_build(*evidence)
+
+    def test_native_init_requires_execution_and_all_commands(self):
+        for invalid in (None, {"outer_userspace_executed": False}, {"outer_userspace_executed": 1},
+                        {"commands": ["sh", "mv", "chown"]}, {"protocol_version": 2}):
+            evidence = self.evidence()
+            oci = evidence[3]["oci"]
+            if invalid is None:
+                del oci["root_disk_init"]
+            else:
+                oci["root_disk_init"].update(invalid)
+            with self.subTest(patch=invalid), self.assertRaises(ValueError):
+                verify_build(*evidence)
+
+    def test_actual_disk_and_runtime_must_match_assembly(self):
+        release, assembly, source, readback, system = self.evidence()
+        root, oci = readback["root"], readback["oci"]
+        assets = oci["assets"]
         verify_build(release, assembly, source, readback, system)
         for original, key in ((root["runtime_elf_sha256"], "compute_ctl"), (root, "native_birth_manifest_sha256"),
                               (assets["disk.qcow2"][0]["material"], "sha256"), (root, "postgres_elf_sha256"),

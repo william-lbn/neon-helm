@@ -15,6 +15,10 @@ REQUEST = "neon-shared-compact-compute-pilot/v1"
 CONTRACT = "neon-compact-compute-pilot/v1"
 VERSION = "neon-compact-compute-material/v1"
 
+# The packer and both independent readers identify an OS/architecture pair.
+# Only the VM catalog uses the bare CPU architecture.
+GUEST_PLATFORM = "linux/amd64"
+
 
 def keys(obj, names):
     require(type(obj) is dict and set(obj) == set(names.split()), "Unexpected Compact fields")
@@ -93,10 +97,14 @@ def verify_build(release, assembly, inputs, readback, system):
             and (assembly["compute_source"], assembly["guest_autoscaling_source"]) ==
                 (inputs["neon_source"], inputs["guest_autoscaling_source"]), "Missing source or ELF provenance")
     root, oci = readback["root"], readback["oci"]
+    init = oci.get("root_disk_init")
+    require(type(init) is dict and positive(init["protocol_version"]) == 1
+            and init["commands"] == ["sh", "mv", "chown", "sysctl"]
+            and init["outer_userspace_executed"] is True, "Missing native Guest init verification")
     require(readback["kind"] == "normal-guest-oci-readback" and positive(readback["protocol_version"]) == 1
             and pinned(inputs["builder_sha256"]) and readback["builder_sha256"] == inputs["builder_sha256"]
             and root["kind"] == "normal-guest-root-readback" and positive(root["protocol_version"]) == 1
-            and root["architecture"] == oci["architecture"] == assembly["architecture"] == "amd64"
+            and root["architecture"] == oci["architecture"] == assembly["architecture"] == GUEST_PLATFORM
             and root["physical_kernel"] == physical and positive(root["postgres_major"]) == pg
             and root["runtime_elf_sha256"] == inputs["runtime_elf_sha256"] == runtime
             and root["postgres_elf_sha256"] == inputs["postgres_elf_sha256"] and pinned(root["postgres_elf_sha256"])

@@ -202,4 +202,96 @@ class HostActivationConfirmation(unittest.TestCase):
   apply=source.split(' def helmApply(',1)[1].split('  def apply():',1)[1].split('  self.phase(phase,apply)',1)[0]
   self.assertLess(apply.index("if id=='control':self.currentPhysicalHosts()"),apply.index('subprocess.run('))
 
+class HostCPUActivation(unittest.TestCase):
+ def snapshot(self):
+  args=HostActivationConfirmation().fixture()
+  rows,policy,_,nodes,_,_=args
+  del policy['systemHugePools'],policy['profile']['host_memory_accounting_version']
+  for name,node in nodes.items():
+   rows[name]=m.host_bootstrap_row(node,rows[name]['binding'],policy['profile'],policy['systemBytes'])
+   annotations=node['metadata']['annotations']
+   key='internal.autoscaling.neon.tech/dsga-host-ledger-v1'
+   model=m.host_document(annotations[key])
+   model.update(protocol_version=11,profile=policy['profile'])
+   del model['system_huge_pools']
+   annotations[key]=m.json.dumps(model)
+  return args
+
+ def test_cpu_activation_preserves_approved_capacity_and_origin(self):
+  args=self.snapshot()
+  saved=m.physical_snapshot(*args)
+  self.assertEqual(saved,m.physical_snapshot(*args,prior=saved))
+  node=next(iter(args[3].values()))
+  node['status']['allocatable']['cpu']='7'
+  with self.assertRaises(RuntimeError):m.physical_snapshot(*args,prior=saved)
+
+ def test_cpu_activation_rejects_other_ledger_contracts(self):
+  args=self.snapshot()
+  verified=m.physical_snapshot(*args)
+  rows=list(args[0].values())
+  for update in (dict(protocol_version=10),dict(protocol_version=12),dict(protocol_version=11.0),
+                 dict(system_huge_pools=[]),dict(outside_bytes='1'),dict(binding={}),
+                 dict(profile=dict(args[1]['profile'],system_cpu_millicores='1'))):
+   bad=copy.deepcopy(verified)
+   next(iter(bad.values())).update(update)
+   with self.assertRaises(RuntimeError):m.verify_activation_hosts(rows,bad,args[1])
+  with self.assertRaises(RuntimeError):m.verify_activation_hosts(rows,{},args[1])
+  with self.assertRaises(RuntimeError):m.verify_activation_hosts(rows+rows,verified,args[1])
+
+ def test_cpu_activation_requires_the_original_live_lease(self):
+  args=self.snapshot()
+  saved=m.physical_snapshot(*args)
+  lease=next(iter(args[4].values()))
+  lease['spec']['leaseDurationSeconds']=5
+  with self.assertRaises(RuntimeError):m.physical_snapshot(*args,prior=saved)
+  args[4].clear()
+  with self.assertRaises(RuntimeError):m.physical_snapshot(*args,prior=saved)
+
+ def test_cpu_profile_does_not_coerce_document_types(self):
+  node,binding,profile,system,_=PhysicalHostBootstrap().fixture()
+  del profile['host_memory_accounting_version']
+  for update in (dict(cpu_accounting_version=True),dict(system_cpu_millicores=250),
+                 dict(cpu_accounting_version=1.0),dict(system_cpu_millicores='00')):
+   with self.assertRaises(ValueError):m.host_bootstrap_row(node,binding,dict(profile,**update),system)
+
+ def envelope(self,overhead):
+  def pod(cpu,mib):
+   size=(mib<<20)+overhead
+   return dict(cpu_request_milli=cpu,cpu_limit_milli=cpu,memory_request_bytes=size,memory_limit_bytes=size)
+  bounds=dict(min_cpu_milli=500,max_cpu_milli=4000,min_memory_mib=1024,max_memory_mib=8192)
+  vm=dict(protocol_version=5,runner_pod_resources=pod(4000,8192))
+  row=dict(bounds=bounds,creation=dict(vm=vm),compute_sizing=dict(runner_floor=pod(500,1024)))
+  return dict(releases=[row]),dict(profile=dict(cpu_accounting_version=1,vm_overhead_bytes=str(overhead)))
+
+ def test_catalog_uses_host_policy_for_both_endpoints(self):
+  for overhead in (517<<20,4111<<20):
+   catalog,policy=self.envelope(overhead)
+   original=copy.deepcopy(catalog)
+   m.verify_catalog_budget(catalog,policy)
+   self.assertEqual(original,catalog)
+   for endpoint in ('top','floor'):
+    row=catalog['releases'][0]
+    pod=row['creation']['vm']['runner_pod_resources'] if endpoint=='top' else row['compute_sizing']['runner_floor']
+    pod['memory_request_bytes']-=1
+    pod['memory_limit_bytes']-=1
+    with self.assertRaises(RuntimeError):m.verify_catalog_budget(catalog,policy)
+    catalog=copy.deepcopy(original)
+
+ def test_catalog_does_not_bypass_cpu_or_round_reserves(self):
+  catalog,policy=self.envelope(400<<20)
+  row=catalog['releases'][0]
+  vm=row['creation']['vm']
+  vm['protocol_version']=6
+  del row['compute_sizing']
+  m.verify_catalog_budget(catalog,policy)
+  del policy['profile']['cpu_accounting_version']
+  with self.assertRaises(RuntimeError):m.verify_catalog_budget(catalog,policy)
+  policy['profile']['cpu_accounting_version']=1
+  top=vm['runner_pod_resources']
+  for update in (dict(cpu_request_milli=3999),dict(memory_request_bytes=True),
+                 dict(memory_limit_bytes=top['memory_request_bytes']+1),
+                 dict(memory_request_bytes=2**63,memory_limit_bytes=2**63)):
+   vm['runner_pod_resources']=dict(top,**update)
+   with self.assertRaises(RuntimeError):m.verify_catalog_budget(catalog,policy)
+
 if __name__=='__main__':unittest.main()

@@ -1046,15 +1046,117 @@ def _init_web_publication(web, recipe, record, docs, pins):
     _web_manifest(web, build['images']['web'], harbor['images']['web'], manifest, pins)
 
 
+# A changed console cannot inherit the parent's publication. Bind a separate
+# immutable publication to both the Git COPY inputs and this release's API.
+_WEB_BUILD_RECORDS = ('web/build.json', 'web/harbor.json', 'web/manifest.json',
+                      'web/config.json', 'web/ci.json', 'web/assets.json')
+
+
+def _console_ci(ci, commit):
+    query, run = ci['query'], ci['run']
+    jobs = [j for j in ci['jobs'] if j['name'] == 'TypeScript console']
+    require(query == {'repo_full_name': 'william-lbn/control-plane', 'event': 'push', 'commit_sha': commit}
+            and type(run['id']) is int and run['id'] > 0 and len(jobs) == 1 and jobs[0]['run_id'] == run['id']
+            and all(x['status'] == 'completed' and x['conclusion'] == 'success' for x in (run, jobs[0])),
+            'Missing or ambiguous Console CI for this commit')
+    steps = jobs[0]['steps']
+    previous = 0
+    for name in ('Run npm ci --no-audit --fund=false', 'Run npm run format:check', 'Run npm test', 'Run npm run build'):
+        hits = [s for s in steps if s['name'] == name]
+        require(len(hits) == 1 and hits[0]['status'] == 'completed' and hits[0]['conclusion'] == 'success'
+                and type(hits[0]['number']) is int and hits[0]['number'] > previous,
+                'Console CI must install, format-check, test and build in order')
+        previous = hits[0]['number']
+
+
+def _console_release(web, docs, pins):
+    """Use the same checks before writing the recipe and when reopening the final archive."""
+    from standard_release_profile import pinned, digest as immutable
+    build, harbor, manifest, config, ci, assets = (docs[k] for k in _WEB_BUILD_RECORDS)
+    src = web['webSource']
+    _console_ci(ci, src)
+    require(pinned(src, 40) and pinned(web['webTree'], 40) and pinned(web['webSourceTree'], 40)
+            and all(pinned(pins[k]) for k in _WEB_BUILD_RECORDS)
+            and harbor['status'] == 'PUBLISHED_VERIFIED' and harbor['cluster_deployed'] is False
+            and harbor['source'] == build['commit'] == src and harbor['buildSHA256'] == pins['web/build.json']
+            and build['status'] == 'BUILT_VERIFIED' and build['ciSHA256'] == pins['web/ci.json']
+            and all(build[k] == web[k] for k in ('webTree', 'webSourceTree', 'webInputSHA256',
+                                                   'webInputCount', 'webRecipeSHA256', 'serviceLock')),
+            'Console source, context or release evidence differs')
+    require('index.html' in assets and any(k.startswith('assets/') and k.endswith('.js') for k in assets)
+            and all(k.isprintable() and '\\' not in k and all(p and not p.startswith('.') for p in k.split('/'))
+                    and pinned(v) for k, v in assets.items())
+            and build['assetsSHA256'] == pins['web/assets.json'] == harbor['assetsSHA256']
+            and build['entrySHA256'] == assets['index.html'], 'Console static files differ')
+    spec = config['config']
+    labels = spec['Labels']
+    descriptors = [manifest['config'], *manifest['layers']]
+    require(manifest['schemaVersion'] == 2 and manifest['mediaType'] == 'application/vnd.oci.image.manifest.v1+json'
+            and len(manifest['layers']) >= 2
+            and all(immutable(r['digest']) and type(r['size']) is int and r['size'] > 0 for r in descriptors)
+            and manifest['config']['digest'] == 'sha256:' + pins['web/config.json']
+            and config['os'] == 'linux' and config['architecture'] == 'amd64'
+            and config['rootfs']['type'] == 'layers'
+            and len(config['rootfs']['diff_ids']) == len(manifest['layers'])
+            and all(immutable(h) for h in config['rootfs']['diff_ids'])
+            and spec['User'] == '101:101' and spec['Entrypoint'] == ['nginx', '-g', 'daemon off;']
+            and not spec.get('Cmd') and '8080/tcp' in spec['ExposedPorts']
+            and labels['org.opencontainers.image.revision'] == src
+            and labels['org.opencontainers.image.base.digest'] == build['baseDigest']
+            and immutable(build['baseDigest']) and labels['io.neon.console.assets'] == pins['web/assets.json']
+            and labels['io.neon.console.inputs'] == web['webInputSHA256'], 'Console image configuration differs')
+    _web_manifest(web, build['web'], harbor['web'], manifest, pins)
+
+
+def _new_console(args, base, evidence, release, values, original, commit, tree, expected):
+    from standard_release_profile import pinned
+    require(pinned(expected), 'Pin the independent Web publication receipt')
+    # A new image still has to start from an intact predecessor. Reopen that
+    # evidence before any changes to the profile or workload references.
+    parent = _previous_web(base, args.control, original, commit, release, values,
+                          web_control=getattr(args, 'web_control', None), parent_only=True)
+    prior = _retained_web_evidence(args.root, release, parent)
+    docs = {k: evidence.read(k, args.foundations / k, expected if k == 'web/harbor.json' else None)
+            for k in _WEB_BUILD_RECORDS}
+    registry = docs['web/harbor.json']['web']['reference'].split('/', 1)[0]
+    api, _ = document(args.api / 'harbor/result.json', evidence.sums['api/harbor.json'])
+    require(registry == api['images']['api']['reference'].split('/', 1)[0], 'Web and API registry differ')
+    image = published_reference(docs['web/harbor.json']['web']['reference'], registry, 'dsga403-control-web')
+    require(image != parent['webImage'], 'Do not rebind a retained image to a different commit')
+    raw = base.git(args.control, 'ls-tree', '-rz', '--full-tree', commit, '--', 'web', *_WEB_RETAIN, _WEB_IGNORE)
+    ident = {'source': {'workloadCommits': {'web': commit}}, 'workloadImages': {'web': image}}
+    result = _retained_web_bytes(raw, raw, ident, {'web': {'image': {'reference': image}}})
+    require(result['serviceLock'] == parent['serviceLock'], 'A Web publication cannot replace the service lock')
+    root = base.text(args.control, 'rev-parse', commit + ':web')
+    result.update(webTree=root, candidateWebTree=root, webSourceTree=tree)
+    result['publication'] = dict(prefix='docs/standard/evidence/site-control-' + commit[:12] + '/',
+                                 sha256={k: evidence.sums[k] for k in _WEB_BUILD_RECORDS})
+    result['previousPublication'] = prior
+    _console_release(result, docs, evidence.sums)
+    builders = json.loads(base.git(args.control, 'show', commit + ':containers/builders.lock.json'))
+    require(builders['images']['web'].endswith('@' + docs['web/build.json']['baseDigest']),
+            'Web runtime does not match the source lock')
+    release['source']['workloadCommits']['web'] = commit
+    values['web']['image']['reference'] = release['workloadImages']['web'] = image
+    return result
+
+
 def _retained_web_evidence(root, release, web):
     # 旧站点可由多代控制面继承。按已签收的镜像摘要选择唯一一组，不能跨目录拼接。
     sums = release['evidenceSHA256']
     tail = 'web/manifest.json'
     paths = [path[:-len(tail)] for path, checksum in sums.items()
-             if re.fullmatch(r'docs/standard/evidence/(?:control|init)-[0-9a-f]{12}/web/manifest\.json', path)
+             if re.fullmatch(r'docs/standard/evidence/(?:control|init|site-control)-[0-9a-f]{12}/web/manifest\.json', path)
              and web['webImage'].endswith('@sha256:' + checksum)]
     require(len(paths) == 1, 'Missing or ambiguous retained Web publication')
     prefix = paths[0]
+    if prefix.startswith('docs/standard/evidence/site-control-'):
+        require(prefix == 'docs/standard/evidence/site-control-' + web['webSource'][:12] + '/'
+                and all(prefix + k in sums for k in _WEB_BUILD_RECORDS), 'Missing Console evidence or wrong producer')
+        pins = {k: sums[prefix + k] for k in _WEB_BUILD_RECORDS}
+        docs = {k: document(root / (prefix + k), v)[0] for k, v in pins.items()}
+        _console_release(web, docs, pins)
+        return dict(prefix=prefix, sha256=pins)
     if prefix.startswith('docs/standard/evidence/init-'):
         require(all(prefix + k in sums for k in _INIT_WEB_RECORDS), 'Missing init Web evidence')
         pins = {k: sums[prefix + k] for k in _INIT_WEB_RECORDS}
@@ -1076,7 +1178,7 @@ def _retained_web_evidence(root, release, web):
     return dict(prefix=prefix, sha256=pins)
 
 
-def retained_web(base, control, old_cp, commit, release, values, *, web_control=None):
+def _previous_web(base, control, old_cp, commit, release, values, *, web_control=None, parent_only=False):
     """按真实的 Web 构建提交核对父包输入，随后只允许控制面中的测试变化。"""
     require(all(type(oid) is str and re.fullmatch('[0-9a-f]{40}', oid) and int(oid, 16)
                 for oid in (old_cp, commit)) and base.text(control, 'rev-parse', 'HEAD') == commit,
@@ -1085,6 +1187,8 @@ def retained_web(base, control, old_cp, commit, release, values, *, web_control=
     def listing(rev):
         return base.git(control, 'ls-tree', '-rz', '--full-tree', rev, '--', 'web', *_WEB_RETAIN, _WEB_IGNORE)
 
+    if parent_only:
+        commit = old_cp
     result = _retained_web_bytes(listing(old_cp), listing(commit), release, values)
     original, current = [base.text(control, 'rev-parse', rev + ':web') for rev in (old_cp, commit)]
     require(all(re.fullmatch('[0-9a-f]{40}', oid) and int(oid, 16) for oid in (original, current))
@@ -1102,6 +1206,10 @@ def retained_web(base, control, old_cp, commit, release, values, *, web_control=
     tree = base.text(repo, 'rev-parse', source + '^{tree}')
     require(re.fullmatch('[0-9a-f]{40}', tree) and int(tree, 16), 'Missing Web producer root')
     return dict(result, webSourceTree=tree, webTree=original, candidateWebTree=current)
+
+
+def retained_web(base, control, old_cp, commit, release, values, *, web_control=None):
+    return _previous_web(base, control, old_cp, commit, release, values, web_control=web_control)
 
 
 # 控制面 SDK、宿主退役 SDK 和 Web 有各自的来源。任何一项的验收都不能代替另一项。
@@ -1255,9 +1363,13 @@ def control_inputs(args, base, evidence, lock, values, original, commit, tree):
     from standard_release_profile import pinned
     control = args.control
     release = lock['dualFlavorRelease']
-    retained = retained_web(base, control, original, commit, release, values,
-                            web_control=getattr(args, 'web_control', None))
-    retained['publication'] = _retained_web_evidence(args.root, release, retained)
+    approval = getattr(args, 'web_publication_sha256', None)
+    if approval is None:
+        retained = retained_web(base, control, original, commit, release, values,
+                                web_control=getattr(args, 'web_control', None))
+        retained['publication'] = _retained_web_evidence(args.root, release, retained)
+    else:
+        retained = _new_console(args, base, evidence, release, values, original, commit, tree, approval)
     parent_image = release['workloadImages']['apiWorker']
     require(parent_image == values['api']['image']['reference'], 'Original API value differs')
     _api_recipe(base.git(control, 'show', commit + ':Dockerfile.api'),
@@ -1302,7 +1414,7 @@ def control_inputs(args, base, evidence, lock, values, original, commit, tree):
     return result
 
 
-def verify_control_inputs(root, descriptor, expected):
+def verify_control_inputs(root, descriptor, expected, web_approval=None):
     lock, _ = document(root / 'standard-source-lock.json')
     release = lock['dualFlavorRelease']
     source, inputs = release['source'], descriptor['controlInputs']
@@ -1320,6 +1432,13 @@ def verify_control_inputs(root, descriptor, expected):
             and web['publication'] == _retained_web_evidence(root, release, web), 'Reopened Control source linkage differs')
     pins = descriptor['evidenceSHA256']
     prefix = 'docs/standard/evidence/site-control-' + commit[:12] + '/'
+    if web_approval is not None:
+        require(web['webSource'] == commit and web['webSourceTree'] == inputs['controlTree']
+                and web['publication']['prefix'] == prefix and web['publication']['sha256']['web/harbor.json'] == web_approval
+                and all(web['publication']['sha256'][k] == pins[k] for k in _WEB_BUILD_RECORDS),
+                'Reopened Console publication differs from approval')
+    else:
+        require('previousPublication' not in web, 'Unexpected Console replacement')
     docs = {}
     for key in API_RECORDS + (() if expected is None else (SDK_PROOF,)):
         require(release['evidenceSHA256'][prefix + key] == pins[key], 'API evidence inventory differs')
@@ -1446,7 +1565,7 @@ def pack(args):
     source_lock = encode(lock)
     lock_path.write_bytes(source_lock)
     verify_migration_seal(root, prepared_recipe, descriptor)
-    verify_control_inputs(root, descriptor, args.control_sdk_sha256)
+    verify_control_inputs(root, descriptor, args.control_sdk_sha256, getattr(args, "web_publication_sha256", None))
     if args.compute_sizing_sha256 is not None:
         from standard_compute_sizing import fresh_catalog, canonical_sha
         projected = fresh_catalog(root / 'profiles/standard-site', 'runtime-catalog-template.json', {}, None)
@@ -1485,7 +1604,7 @@ def pack(args):
     if compact_approval is not None:
         verify_package(reopened, compact_approval, compact_binding)
     verify_migration_seal(reopened, prepared_recipe, descriptor)
-    verify_control_inputs(reopened, descriptor, args.control_sdk_sha256)
+    verify_control_inputs(reopened, descriptor, args.control_sdk_sha256, getattr(args, "web_publication_sha256", None))
     if args.compute_sizing_sha256 is not None:
         from standard_compute_sizing import fresh_catalog, canonical_sha
         projected = fresh_catalog(reopened / 'profiles/standard-site', 'runtime-catalog-template.json', {}, None)
@@ -1523,6 +1642,7 @@ if __name__ == '__main__':
     cli.add_argument('--control-sdk-sha256', help='Approved receipt for the final API and Worker image')
     cli.add_argument('--compute-sizing-sha256', help='Independent approval of the reviewed ordinary compute matrix')
     cli.add_argument('--compact-compute-sha256', help='SHA-256 of the reviewed private first-birth manifest')
+    cli.add_argument('--web-publication-sha256', help='Approved SHA-256 of foundations/web/harbor.json for a new Console')
     cli.add_argument('--web-control', type=Path, help='Repository containing the original Web build commit')
     cli.add_argument('--pilot', type=Path)
     cli.add_argument('--autoscaling', type=Path)

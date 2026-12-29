@@ -1765,6 +1765,85 @@ class RetainedWeb(unittest.TestCase):
             self.assertRaises(ValueError, self.checked, self.before)
 
 
+class ConsoleReplacement(unittest.TestCase):
+    """Pure checks of the publication contract. No orders, site traffic or service processes."""
+
+    def setUp(self):
+        self.tool = load('package-qualified-site-successor')
+        command = ('ci --no-audit --fund=false', 'run format:check', 'test', 'run build')
+        steps = [dict(name='Run npm ' + cmd, number=i, status='completed', conclusion='success')
+                 for i, cmd in enumerate(command, 1)]
+        commit, tree, root = '1'*40, '2'*40, '3'*40
+        ci = dict(query=dict(repo_full_name='william-lbn/control-plane', commit_sha=commit, event='push'),
+                  run=dict(id=101, status='completed', conclusion='success'),
+                  jobs=[dict(name='TypeScript console', run_id=101, status='completed', conclusion='success', steps=steps)])
+        assets = {'index.html': '1'*64, 'assets/app.js': '2'*64}
+        base = 'sha256:' + '3'*64
+        self.web = dict(webSource=commit, webSourceTree=root, webTree=tree, webInputSHA256='4'*64,
+                        webRecipeSHA256='5'*64, webInputCount=2, serviceLock='6'*40)
+        labels = {'org.opencontainers.image.revision': commit, 'io.neon.console.inputs': self.web['webInputSHA256'],
+                  'io.neon.console.assets': '7'*64, 'org.opencontainers.image.base.digest': base}
+        config = dict(os='linux', architecture='amd64', rootfs=dict(type='layers', diff_ids=['sha256:'+k*64 for k in 'ab']),
+                      config={'User': '101:101', 'Entrypoint': ['nginx', '-g', 'daemon off;'],
+                              'ExposedPorts': {'8080/tcp': {}}, 'Labels': labels})
+        manifest = dict(schemaVersion=2, mediaType='application/vnd.oci.image.manifest.v1+json',
+                        config=dict(digest='sha256:'+'8'*64, size=200),
+                        layers=[dict(digest='sha256:'+k*64, size=120) for k in 'cd'])
+        self.pins = {k: v*64 for k, v in zip(self.tool._WEB_BUILD_RECORDS, 'abcdef')}
+        self.pins.update({'web/assets.json': '7'*64, 'web/config.json': '8'*64})
+        ref = 'registry.invalid/neon/dsga403-control-web@sha256:' + self.pins['web/manifest.json']
+        build = dict(self.web, commit=commit, status='BUILT_VERIFIED', ciSHA256=self.pins['web/ci.json'],
+                     assetsSHA256='7'*64, entrySHA256=assets['index.html'], baseDigest=base,
+                     web=dict(config_id=manifest['config']['digest']))
+        harbor = dict(status='PUBLISHED_VERIFIED', cluster_deployed=False, source=commit,
+                      buildSHA256=self.pins['web/build.json'], assetsSHA256='7'*64,
+                      web=dict(source_commit=commit, reference=ref, digest=ref.split('@')[1],
+                               config=manifest['config']['digest'], staging_and_harbor_identical=True, blobs_verified=3))
+        self.web['webImage'] = ref
+        self.docs = dict(zip(self.tool._WEB_BUILD_RECORDS, (build, harbor, manifest, config, ci, assets)))
+
+    def check(self):
+        self.tool._console_release(self.web, self.docs, self.pins)
+
+    def test_consistent_console_publication(self):
+        self.check()
+
+    def test_ci_rejects_other_commits_and_incomplete_runs(self):
+        ci = self.docs['web/ci.json']
+        step = ci['jobs'][0]['steps'][2]
+        for row, key, bad in [(ci['query'], 'commit_sha', 'a'*40), (ci['run'], 'status', 'in_progress'),
+                              (ci['jobs'][0], 'run_id', 102), (ci, 'jobs', ci['jobs']*2),
+                              (step, 'number', 7), (step, 'conclusion', 'skipped')]:
+            with self.subTest(key=key):
+                old, row[key] = row[key], bad
+                self.assertRaises(ValueError, self.check)
+                row[key] = old
+
+    def test_source_and_assets_cannot_be_relabelled(self):
+        b = self.docs['web/build.json']
+        for key in ('commit', 'webTree', 'webSourceTree', 'webRecipeSHA256', 'webInputSHA256', 'serviceLock',
+                    'ciSHA256', 'baseDigest', 'assetsSHA256', 'entrySHA256'):
+            with self.subTest(key=key):
+                old, b[key] = b[key], 'e'*40
+                self.assertRaises(ValueError, self.check)
+                b[key] = old
+        self.docs['web/assets.json']['../secret'] = '1'*64
+        self.assertRaises(ValueError, self.check)
+
+    def test_independent_registry_and_config_checks(self):
+        h = self.docs['web/harbor.json']
+        c = self.docs['web/config.json']['config']
+        for row, key, bad in [(h, 'status', 'BUILT_VERIFIED'), (h, 'cluster_deployed', True),
+                              (h['web'], 'blobs_verified', 2), (h['web'], 'staging_and_harbor_identical', False),
+                              (c, 'User', '0'), (c, 'Entrypoint', ['/bin/sh']),
+                              (c['Labels'], 'io.neon.console.assets', 'e'*64),
+                              (c['Labels'], 'org.opencontainers.image.revision', 'e'*40)]:
+            with self.subTest(key=key):
+                old, row[key] = row[key], bad
+                self.assertRaises(ValueError, self.check)
+                row[key] = old
+
+
 class WebPublicationEvidence(unittest.TestCase):
     """只验收同一控制面发布批次的 Web 原件。"""
 

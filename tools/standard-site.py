@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """全新站点的有界初始化。Helm管理工作负载，原Controller/Owner管理运行身份与预算。"""
 import argparse,base64,copy,decimal,fcntl,hashlib,json,os,pathlib,re,secrets,subprocess,time,urllib.parse,urllib.request
-import yaml
 from standard_pod_protection import active_host_namespaces, check_pod_protection, pod_protection_namespaces
 from standard_contract import OperationContract,atomic_json,private_state,lock_state,safe_path,verify_images,preflight_image_references,ready_control_policy
 from standard_contract import require_external_sql_host,verify_sql_publication,require_node_port_free,require_sql_node_port_free,sql_certificate_san,validate_sql_service
@@ -85,7 +84,7 @@ def host_require(ok,reason):
  if not ok:raise RuntimeError('Physical Host confirmation: '+reason)
 
 def host_snapshot_hash(raw,rows):
- # Bind both the exact initial ledger file and the approved v3 observations.
+ # Bind the initial ledger file and the approved CPU or physical observations.
  return digest(json.dumps([digest(raw),rows],sort_keys=True,allow_nan=False,separators=(',',':')).encode())
 
 def host_document(raw):
@@ -159,13 +158,15 @@ def physical_objects(value,kind,names):
 def physical_snapshot(by_name,policy,before,nodes,after,now,prior=None):
  # Only the scheduler validates allocations and decides admission. The installer
  # checks original identities and refuses stale observations at the activation gates.
- host_require(set(nodes)==set(by_name) and (prior is None or set(prior)==set(by_name)),'ledger membership')
+ leases={row['binding']['lease_name'] for row in by_name.values()}
+ host_require(len(leases)==len(by_name) and set(before)==set(after)==leases and
+  set(nodes)==set(by_name) and (prior is None or set(prior)==set(by_name)),'ledger membership')
  seen={}
  for name,row in by_name.items():
   b=row['binding'];key=b['lease_name'];node=nodes[name];meta=node['metadata']
   host_require(node.get('apiVersion')=='v1' and node.get('kind')=='Node' and not meta.get('deletionTimestamp')
    and meta.get('resourceVersion') and meta.get('uid')==b['node_uid'] and meta.get('name')==name,'original Node')
-  observed=host_bootstrap_row(node,b,policy['profile'],policy['systemBytes'],policy['systemHugePools'])
+  observed=host_bootstrap_row(node,b,policy['profile'],policy['systemBytes'],policy.get('systemHugePools'))
   host_require(host_exact(observed,row),'current capacity, profile or granted budget changed')
   ann=meta.get('annotations',{});raw=ann.get('internal.autoscaling.neon.tech/dsga-host-ledger-v1')
   host_require(isinstance(raw,str) and 0<len(raw.encode())<=192*1024
@@ -184,8 +185,62 @@ def physical_snapshot(by_name,policy,before,nodes,after,now,prior=None):
     and (old_epoch<epoch or saved['lease_floor']==actor)
     and (host_uint(saved['sequence'])<seq or host_exact(saved,model)),'ledger origin, sequence or fence regressed')
   seen[name]=model
- verify_physical_hosts(list(by_name.values()),seen)
+ verify_activation_hosts(list(by_name.values()),seen,policy)
  return seen
+
+def accounted_profile(profile):
+ # A partially declared contract must never fall back to memory-only accounting.
+ return any(k in profile for k in ('cpu_accounting_version','system_cpu_millicores','host_memory_accounting_version'))
+
+def verify_activation_hosts(rows,seen,policy):
+ profile=policy['profile']
+ host_require(host_exact(profile.get('cpu_accounting_version'),1),'explicit CPU accounting required')
+ host_uint(profile.get('system_cpu_millicores'))
+ for row in rows:
+  host_require(host_exact(row['profile'],profile) and host_exact(row['system_bytes'],policy['systemBytes']),
+               'activation policy changed')
+ if 'host_memory_accounting_version' in profile:
+  host_require(host_exact(profile['host_memory_accounting_version'],1) and 'systemHugePools' in policy and
+   all(host_exact(row['system_huge_pools'],policy['systemHugePools']) for row in rows),'physical policy changed')
+  verify_physical_hosts(rows,seen)
+  return
+ expected={row['binding']['node_name']:row for row in rows}
+ host_require('systemHugePools' not in policy and expected and len(expected)==len(rows)
+  and set(expected)==set(seen),'CPU Host membership or pool policy changed')
+ for name,row in expected.items():
+  model=seen[name]
+  host_require(host_exact(row['kubernetes_budget']['protocol_version'],2) and host_exact(model.get('protocol_version'),11)
+   and host_exact(model.get('binding'),row['binding']) and host_exact(model.get('profile'),profile)
+   and host_exact(model.get('outside_bytes'),row['system_bytes'])
+   and 'system_huge_pools' not in model and 'system_huge_pools' not in row,
+   'CPU Host identity, profile or reservations changed before activation')
+
+def verify_catalog_budget(catalog,policy):
+ # Check both endpoints of the released envelope, never infer overhead from a
+ # tenant choice. The scheduler still checks live capacity for each admission.
+ profile=policy['profile']
+ def covered(pod,cpu,mib):
+  request,limit=pod['memory_request_bytes'],pod['memory_limit_bytes']
+  cores,burst=pod['cpu_request_milli'],pod['cpu_limit_milli']
+  host_require(all(type(x) is int and 0<x<2**63 for x in (request,limit,cores,burst,cpu,mib))
+   and cpu<=cores<=burst and request==limit and (mib<<20)+overhead<=request,
+   'Runner budget cannot cover the released Guest and Host reserve')
+ for row in catalog['releases']:
+  vm=row['creation']['vm']
+  version=vm['protocol_version']
+  host_require(type(version) is int,'invalid VM protocol')
+  if version<5:continue
+  if version>=6 or 'compute_sizing' in row or 'compact_boot' in vm:
+   host_require(host_exact(profile.get('cpu_accounting_version'),1),'qualified compute requires CPU accounting')
+  overhead=host_uint(profile.get('vm_overhead_bytes'))
+  bounds=row['bounds']
+  top=vm['runner_pod_resources']
+  covered(top,bounds['max_cpu_milli'],bounds['max_memory_mib'])
+  if 'compute_sizing' in row:
+   floor=row['compute_sizing']['runner_floor']
+   covered(floor,bounds['min_cpu_milli'],bounds['min_memory_mib'])
+   host_require(all(floor[k]<=top[k] for k in ('cpu_request_milli','cpu_limit_milli','memory_request_bytes')),
+                'Runner floor exceeds the released ceiling')
 
 def verify_physical_hosts(rows,seen):
  # A v11 record proves CPU coverage only. Compare every v12 binding and
@@ -209,7 +264,8 @@ def host_bootstrap_row(node,binding,profile,system_bytes,system_pools=None):
  fields=('id','scheduler_name','vm_overhead_bytes','pod_overhead_bytes')
  if 'cpu_accounting_version' in profile or 'system_cpu_millicores' in profile:
   from standard_compute_candidate import node_millicores
-  if profile.get('cpu_accounting_version')!=1 or not re.fullmatch('[1-9][0-9]*',str(profile.get('system_cpu_millicores',''))):raise ValueError('Explicit Host CPU reserve required')
+  if (not host_exact(profile.get('cpu_accounting_version'),1) or type(profile.get('system_cpu_millicores')) is not str
+   or not re.fullmatch('[1-9][0-9]{0,19}',profile['system_cpu_millicores'])):raise ValueError('Explicit Host CPU reserve required')
   capacity=node_millicores(node['status']['capacity']['cpu']);allocatable=node_millicores(node['status']['allocatable']['cpu'])
   if not int(profile['system_cpu_millicores'])<allocatable<=capacity:raise ValueError('Original Node cannot cover explicit CPU reserve')
   fields=('cpu_accounting_version','system_cpu_millicores')+fields
@@ -365,6 +421,9 @@ def gateway_frozen_values(initial,frozen,ca_digest):
 
 class Site:
  def __init__(self,args):
+  # Require the manifest decoder before touching installation state. Pure checks do not parse YAML.
+  from yaml import safe_load_all
+  self.manifests=safe_load_all
   os.umask(0o077);self.args=args;self.readonly=args.action=='inspect';self.file=safe_path(args.site);self.config=json.loads(self.file.read_text());self.base=self.file.parent;self.state=private_state(args.state,self.readonly)
   self.lock=lock_state(self.state,self.readonly)
   self.receipt=safe_path(self.state/'receipt.json');self.identity=digest(self.file.read_bytes())
@@ -481,7 +540,7 @@ class Site:
    elif isinstance(value,list):
     for item in value:collect(item)
    elif isinstance(value,str) and '@sha256:' in value:refs.add(value)
-  collect(self.values);catalog=json.loads((self.base/self.config['catalogTemplate']).read_text())
+  collect(self.values);catalog=host_document((self.base/self.config['catalogTemplate']).read_bytes())
   validate_realtime_site(self,catalog)
   collect(catalog);refs,deferred=preflight_image_references(self.config,self.values,catalog);self.report['nonSiteValueReferencesDeferredToRender']=deferred;self.checkImages(refs)
   # 核验声明的入口和镜像后再核对已安装 CRD，仍须在任何新建资源前完成。
@@ -534,7 +593,7 @@ class Site:
   def jwt(scope):
    enc=lambda b:base64.urlsafe_b64encode(b).rstrip(b'=');message=enc(b'{"alg":"EdDSA","typ":"JWT"}')+b'.'+enc(json.dumps({'scope':scope},separators=(',',':')).encode());path=self.state/'pki/jwt-input.private';path.write_bytes(message);signature=self.command('openssl','pkeyutl','-sign','-rawin','-inkey',str(sign),'-in',str(path));return (message+b'.'+enc(signature)).decode()
   self.secret(mgmt['authSecret'],{'public_key':public,'pageserver_token':jwt('pageserverapi'),'safekeeper_token':jwt('safekeeperdata'),'peer_token':jwt('admin')});self.secret(adapter['storageManagement']['profile']['credential_secret_name'],{'public_key':public,'ca.crt':ca,'observe_token':jwt('scrubber')});self.secret(mgmt['pageserverUpcallSecret'],{'token':jwt('generations_api'),'ca.crt':ca})
-  catalog=json.loads((self.base/self.config['catalogTemplate']).read_text());client=catalog['releases'][0]['creation']['storage']['credential_secret_name'];self.secret(client,{'public_key':public,'ca.crt':ca,'observe_token':jwt('scrubber'),'create_token':jwt('pageserverapi')})
+  catalog=host_document((self.base/self.config['catalogTemplate']).read_bytes());client=catalog['releases'][0]['creation']['storage']['credential_secret_name'];self.secret(client,{'public_key':public,'ca.crt':ca,'observe_token':jwt('scrubber'),'create_token':jwt('pageserverapi')})
   proxyKey,proxyRoot=self.rootCA('proxy-root');directory=self.state/'pki';key=directory/'proxy.key';csr=directory/'proxy.csr';cert=directory/'proxy.crt';host=control['api']['proxyHost'];ext=directory/'proxy-ext.cnf'
   sans=['DNS:'+host,'DNS:proxy','DNS:proxy.'+ns+'.svc']
   sql=self.config.get('sqlService',{})
@@ -576,7 +635,7 @@ class Site:
   if valuesFile.exists():
    if json.loads(valuesFile.read_text())!=self.values[id]:raise RuntimeError('Original Helm phase inputs changed; reconcile the frozen operation')
   else:self.private(str(valuesFile.relative_to(self.state)),self.values[id])
-  chart=(self.base/e['chart']).resolve();render=self.command(self.helm,'template',e['release'],str(chart),'-n',e['namespace'],'--kube-version',self.report['serverVersion'],'-f',str(valuesFile));docs=[d for d in yaml.safe_load_all(render) if isinstance(d,dict)];refs=set()
+  chart=(self.base/e['chart']).resolve();render=self.command(self.helm,'template',e['release'],str(chart),'-n',e['namespace'],'--kube-version',self.report['serverVersion'],'-f',str(valuesFile));docs=[d for d in self.manifests(render) if isinstance(d,dict)];refs=set()
   def collect(v):
    if isinstance(v,dict):
     for k,x in v.items():
@@ -788,7 +847,7 @@ class Site:
   d['scheduler']['enabled']=True;self.private('host-activation-values.private.json',auto)
  def currentPhysicalHosts(self,first=False):
   policy=self.config['hostPolicy']
-  if policy['profile'].get('host_memory_accounting_version')!=1:return None
+  if not accounted_profile(policy['profile']):return None
   d=self.values['autoscaler']['dsga'];scheduler=d['scheduler'];ns=self.ns['workload']
   host_require(scheduler['enabled'] is True,'scheduler not activated')
   rows=physical_bindings(scheduler['nodes'],d['hostIdentities'],ns,self.report,self.values['runtime-access'])
@@ -797,7 +856,7 @@ class Site:
    raw=safe_path(self.state/'initial-host-ledgers.private.json').read_bytes()
    host_require(host_snapshot_hash(raw,scheduler['nodes'])==self.report.get('physicalHostSnapshotSHA256'),'original activation proof missing or changed')
    prior=host_document(raw)
-   verify_physical_hosts(list(rows.values()),prior)
+   verify_activation_hosts(list(rows.values()),prior,policy)
   leases=sorted(row['binding']['lease_name'] for row in rows.values())
   def observe():
    return physical_objects(self.kube('-n',ns,'get','leases.coordination.k8s.io',*leases),'Lease',leases)
@@ -814,12 +873,10 @@ class Site:
     if m['name'] in expected and m['uid']==expected[m['name']] and raw:seen[m['name']]=json.loads(raw)
    if len(seen)==len(expected):
     profile=self.config['hostPolicy']['profile']
-    if profile.get('host_memory_accounting_version')==1:
+    if accounted_profile(profile):
      seen=self.currentPhysicalHosts(first=True)
-    elif profile.get('cpu_accounting_version')==1 and any(model.get('protocol_version')!=11 or model.get('profile')!=profile for model in seen.values()):
-     raise RuntimeError('Original Host v11 and its explicit CPU reserve must be established before enabling the Catalog')
     self.private('initial-host-ledgers.private.json',seen)
-    if profile.get('host_memory_accounting_version')==1:
+    if accounted_profile(profile):
      raw=safe_path(self.state/'initial-host-ledgers.private.json').read_bytes()
      host_require(host_exact(host_document(raw),seen),'first observation readback')
      self.report['physicalHostSnapshotSHA256']=host_snapshot_hash(raw,self.values['autoscaler']['dsga']['scheduler']['nodes'])
@@ -829,7 +886,7 @@ class Site:
  def wireStorage(self):
   ns=self.ns['workload'];core=self.values['core'];mgmt=core['storageController']['management'];service=self.kube('-n',ns,'get','service',mgmt['serviceName']);adapter=self.values['adapter'];name=adapter['storageManagement']['profile']['credential_secret_name'];secret=self.kube('-n',ns,'get','secret',name);adapter['storageManagement']['profile'].update(service_uid=service['metadata']['uid'],credential_secret_uid=secret['metadata']['uid']);self.private('adapter-bound-values.private.json',adapter)
  def catalog(self):
-  catalog=json.loads((self.base/self.config['catalogTemplate']).read_text());ns=self.ns['workload'];nodes=self.values['runtime-access']['allowedNodes'];mgmt=self.values['core']['storageController']['management'];service=self.kube('-n',ns,'get','service',mgmt['serviceName'])
+  catalog=host_document((self.base/self.config['catalogTemplate']).read_bytes());ns=self.ns['workload'];nodes=self.values['runtime-access']['allowedNodes'];mgmt=self.values['core']['storageController']['management'];service=self.kube('-n',ns,'get','service',mgmt['serviceName'])
   for release in catalog['releases']:
    c=release['creation'];storage=c['storage'];storage.update(credential_namespace=ns,service_name=mgmt['serviceName'],service_uid=service['metadata']['uid']);secret=self.kube('-n',ns,'get','secret',storage['credential_secret_name']);storage['credential_secret_uid']=secret['metadata']['uid'];c['namespace']=ns;c['vm']['placement']['allowed_node_names']=nodes;supply=c['vm']['generic_guest']['supply'];supply.update(agent_namespace=self.ns['agent'],platform_namespace=self.ns['platform'],node_read_cluster_role=self.values['runtime-access']['nodeReadClusterRole'],host_leases=[{'namespace':ns,'name':name} for name in self.values['runtime-access']['hostLeaseNames']])
   refs=set()
@@ -839,6 +896,7 @@ class Site:
    elif isinstance(v,list):
     for x in v:collect(x)
    elif isinstance(v,str) and '@sha256:' in v:refs.add(v)
+  verify_catalog_budget(catalog,self.config['hostPolicy'])
   collect(catalog);self.checkImages(refs)
   self.currentPhysicalHosts()
   self.secret(self.values['control']['dsga']['runtimeCatalogSecret'],{'catalog.json':json.dumps(catalog,separators=(',',':'))});self.private('catalog-bound.private.json',catalog)
@@ -853,7 +911,7 @@ class Site:
   verify_sql_publication(sql,ns,self.domain,self.entries,proxy,service,deployment)
  def rollout(self,id):
   e=self.entries[id];manifest=self.command(self.helm,'get','manifest',e['release'],'-n',e['namespace'])
-  for doc in yaml.safe_load_all(manifest):
+  for doc in self.manifests(manifest):
    if isinstance(doc,dict) and doc.get('kind') in ('Deployment','DaemonSet','StatefulSet'):
     ns=doc['metadata'].get('namespace',e['namespace']);self.command('kubectl','-n',ns,'rollout','status',doc['kind'].lower()+'/'+doc['metadata']['name'],'--timeout=300s',timeout=320)
  def reconcileRelease(self,id,attempt):
@@ -870,6 +928,8 @@ class Site:
   if intent in self.report.get('releaseReconciliations',{}):raise RuntimeError('Original reconciliation exists; inspect it instead of replaying')
   self.report.setdefault('releaseReconciliations',{})[intent]={'status':'submitted','originalPhase':phase,'originalFailedRevision':revision['revision'],'frozenValuesSHA256':digest(frozen.read_bytes()),'unix':time.time()};self.save();self.values[id]=values;self.helmApply(id,id+'-reconcile-'+attempt);self.rollout(id);old.update(status='completed',resolvedBy=intent,originalNativeExit=json.loads(result.read_text())['exitCode']);self.report['releaseReconciliations'][intent]['status']='completed';self.save();print(json.dumps({'status':'reconciled','originalPhase':phase,'reconciliation':intent,'originalFailurePreserved':True}))
  def install(self):
+  # Also apply on resume, before any new cluster mutation.
+  verify_catalog_budget(host_document((self.base/self.config["catalogTemplate"]).read_bytes()),self.config["hostPolicy"])
   self.bindGatewayArtifact()
   gateway_progress(self.report['steps'])
   self.phase('fresh-preflight',self.preflight);self.phase('new-credentials-and-pki',self.credentials)

@@ -15,7 +15,7 @@ from tempfile import TemporaryDirectory
 
 from standard_b3_release import bind_wiring
 from standard_compute_acceptance import business_checksum, verify_receipts
-from standard_compute_compact import CONTRACT, image, keys, positive, project, released
+from standard_compute_compact import CONTRACT, image, keys, positive, project, released, required_runner_memory
 from standard_compute_profiles import MIB, POOL, ROLES, canonical_sha, identity, valid_runner_memory
 from standard_release_profile import PLACEHOLDER, document, encode, pinned, require, require_document
 
@@ -175,13 +175,23 @@ def fixed_cpu(row):
     keys(b, 'min_cpu_milli max_cpu_milli min_memory_mib max_memory_mib')
     n = positive(b['min_cpu_milli'])
     memory = positive(b['min_memory_mib'])
+    request, limit = positive(pod['memory_request_bytes']), positive(pod['memory_limit_bytes'])
+    if 'runner_envelope' in vm:
+        envelope = vm['runner_envelope']
+        require(type(envelope) is dict and envelope['architecture'] == vm['architecture']
+                and envelope['guest_image'] == row['creation']['image']
+                and envelope['runner_image'] == vm['runner_image'] and envelope['kernel_image'] == vm['kernel_image']
+                and positive(envelope['postgres_version']) == positive(row['creation']['postgres_version'])
+                and request == limit == required_runner_memory(envelope, n, memory*MIB),
+                'Runner evidence does not cover the selected CPU or Guest')
+    else:
+        require(valid_runner_memory(request, limit, memory*MIB), 'Legacy Runner budget is insufficient')
     require('compute_sizing' not in row and row['default_flavor'] is False
             and row['creation']['retained_catalog'] is True
             and positive(vm['protocol_version']) == 6 and positive(vm['runtime_contract_version']) == 1
             and n % QUANTUM == 0 and n == positive(b['max_cpu_milli']) == positive(boot['cpu_millicores'])
             and n == positive(pod['cpu_request_milli']) == positive(pod['cpu_limit_milli'])
-            and memory == positive(b['max_memory_mib']) and boot['memory_bytes'] == str(memory*MIB)
-            and valid_runner_memory(pod['memory_request_bytes'], pod['memory_limit_bytes'], memory*MIB),
+            and memory == positive(b['max_memory_mib']) and boot['memory_bytes'] == str(memory*MIB),
             'Qualification requires a fixed guest, exact quota and matching Runner')
     return n
 
@@ -203,6 +213,9 @@ def measured_rows(version, rows):
     out = {}
     for key, group in grouped.items():
         if version == MODE:
+            # Legacy profiles cannot carry or validate a measured reduction.
+            require('runner_envelope' not in group[0]['creation']['vm'],
+                    'Measured Runner needs the per-choice qualification contract')
             out[key] = deepcopy(group[0])
             continue
         by_cpu = {fixed_cpu(r): r for r in group}

@@ -9,11 +9,13 @@ import re
 from standard_business_flavor import validate_flavor
 from standard_cache_capacity import GRANULE, MAX_BYTES
 from standard_compute_profiles import MIB, identity, valid_runner_memory
+from standard_compute_sizing import QUANTUM
 from standard_release_profile import document, pinned, require
 
 REQUEST = "neon-shared-compact-compute-pilot/v1"
 CONTRACT = "neon-compact-compute-pilot/v1"
 VERSION = "neon-compact-compute-material/v1"
+MEASURED = "neon-compact-compute-material/v2"
 
 # The packer and both independent readers identify an OS/architecture pair.
 # Only the VM catalog uses the bare CPU architecture.
@@ -41,13 +43,102 @@ def image(ref):
     return ref.split("@", 1)
 
 
+def compact_cpu(value):
+    # Existing Compact boot protocol limit. This is a capability check,
+    # never the requested CPU or the set of publicly offered choices.
+    return positive(value) % QUANTUM == 0 and value <= 1000
+
+
+def runner_envelope(release, observations, directory):
+    """Reduce only a reviewed, digest-bound coverage set from the same release.
+
+    Init is a whole-Pod peak. Runtime excludes resident Guest RAM and therefore
+    needs a separately attributed upper bound. Never infer either from requests,
+    instantaneous RSS, or by subtracting configured RAM from a Pod counter.
+    """
+    require(pinned(release["runnerObservationsSHA256"]), "Missing observation approval")
+    keys(observations, "apiVersion assemblySHA256 sourceLockSHA256 architecture runner kernel guest "
+         "postgresVersion memoryMiB minCpuMilli maxCpuMilli hostOverheadBytes safetyMarginBytes runs")
+    require(observations["apiVersion"] == "neon-runner-observations/v1" and
+            observations["architecture"] == GUEST_PLATFORM.split("/")[1] and
+            all(observations[k] == release[k] for k in ("sourceLockSHA256", "assemblySHA256", "runner", "kernel", "guest")),
+            "Runner observations belong to a different release")
+    for name in ("runner", "kernel", "guest"):
+        image(observations[name])
+    shape = release["shape"]
+    low = positive(observations["minCpuMilli"])
+    high = positive(observations["maxCpuMilli"])
+    pg = positive(observations["postgresVersion"])
+    mib = positive(observations["memoryMiB"])
+    runs = observations["runs"]
+    require(low <= positive(shape["cpuMilli"]) <= high and compact_cpu(low) and compact_cpu(high)
+            and compact_cpu(shape["cpuMilli"]) and
+            mib == positive(shape["memoryMiB"]) and pg == positive(shape["postgresVersion"]) and
+            type(runs) is list and len(runs) == len(range(low, high + 1, QUANTUM)),
+            "Missing qualification for the selected size")
+    consumed, observed = set(), set()
+    init_peak = runtime_peak = 0
+    for run in runs:
+        keys(run, "cpuMilli bootSHA256 loadSHA256 vmUID podUID initPeakBytes runtimeOverheadBytes "
+                  "oomEvents complete")
+        cpu = positive(run["cpuMilli"])
+        require(cpu in range(low, high + 1, QUANTUM) and cpu not in observed and run["complete"] is True and
+                type(run["oomEvents"]) is int and run["oomEvents"] == 0, "Incomplete or repeated Runner measurement")
+        observed.add(cpu)
+        for key in ("bootSHA256", "loadSHA256", "vmUID", "podUID"):
+            value = run[key]
+            valid = pinned(value) if key.endswith("SHA256") else (
+                isinstance(value, str) and re.fullmatch("[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}", value)
+                and pinned(value.replace("-", ""), 32))
+            require(valid and value not in consumed, "Duplicate or missing Runner original")
+            consumed.add(value)
+        for phase, metric in (("boot", "initPeakBytes"), ("load", "runtimeOverheadBytes")):
+            # File names are derived only from digests. Read the independent
+            # observations, never accept a peak copied into the summary alone.
+            digest = run[phase + "SHA256"]
+            record, _ = document(directory / (digest + ".json"), digest)
+            keys(record, "apiVersion phase assemblySHA256 runner kernel guest postgresVersion "
+                         "cpuMilli memoryMiB vmUID podUID complete oomEvents " + metric)
+            require(record["apiVersion"] == "neon-runner-phase/v1" and record["phase"] == phase
+                    and record["complete"] is True and type(record["oomEvents"]) is int and record["oomEvents"] == 0
+                    and all(record[k] == observations[k] for k in ("assemblySHA256", "runner", "kernel", "guest"))
+                    and all(record[k] == run[k] for k in ("vmUID", "podUID"))
+                    and positive(record["cpuMilli"]) == cpu and positive(record["memoryMiB"]) == mib
+                    and positive(record["postgresVersion"]) == pg and positive(record[metric]) == positive(run[metric]),
+                    "Runner phase record differs from approved summary")
+        init_peak = max(init_peak, positive(run["initPeakBytes"]))
+        runtime_peak = max(runtime_peak, positive(run["runtimeOverheadBytes"]))
+    return dict(protocol_version=1, evidence_sha256=release["runnerObservationsSHA256"],
+                architecture=observations["architecture"], runner_image=release["runner"],
+                kernel_image=release["kernel"], guest_image=release["guest"], postgres_version=pg,
+                min_cpu_milli=low, max_cpu_milli=high, guest_bytes=mib*MIB, init_peak_bytes=init_peak,
+                runtime_overhead_bytes=runtime_peak, safety_margin_bytes=positive(observations["safetyMarginBytes"]),
+                host_overhead_bytes=positive(observations["hostOverheadBytes"]))
+
+
+def required_runner_memory(envelope, cpu, guest):
+    keys(envelope, "protocol_version evidence_sha256 architecture runner_image kernel_image guest_image "
+                   "postgres_version min_cpu_milli max_cpu_milli guest_bytes init_peak_bytes "
+                   "runtime_overhead_bytes safety_margin_bytes host_overhead_bytes")
+    require(positive(envelope["protocol_version"]) == 1 and pinned(envelope["evidence_sha256"])
+            and positive(envelope["guest_bytes"]) == positive(guest)
+            and compact_cpu(cpu) and compact_cpu(envelope["min_cpu_milli"]) and compact_cpu(envelope["max_cpu_milli"])
+            and positive(envelope["min_cpu_milli"]) <= cpu <= positive(envelope["max_cpu_milli"]),
+            "Unqualified Runner selection")
+    margin = positive(envelope["safety_margin_bytes"])
+    return positive(max(guest + positive(envelope["host_overhead_bytes"]),
+                        positive(envelope["init_peak_bytes"]) + margin,
+                        guest + positive(envelope["runtime_overhead_bytes"]) + margin))
+
+
 def released(path, pin, request):
     """Read only the named non-secret packer outputs beside the approved descriptor."""
     require(pinned(pin) and pin == request["compactReleaseSHA256"], "Missing independent Compact approval")
     release, _ = document(path, pin)
+    measured = release.get("apiVersion") == MEASURED
     keys(release, "apiVersion sourceLockSHA256 assemblySHA256 guest kernel runner qualifier "
-                  "guestManifestSHA256 kernelManifestSHA256 shape")
-    require(release["apiVersion"] == VERSION and pinned(release["sourceLockSHA256"])
+                  "guestManifestSHA256 kernelManifestSHA256 shape" + (" runnerObservationsSHA256" if measured else ""))
+    require(release["apiVersion"] in (VERSION, MEASURED) and pinned(release["sourceLockSHA256"])
             and release["sourceLockSHA256"] == request["sourceLockSHA256"], "Different site release")
     directory = path.parent
     require(pinned(release["assemblySHA256"]), "Missing assembly pin")
@@ -69,6 +160,11 @@ def released(path, pin, request):
         require(manifest.get("schemaVersion") == 2 and
                 (bool(manifest.get("layers")) or bool(manifest.get("manifests"))), "Invalid registry manifest")
     verify_build(release, assembly, inputs, readback, system)
+    require("runner_envelope" not in assembly, "Unexpected Runner evidence in assembly")
+    if measured:
+        observations, _ = document(directory / "runner-observations.json", release["runnerObservationsSHA256"])
+        # Do not modify the signed receipt or let the request set the memory budget.
+        assembly = dict(assembly, runner_envelope=runner_envelope(release, observations, directory))
     return release, assembly, pin
 
 
@@ -116,13 +212,15 @@ def verify_build(release, assembly, inputs, readback, system):
             "Compact OCI readback differs from the release")
 
 
-def geometry(spec, vm, physical):
+def geometry(spec, vm, physical, envelope=None):
     keys(spec, "id postgresVersion cpuMilli memoryMiB memorySlotBytes runnerMemoryBytes budget "
                "resourceLimits compactBoot postgresBirth split")
     cpu, mib, slot = (positive(spec[k]) for k in ("cpuMilli", "memoryMiB", "memorySlotBytes"))
     mem, pod = mib * MIB, positive(spec["runnerMemoryBytes"])
-    require(cpu % 250 == 0 and cpu <= 1000 and mib < 1 << 31 and slot % (8*MIB) == 0
-            and mem % slot == 0 and 1 <= mem // slot <= 512 and valid_runner_memory(pod, pod, mem),
+    require(compact_cpu(cpu) and mib < 1 << 31 and slot % (8*MIB) == 0
+            and mem % slot == 0 and 1 <= mem // slot <= 512 and
+            (valid_runner_memory(pod, pod, mem) if envelope is None else
+             pod == required_runner_memory(envelope, cpu, mem)),
             "Unsupported CPU, memory geometry or Runner budget")
     boot = spec["compactBoot"]
     version = positive(boot["protocol_version"])
@@ -189,7 +287,7 @@ def project(catalog, selection, material):
     supply = guest["supply"]
     require(c["native_bootstrap_version"] == 3 and c["retained_catalog"] is True and
             vm["protocol_version"] == 5 and vm["architecture"] == "amd64" and
-            not ({"compact_boot", "private_prewarm", "runtime_contract_version"} & vm.keys())
+            not ({"compact_boot", "private_prewarm", "runtime_contract_version", "runner_envelope"} & vm.keys())
             and guest["protocol_version"] == 2 and supply["protocol_version"] == supply["qualified_birth_version"] == 1
             and not ({"cache_allocation", "huge_pool_ceiling"} & supply.keys())
             and guest["policy_templates"]["protocol_version"] == 1 and vm["runner_image"] == release["runner"]
@@ -201,7 +299,17 @@ def project(catalog, selection, material):
             release["guest"][-64:], release["kernel"][-64:])
     require(all(pinned(x) for x in pins) and len(set(pins)) == len(pins), "Invalid or reused Compact digest")
     physical = assembly["physical_kernel"]
-    cpu, mib, slot, pod = geometry(spec, vm, physical)
+    envelope = assembly.get("runner_envelope")
+    require(("runner_envelope" in assembly) == (envelope is not None) ==
+            (release.get("apiVersion") == MEASURED) == ("runnerObservationsSHA256" in release),
+            "Missing or unexpected measured Runner envelope")
+    if envelope is not None:
+        require(envelope["evidence_sha256"] == release["runnerObservationsSHA256"]
+                and envelope["architecture"] == vm["architecture"] and positive(envelope["postgres_version"]) == pg
+                and all(envelope[k+"_image"] == release[k] for k in ("guest", "runner", "kernel")),
+                "Runner evidence mismatch")
+        vm["runner_envelope"] = deepcopy(envelope)
+    cpu, mib, slot, pod = geometry(spec, vm, physical, envelope)
     limits, budget = deepcopy(spec["resourceLimits"]), deepcopy(spec["budget"])
     assets = guest["policy_templates"]["templates"]
     policy = {entry["asset"]: entry["policy"] for entry in assets}

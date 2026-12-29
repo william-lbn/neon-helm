@@ -179,3 +179,122 @@ class CompactRelease(unittest.TestCase):
             with self.assertRaises(ValueError, msg=key):
                 verify_build(release, assembly, source, readback, system)
             original[key] = saved
+
+
+class MeasuredRunnerBudgets(unittest.TestCase):
+    """Contract-only inputs. These synthetic bytes never qualify a release."""
+
+    def case(self, pg=17, cpu=500):
+        from hashlib import sha256
+        from tempfile import TemporaryDirectory
+        from standard_compute_compact import MEASURED, runner_envelope
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        directory = Path(tmp.name)
+        catalog, choice, (release, assembly, pin) = inputs(pg, cpu)
+        release.update(sourceLockSHA256="7"*64, apiVersion=MEASURED)
+        common = dict(assemblySHA256=release["assemblySHA256"], postgresVersion=pg,
+                      memoryMiB=1024, runner=release["runner"], kernel=release["kernel"], guest=release["guest"])
+        obs = dict(common, apiVersion="neon-runner-observations/v1", architecture="amd64",
+                   sourceLockSHA256=release["sourceLockSHA256"], minCpuMilli=500, maxCpuMilli=750,
+                   hostOverheadBytes=256*MIB, safetyMarginBytes=32*MIB, runs=[])
+        for i, n in enumerate((500, 750)):
+            identity = dict(vmUID="11111111-1111-4111-8111-%012d" % i, podUID="22222222-2222-4222-8222-%012d" % i,
+                            cpuMilli=n, complete=True, oomEvents=0)
+            run = dict(identity, initPeakBytes=(1240+i)*MIB, runtimeOverheadBytes=(242+i)*MIB)
+            for phase, metric in (("boot", "initPeakBytes"), ("load", "runtimeOverheadBytes")):
+                value = dict(common, **identity, apiVersion="neon-runner-phase/v1", phase=phase)
+                value[metric] = run[metric]
+                raw = json.dumps(value).encode()
+                digest = sha256(raw).hexdigest()
+                run[phase+"SHA256"] = digest
+                (directory/(digest+".json")).write_bytes(raw)
+            obs["runs"].append(run)
+        release["runnerObservationsSHA256"] = sha256(json.dumps(obs).encode()).hexdigest()
+        measured = runner_envelope(release, obs, directory)
+        assembly["runner_envelope"] = measured
+        release["shape"]["runnerMemoryBytes"] = (1024+243+32)*MIB
+        return catalog, choice, (release, assembly, pin), obs, directory
+
+    def test_measured_pod_binds_each_guest_and_covered_cpu(self):
+        from standard_compute_promotion import fixed_cpu
+        for major in (17, 18):
+            for cpu in (500, 750):
+                cat, choice, material, _, _ = self.case(major, cpu)
+                original = deepcopy(cat)
+                candidate, _ = project(cat, choice, material)
+                self.assertEqual(original, cat)
+                row, = (x for x in candidate["releases"] if x["creation"]["flavor_id"] == choice["id"])
+                self.assertEqual(fixed_cpu(row), cpu)
+                vm = row["creation"]["vm"]
+                self.assertEqual(vm["runner_pod_resources"]["memory_request_bytes"], 1299*MIB)
+                vm["runner_envelope"]["guest_image"] = vm["kernel_image"]
+                with self.assertRaises(ValueError):
+                    fixed_cpu(row)
+
+    def test_only_exact_memory_and_identical_evidence_are_accepted(self):
+        for key, value in (("memory", 1299*MIB-1), ("memory", 1299*MIB+1), ("evidence_sha256", "f"*64),
+                           ("guest_bytes", 512*MIB), ("safety_margin_bytes", 2**63-1),
+                           ("runtime_overhead_bytes", False), ("kernel_image", None), ("postgres_version", 18)):
+            cat, choice, material, _, _ = self.case()
+            release, assembly, _ = material
+            if key == "memory":
+                release["shape"]["runnerMemoryBytes"] = value
+            else:
+                assembly["runner_envelope"][key] = value
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                project(cat, choice, material)
+
+    def test_coverage_cannot_be_inferred_from_endpoints_or_copied(self):
+        from standard_compute_compact import runner_envelope
+        _, _, (release, _, _), good, directory = self.case()
+        for key, value in (("cpuMilli", 500), ("vmUID", good["runs"][0]["vmUID"]), ("complete", False),
+                           ("oomEvents", 1), ("initPeakBytes", 1), ("loadSHA256", good["runs"][0]["loadSHA256"])):
+            invalid = deepcopy(good)
+            invalid["runs"][1][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                runner_envelope(release, invalid, directory)
+        for invalid in (dict(good, maxCpuMilli=1000), dict(good, guest=release["kernel"])):
+            with self.assertRaises(ValueError):
+                runner_envelope(release, invalid, directory)
+        (directory/(good["runs"][1]["bootSHA256"]+".json")).write_bytes(b"{}")
+        with self.assertRaises(ValueError):
+            runner_envelope(release, good, directory)
+
+    def test_boot_steady_and_host_are_independent_floors(self):
+        from standard_compute_compact import required_runner_memory
+        _, _, (_, assembly, _), _, _ = self.case()
+        e = assembly["runner_envelope"]
+        for key, n, expected in (("host_overhead_bytes", 384, 1408), ("init_peak_bytes", 1456, 1488),
+                                 ("runtime_overhead_bytes", 288, 1344)):
+            self.assertEqual(required_runner_memory(dict(e, **{key: n*MIB}), 500, 1024*MIB), expected*MIB)
+        with self.assertRaises(ValueError):
+            required_runner_memory(e, 1000, 1024*MIB)
+
+    def test_legacy_projection_never_inherits_a_discount(self):
+        cat, choice, (release, assembly, pin), _, _ = self.case()
+        with self.assertRaises(ValueError):
+            project(cat, choice, (release, {k: v for k, v in assembly.items() if k != "runner_envelope"}, pin))
+        release.pop("runnerObservationsSHA256")
+        release.pop("apiVersion")
+        with self.assertRaises(ValueError):
+            project(cat, choice, (release, assembly, pin))
+        assembly.pop("runner_envelope")
+        with self.assertRaises(ValueError):
+            project(cat, choice, (release, assembly, pin))
+
+    def test_promotion_uses_only_the_approved_rows_and_budget(self):
+        from standard_compute_promotion import CHOICES, MODE, measured_rows
+        rows = [project(*self.case(cpu=n)[:3])[0]["releases"][-1] for n in (500, 750)]
+        offer, = measured_rows(CHOICES, rows).values()
+        self.assertEqual(offer["bounds"]["min_cpu_milli"], 500)
+        self.assertEqual(offer["bounds"]["max_cpu_milli"], 750)
+        self.assertEqual(offer["compute_sizing"]["runner_floor"]["memory_limit_bytes"], 1299*MIB)
+        one, = measured_rows(CHOICES, rows[:1]).values()
+        self.assertEqual(one["bounds"], rows[0]["bounds"])
+        self.assertNotIn("compute_sizing", one)
+        with self.assertRaises(ValueError):
+            measured_rows(MODE, rows[:1])
+        rows[1]["creation"]["vm"]["runner_envelope"]["evidence_sha256"] = "9"*64
+        with self.assertRaises(ValueError):
+            measured_rows(CHOICES, rows)

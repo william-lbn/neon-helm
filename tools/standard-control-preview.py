@@ -13,7 +13,10 @@ import yaml
 from standard_contract import atomic_json, lock_state, private_state, safe_path, verify_images
 from standard_branch_activation import branch_binding, checked_branch_changes, packaged_branch_images, relay_values
 from standard_console_activation import activation_values, certificate_binding, checked_changes, login_binding
-from standard_control_upgrade import candidate_values, foundation_bindings, installed_images, manifest_digest, require, role_deployment_name, site_images, validate_catalog
+from standard_control_upgrade import candidate_values, foundation_bindings, installed_images, manifest_digest, require, role_deployment_name, site_images, sizing_review
+from standard_control_upgrade import sizing_pool
+from standard_control_migrations import migration_review
+from standard_existing_bindings import check_site_wiring, confirm_held, retained_hosts, validate_catalog
 
 
 def run(args, *, cwd=None, timeout=45):
@@ -32,7 +35,7 @@ def digest(data):
 
 
 def preview(package, state, out, catalog_file=None, installed_package=None, foundations=None, console_state=None,
-            *, enable_pitr=False, branch_state=None, branch_target=None):
+            *, enable_pitr=False, branch_state=None, branch_target=None, sizing=None):
     os.umask(0o077)
     config_file = safe_path(state / 'config' / 'site.json')
     config = read(config_file)
@@ -43,6 +46,10 @@ def preview(package, state, out, catalog_file=None, installed_package=None, foun
     helm = str(package / 'bin' / 'helm')
     chart_package = safe_path(installed_package) if installed_package is not None else package
     kind = 'catalog-only' if installed_package is not None else 'control-release'
+    require(sizing is None or kind == 'catalog-only' or
+            (catalog_file is None and console_state is None and not enable_pitr and
+             branch_state is None and branch_target is None),
+            'Existing sizing may only accompany a separate control release with the original Catalog')
     require(console_state is None or (kind == 'control-release' and catalog_file is None),
             'Activate Console HTTPS using the original installed Catalog')
     require(not enable_pitr or (kind == 'control-release' and catalog_file is None and console_state is None),
@@ -114,7 +121,28 @@ def preview(package, state, out, catalog_file=None, installed_package=None, foun
                 name=role_deployment_name(previous,namespace,release,role)
                 return json.loads(run(kube+scope+['get','deployment',name,'-o','json']))
             foundation=foundation_bindings(safe_path(foundations),config,source,original,current_secret,foundation_helm,deploy)
-        validate_catalog(source, held_catalog, candidate, uid_for, foundation['held'] if foundation else None)
+        validate_catalog(source, held_catalog, candidate, uid_for, foundation['held'] if foundation else None,
+                         sizing=sizing, package=package, site=config, images=images, scope=kind, catalog_file=catalog_file)
+        if sizing is not None:
+            def authority():
+                secret = json.loads(run(kube + scope + ['get', 'secret', current_secret, '-o', 'json']))
+                confirm_held(install, receipt, config, original, current_secret, held_catalog, secret,
+                             lambda *args: run([helm, *args, *scope]))
+                return check_site_wiring(install, receipt, config, original, json.loads(candidate),
+                                         lambda *args: run([*kube, *args]))
+
+            def current_pool(prior=None):
+                if kind == 'catalog-only':
+                    dsga = {}
+                    verified = foundation_bindings(safe_path(foundations), config, source, original, current_secret,
+                                                   foundation_helm, deploy, sizing_hosts=dsga)
+                    require(verified == foundation, 'Sizing Foundation changed during preview')
+                else:
+                    dsga = retained_hosts(install, config, lambda *args: run([helm, *args]))
+                return sizing_pool(config, install, receipt, dsga, json.loads(candidate),
+                                   lambda *args: run([*kube, *args, '-o', 'json']), prior)
+            first_site = authority()
+            first_pool = current_pool()
         next_hash = digest(candidate)
         if next_hash != original['catalogSHA256']:
             next_secret = 'neon-c1-runtime-' + next_hash[:24]
@@ -164,6 +192,14 @@ def preview(package, state, out, catalog_file=None, installed_package=None, foun
                   'candidateValuesSHA256': digest(candidate_path.read_bytes()),
                   'candidateCatalog': {'name': next_secret, 'sha256': next_hash, 'changed': current_secret != next_secret},
                   'changes': diff, 'clusterChanged': False}
+        migrations = migration_review(package, source, state, original, diff)
+        if migrations is not None:
+            report['migrationReview'] = migrations
+        if sizing is not None:
+            report['sizingReview'] = sizing
+            report['sizingPool'] = current_pool(first_pool)
+            require(authority() == first_site, 'Site authority changed during sizing preview')
+            report['sizingSiteSHA256'] = first_site
         if console:
             report['consoleActivation'] = console
         if enable_pitr:
@@ -181,6 +217,8 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--catalog-file', type=Path, help='已绑定到原站点的候选 Catalog；此动作只预演引用')
     parser.add_argument('--catalog-only-installed-package',type=Path,help='以原已部署包 Chart 单独切换 API Catalog')
+    parser.add_argument('--sizing-source-lock-sha256', help='切换或保留普通页规格时使用经独立核准的目标发行来源锁摘要')
+    parser.add_argument('--compute-sizing-sha256', help='打包时的独立逐档资格批准摘要')
     parser.add_argument('--foundation-receipts',type=Path,help='两项独立基础 Helm 操作的已结清私有收据目录')
     parser.add_argument('--console-certificate-state', type=Path, help='既有 Web Service 专用证书已就绪的原操作目录')
     parser.add_argument('--enable-pitr', action='store_true', help='在单独维护事务中启用历史分支恢复，沿用原 Chart、镜像和 Catalog')
@@ -189,7 +227,8 @@ def main():
     args = parser.parse_args()
     result = preview(args.package, args.site_operation, args.out, args.catalog_file,
                      args.catalog_only_installed_package, args.foundation_receipts, args.console_certificate_state,
-                     enable_pitr=args.enable_pitr, branch_state=args.branch_state, branch_target=args.branch_target)
+                     enable_pitr=args.enable_pitr, branch_state=args.branch_state, branch_target=args.branch_target,
+                     sizing=sizing_review(args.sizing_source_lock_sha256, args.compute_sizing_sha256))
     print(json.dumps({'status': result['status'], 'originalRevision': result['original']['revision'],
                       'targetRevision': result['targetRevision'], 'objects': result['changes']['objects'],
                       'clusterChanged': False}))

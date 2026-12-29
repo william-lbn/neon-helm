@@ -62,7 +62,8 @@ def canonical(value):
     return (json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode()
 
 
-def foundation_bindings(root, site, release_lock, identity, held_name, helm_read, deployment, live_name=None):
+def foundation_bindings(root, site, release_lock, identity, held_name, helm_read, deployment, live_name=None,
+                        *, sizing_hosts=None):
     """Read the certified foundations from the original operation; verify current Helm and control bindings."""
     scopes = {'neonvm': {'controller': 'dsga403-controller', 'runner': 'neonvm-runner'},
               'autoscaler': {'agent': 'autoscaler-agent', 'scheduler': 'dsga403-scheduler'}}
@@ -88,8 +89,13 @@ def foundation_bindings(root, site, release_lock, identity, held_name, helm_read
                 'Foundation has not settled all package image pins')
         docs = objects(helm_read('get manifest', cfg), cfg['namespace'])
         native = sha256(canonical(sorted((list(k),v) for k,v in docs.items()))).hexdigest()
-        require(native == proof['targetManifestSHA256']
-                and json.loads(helm_read('get values',cfg,'-o','json')) == proof['values'], 'Foundation manifest or values changed')
+        values = json.loads(helm_read('get values', cfg, '-o', 'json'))
+        require(native == proof['targetManifestSHA256'] and values == proof['values'],
+                'Foundation manifest or values changed')
+        if sizing_hosts is not None and role == 'autoscaler':
+            require(canonical(values['dsga']) == canonical(proof['values']['dsga']),
+                    'Scheduler Host configuration differs from the verified Foundation')
+            sizing_hosts.update(values['dsga'])
         observed = proof['after']['catalog']
         require(observed == proof['before']['catalog'] and (held is None or held == observed),
                 'Foundation did not retain the same original catalog')
@@ -128,10 +134,123 @@ def role_deployment_name(manifest, ns, release, role):
     return names[0]
 
 
-def validate_catalog(lock, original_raw, candidate_raw, uid_for, transition=None):
+def sizing_review(source_sha, approval_sha):
+    """Both pins come from the external release review, never from site settings."""
+    from standard_release_profile import pinned
+    if source_sha is None and approval_sha is None:
+        return None
+    require(pinned(source_sha) and pinned(approval_sha), 'Both sizing release pins are required')
+    return {'sourceLockSHA256': source_sha, 'approvalSHA256': approval_sha}
+
+
+def _retained_sizing(template, effective, original):
+    """Localize the issuer's complete projection using only the original site wiring."""
+    from standard_b3_release import bind_wiring
+    from standard_compute_profiles import canonical_sha, identity
+    from standard_compute_promotion import check_base, image, reference_paths, relocate
+    from standard_release_profile import PLACEHOLDER
+
+    # This proves the existing rows against the *unsized* release, including
+    # their order, image digests and all non-site fields. No partial upgrades.
+    check_base(template, original)
+    result = copy.deepcopy(original)
+    changed = False
+    for i, (old, approved) in enumerate(zip(original['releases'], effective['releases'], strict=True)):
+        if canonical_sha(approved) == canonical_sha(template['releases'][i]):
+            continue
+        require(identity(old) == identity(approved) and identity(old)[1] == 'standard'
+                and old['default_flavor'] is approved['default_flavor'] is True
+                and 'compute_sizing' not in old and 'compute_sizing' in approved,
+                'Sizing can only activate the original ordinary releases')
+        prefix = image(old['creation']['image'])[0].rsplit('/', 1)[0] + '/'
+        row = bind_wiring(relocate(approved, PLACEHOLDER, prefix), old)
+        require([d[k] for d, k in reference_paths(row)] == [d[k] for d, k in reference_paths(old)],
+                'Sizing cannot replace a Guest, kernel, Runner or qualifier')
+        result['releases'][i] = row
+        changed = True
+    require(changed, 'No qualified sizing changes')
+    check_base(effective, result)
+    return result
+
+
+def project_sizing(package, original, review):
+    from standard_contract import safe_path
+    from standard_compute_sizing import TEMPLATE, activated
+    from standard_release_profile import document, encode, pinned
+
+    require(type(review) is dict and review == sizing_review(review.get('sourceLockSHA256'),
+                                                           review.get('approvalSHA256')),
+            'Invalid independent sizing review')
+    package = safe_path(package)
+    lock, raw = document(package / 'standard-source-lock.json', review['sourceLockSHA256'])
+    key, release = release_scope(lock)
+    descriptor = lock.get('controlRelease', {})
+    require(key == 'dualFlavorRelease' and raw == encode(lock) and
+            pinned(lock.get('helmCommit'), 40) and pinned(lock.get('controlPlaneCommit'), 40) and
+            descriptor.get('computeSizing', {}).get('approvalSHA256') == review['approvalSHA256'],
+            'Wrong release or missing sizing approval')
+    evidence = 'docs/standard/evidence/site-control-' + lock['controlPlaneCommit'][:12]
+    require(pinned(release.get('manifestSHA256'))
+            and document(package / evidence / 'release.json', release['manifestSHA256'])[1] == encode(descriptor),
+            'Sizing control release descriptor differs')
+    pin = release['profileSHA256'][TEMPLATE]
+    template, _ = document(package / TEMPLATE, pin)
+    # Use the same versioned matrix verifier as a fresh installation. A new
+    # protocol cannot gain support here before it is qualified by the issuer.
+    effective = activated(package, lock, template, pin)
+    return _retained_sizing(template, effective, original)
+
+
+def _check_sizing_budget(projected, candidate_raw, policy):
+    from importlib import import_module
+    from standard_release_profile import encode
+    require(candidate_raw == encode(projected), 'Catalog differs from the qualified sizing projection')
+    # Reuse the installer checks without running its CLI. A frozen Host policy
+    # cannot be inferred from a release's Pod requests or node availability.
+    installer = import_module('standard-site')
+    reserve = installer.host_uint(policy['profile'].get('system_cpu_millicores'))
+    require(reserve < 2**63, 'Invalid original Host CPU reserve')
+    installer.verify_catalog_budget(projected, policy)
+
+
+def _check_sizing(lock, original_raw, candidate_raw, transition, package, review, site, images):
+    from standard_release_profile import encode, require_document
+    require(transition and package and site and images, 'Sizing requires a separate Catalog-only operation')
+    original = json.loads(original_raw, object_pairs_hook=require_document)
+    require(transition['bytesSHA256'] == sha256(original_raw).hexdigest()
+            and transition['canonicalSHA256'] == sha256(canonical(original)).hexdigest()
+            and transition['count'] == len(original['releases']) == 4,
+            'Sizing requires the four original Foundation rows')
+    require(type(review) is dict and sha256(encode(lock)).hexdigest() == review.get('sourceLockSHA256')
+            and images == site_images(lock, site['registry'], site['toolsImage']),
+            'Sizing must use the reviewed, installed control images')
+    projected = project_sizing(package, original, review)
+    _check_sizing_budget(projected, candidate_raw, site['hostPolicy'])
+
+
+def validate_catalog(lock, original_raw, candidate_raw, uid_for, transition=None, *,
+                     sizing=None, package=None, site=None, images=None):
+    if sizing is not None:
+        _check_sizing(lock, original_raw, candidate_raw, transition, package, sizing, site, images)
+        # The projected rows preserve every site and image binding. Recheck
+        # the original four-row admission, including live storage UIDs, without
+        # granting any Guest or Foundation material transition in this step.
+        return _validate_release_catalog(lock, original_raw, original_raw, uid_for, None)
+    return _validate_release_catalog(lock, original_raw, candidate_raw, uid_for, transition)
+
+
+def _validate_release_catalog(lock, original_raw, candidate_raw, uid_for, transition):
     key, release = release_scope(lock)
     selected = json.loads(candidate_raw)
     require(selected.get('protocol_version') == 3, 'Expected runtime Catalog v3')
+    if original_raw != candidate_raw:
+        # A legacy C1 or Guest transition is not authority to install a sizing
+        # matrix. The qualified Compact append path still owns its own rows.
+        def matrices(catalog):
+            return [r for r in catalog['releases'] if 'compute_sizing' in r and
+                    (key == 'c1Release' or r['creation'].get('flavor_id') == 'standard')]
+        require(canonical(matrices(selected)) == canonical(matrices(json.loads(original_raw))),
+                'Ordinary sizing needs a separate reviewed projection')
     if key == 'c1Release':
         return
     has_extra = any(r['creation']['flavor_id'] not in ('standard','guest-hugetlb') for r in selected['releases'])
@@ -288,3 +407,95 @@ def control_changes(previous, candidate, namespace, release, old_chart, new_char
         require(updated == original, f'Unexpected change to {key[1]} {key[3]}')
     require(set(workloads) == set(images) == {'api', 'worker', 'web'}, 'Missing expected control workloads')
     return {'objects': len(old), 'workloads': workloads, 'chartLabelChanges': label_changes}
+
+
+def _check_pool_catalog(catalog, bindings, namespace):
+    """Each retained flavor must name the full activated pool, exactly once."""
+    from standard_compute_promotion import STANDARD, identity
+    rows = catalog['releases']
+    require(bindings and len(rows) == len(STANDARD) and {identity(r) for r in rows} == STANDARD,
+            'Expected the four retained releases and a bound scheduler pool')
+    leases = sorted(b['lease_name'] for b in bindings.values())
+    for row in rows:
+        creation = row['creation']
+        vm = creation['vm']
+        refs = vm['generic_guest']['supply']['host_leases']
+        names = vm['placement']['allowed_node_names']
+        require(creation['namespace'] == namespace and type(names) is list and sorted(names) == sorted(bindings)
+                and type(refs) is list and all(set(r) == {'namespace', 'name'} and r['namespace'] == namespace for r in refs)
+                and sorted(r['name'] for r in refs) == leases, 'Catalog does not cover the original scheduler pool')
+
+
+def require_pool_guards(pool, resources):
+    """A hand-picked subset cannot stand in for the complete set of protected UIDs."""
+    require(pool, 'Missing reviewed Host bindings')
+    for name, entry in pool.items():
+        b = entry['binding']
+        # The existing inventory uses the workload namespace as a lookup key
+        # for cluster-scoped Nodes. uid_for omits -n on the actual Node GET.
+        require(b['node_name'] == name and resources.get(('node', b['namespace'], name)) == b['node_uid']
+                and resources.get(('lease', b['namespace'], b['lease_name'])) == b['lease_uid'],
+                'Protect every original Node and Host Lease UID in the sizing review')
+
+
+def check_pool_progress(prior, latest):
+    """Accept renewal and forward accounting. Never accept a replaced or regressed ledger."""
+    from importlib import import_module
+    installer = import_module('standard-site')
+    require(prior and set(prior) == set(latest), 'Reviewed Host membership changed')
+    for name, old in prior.items():
+        entry = latest[name]
+        first, last = (installer.host_uint(x['sequence']) for x in (old, entry))
+        previous, current = (installer.host_uint(x['epoch']) for x in (old, entry))
+        require(old['binding'] == entry['binding'] and old['origin'] == entry['origin']
+                and first <= last and previous <= current
+                and (previous < current or old['holderSHA256'] == entry['holderSHA256'])
+                and (first < last or old == entry),
+                'Reviewed Host identity, sequence or ownership regressed')
+
+
+def _pool_progress(models, prior):
+    """Retain only immutable identities and fences, without tenant allocations."""
+    result = {}
+    for name, model in models.items():
+        actor = model['lease_floor']
+        entry = {'binding': model['binding'], 'origin': model['origin'], 'sequence': model['sequence'],
+                 'epoch': actor['epoch'], 'holderSHA256': sha256(canonical(actor['holder_id'])).hexdigest(),
+                 'ledgerSHA256': sha256(canonical(model)).hexdigest()}
+        result[name] = entry
+    if prior is not None:
+        check_pool_progress(prior, result)
+    return result
+
+
+def sizing_pool(config, install, receipt, dsga, catalog, read, prior=None):
+    """Check the original full domain. Only the scheduler decides live placement and capacity."""
+    from importlib import import_module
+    import time
+    from standard_contract import safe_path
+    installer = import_module('standard-site')
+    ns = config['namespaces']['workload']
+    policy = config['hostPolicy']
+    scheduler = dsga['scheduler']
+    require(dsga['enabled'] is True and scheduler['enabled'] is True and dsga['vmNamespace'] == ns,
+            'Original Host scheduler is unavailable')
+    access = installer.host_document(safe_path(install / 'hosts.private.json').read_bytes())['runtime-access']
+    rows = installer.physical_bindings(scheduler['nodes'], dsga['hostIdentities'], ns, receipt, access)
+    _check_pool_catalog(catalog, {name: row['binding'] for name, row in rows.items()}, ns)
+    installer.verify_catalog_budget(catalog, policy)
+    raw = safe_path(install / 'initial-host-ledgers.private.json').read_bytes()
+    require(installer.host_snapshot_hash(raw, scheduler['nodes']) == receipt.get('physicalHostSnapshotSHA256'),
+            'Original Host activation is missing or changed')
+    initial = installer.host_document(raw)
+    installer.verify_activation_hosts(list(rows.values()), initial, policy)
+    leases = sorted(row['binding']['lease_name'] for row in rows.values())
+
+    def observe():
+        data = read('-n', ns, 'get', 'leases.coordination.k8s.io', *leases)
+        return installer.physical_objects(installer.host_document(data), 'Lease', leases)
+
+    before = observe()
+    nodes = installer.physical_objects(installer.host_document(read('get', 'nodes', *sorted(rows))), 'Node', rows)
+    after = observe()
+    seen = installer.physical_snapshot(rows, policy, before, nodes, after, time.time(), initial)
+    return _pool_progress(seen, prior)

@@ -276,17 +276,91 @@ def scheduler_update(lock, autoscaler, provenance, image):
     return updated, values, images
 
 
+def _carrier_required(args):
+    return args.base_sha256 == SCHEDULER_BASE or getattr(args, 'scheduler_carrier', None) is not None
+
+
+def _carrier_inputs(args, base, target):
+    """Only the Scheduler takes inputs from the independently pinned carrier."""
+    path = getattr(args, 'scheduler_carrier', None)
+    if path is None:
+        return None
+    from standard_scheduler_parent import LIMIT, verify_direct_parent
+    from standard_release_profile import pinned
+    require(args.base_sha256 != SCHEDULER_BASE and pinned(args.base_sha256),
+            'Unexpected active parent or redundant carrier')
+
+    def archive(file):
+        size = file.stat().st_size
+        require(file.is_file() and not file.is_symlink() and 0 < size <= LIMIT,
+                'Expected a bounded, original Control archive')
+        with file.open('rb') as stream:
+            raw = stream.read(size + 1)
+        require(len(raw) == size, 'Control archive size changed')
+        return raw
+
+    # Derive the original source from the pinned carrier. Do not extract
+    # an alternate archive merely to learn which ancestor it claims.
+    producer = SCHEDULER_OLD_CONTROL
+    repo = (args.control, '--no-replace-objects')
+    active_commit = base.text(*repo, 'rev-parse', producer + '^1')
+    require(pinned(active_commit, 40) and base.text(*repo, 'merge-base', producer, target) == producer,
+            'Target source does not contain the carrier changes')
+    source_lock, link = verify_direct_parent(
+        archive(args.base), archive(path), scheduler_base=SCHEDULER_BASE, scheduler_lock=SCHEDULER_LOCK,
+        scheduler_sums=SCHEDULER_SUMS, active_commit=base.git(*repo, 'cat-file', 'commit', active_commit),
+        carrier_commit=base.git(*repo, 'cat-file', 'commit', producer),
+        active_sql_tree=base.text(*repo, 'rev-parse', active_commit + ':' + MIGRATIONS),
+        carrier_sql_tree=base.text(*repo, 'rev-parse', producer + ':' + MIGRATIONS))
+    require(link['activeArchiveSHA256'] == args.base_sha256 and link['activeCommit'] == active_commit
+            and link['carrierCommit'] == producer and link['controlChartTree']
+            == base.text(*repo, 'rev-parse', active_commit + ':' + CONTROL_CHART)
+            == base.text(*repo, 'rev-parse', producer + ':' + CONTROL_CHART),
+            'Installed parent and Scheduler ancestry do not match')
+    return source_lock, link
+
+
+def _check_active_parent(descriptor, binding, sealed=None):
+    """Keep the installed Control and the Scheduler carrier distinct in every output."""
+    if binding is None:
+        require('schedulerParentProof' not in descriptor, 'Unexpected alternate Scheduler ancestry')
+        return
+    carrier, prior = binding
+    parent = carrier['controlRelease']
+    protected = descriptor['schedulerPodProtectionRelease']['carrierRelease']
+    require(encode(descriptor.get('schedulerParentProof')) == encode(prior)
+            and prior['activeSourceLockSHA256'] == descriptor['parentSourceLockSHA256'] == parent['parentSourceLockSHA256']
+            and prior['activeArchiveSHA256'] == descriptor['parentArchiveSHA256'] == parent['parentArchiveSHA256']
+            and prior['activeAPIWorker'] == descriptor['controlInputs']['previousAPIImage']
+            and prior['activeAPIWorker'] != prior['carrierAPIWorker']
+            and prior['carrierArchiveSHA256'] == SCHEDULER_BASE == protected['parentArchiveSHA256']
+            and prior['carrierSourceLockSHA256'] == SCHEDULER_LOCK and prior['carrierInventorySHA256'] == SCHEDULER_SUMS
+            and prior['carrierCommit'] == SCHEDULER_OLD_CONTROL == carrier['controlPlaneCommit']
+            and descriptor['parentHelm'] == parent['parentHelm'] == protected['packagedHelmBase'],
+            'Release lost its installed Control or Scheduler identity')
+    if sealed is not None:
+        require(encode(sealed['controlRelease']) == encode(descriptor)
+                and descriptor['previousReleaseManifestSHA256'] == parent['previousReleaseManifestSHA256'],
+                'Sealed release lost its previous Control manifest')
+
+
 def install_scheduler_evidence(args, base, root, lock, autoscaler, provenance):
     """Preserve the source archive and stage only the reviewed proof under the new private output."""
-    require(digest(root / 'standard-source-lock.json') == SCHEDULER_LOCK
-            and digest(root / 'SHA256SUMS') == SCHEDULER_SUMS, 'Scheduler parent lock or inventory differs')
+    binding = getattr(args, 'verified_carrier', None)
+    source_lock = lock
+    expected_lock, expected_sums = SCHEDULER_LOCK, SCHEDULER_SUMS
+    if binding is not None:
+        source_lock, link = binding
+        expected_lock, expected_sums = link['activeSourceLockSHA256'], link['activeInventorySHA256']
+    require(digest(root / 'standard-source-lock.json') == expected_lock
+            and digest(root / 'SHA256SUMS') == expected_sums, 'Scheduler parent lock or inventory differs')
     source = SCHEDULER_SOURCE['helmCommit']
     require(base.text(HERE.parent, 'merge-base', 'HEAD', source) == source
             and base.text(HERE.parent, 'rev-parse', source + '^{tree}') == SCHEDULER_SOURCE['helmTree']
             and base.text(HERE.parent, 'show', '-s', '--format=%P', source) == SCHEDULER_SOURCE['helmParent'],
             'Scheduler protection sources absent from the maintained Helm history')
     receipt, raw = document(args.foundations / 'scheduler.harbor.json', SCHEDULER_SOURCE['imageProofSHA256'])
-    updated, values, images = scheduler_update(lock, autoscaler, provenance, receipt)
+    updated, values, images = scheduler_update(source_lock, autoscaler, provenance, receipt)
     target = root / SCHEDULER_SOURCE['imageProof']
     require(target.resolve() == root.resolve() / SCHEDULER_SOURCE['imageProof'] and not target.exists(),
             'Scheduler proof must be a new file in the package')
@@ -866,9 +940,8 @@ def foundation_profiles(args, helper, root, evidence, lock, control, values):
     gateway, _ = document(root / GATEWAY_VALUES, hashes.get(GATEWAY_VALUES))
     autoscaler, _ = document(root / AUTOSCALER_VALUES, hashes[AUTOSCALER_VALUES])
     provenance, _ = document(root / PROVENANCE, hashes[PROVENANCE])
-    if args.base_sha256 == SCHEDULER_BASE:
+    if _carrier_required(args):
         autoscaler, provenance = install_scheduler_evidence(args, helper.base, root, lock, autoscaler, provenance)
-    if args.base_sha256 == SCHEDULER_BASE:
         agent, upgraded, agent_lineage, agent_identity = bind_agent(args, helper.base, root, lock, evidence,
                                                                   autoscaler, provenance)
         agent_pin = upgraded['reference']
@@ -893,7 +966,7 @@ def foundation_profiles(args, helper, root, evidence, lock, control, values):
         assets['autoscaler-agent'] = provenance['images']['autoscaler-agent'] = upgraded
         release['currentOwnerAgentCommit'] = agent['source_commit']
         autoscaler['images']['agent'] = agent_pin
-    if args.base_sha256 == SCHEDULER_BASE:
+    if _carrier_required(args):
         args.scheduler_source = bind_current_scheduler(args, helper.base, lock, evidence, autoscaler, provenance,
                                                        agent['image'].split('/', 1)[0])
         require(args.scheduler_source == agent_identity, 'Agent and Scheduler commits differ')
@@ -908,7 +981,7 @@ def foundation_profiles(args, helper, root, evidence, lock, control, values):
     lock['qualifiedOwnerAgent'] = {'apiVersion': 'neon-standard-owner-agent-successor/v1', 'asset': upgraded,
                                   'reference': agent_pin, 'source': upgraded['sourceCommit'], 'sourceParent': upgraded['sourceParent'],
                                   'tree': upgraded['sourceTree'], 'harborSHA256': evidence.sums['foundations/agent-harbor.json']}
-    if args.base_sha256 == SCHEDULER_BASE:
+    if _carrier_required(args):
         lock['qualifiedOwnerAgent'].update(agent_lineage)
     return {VALUES: values, GATEWAY_VALUES: gateway, AUTOSCALER_VALUES: autoscaler, PROVENANCE: provenance}
 
@@ -1108,14 +1181,72 @@ def _console_release(web, docs, pins):
     _web_manifest(web, build['web'], harbor['web'], manifest, pins)
 
 
+def _independent_console(base, args, parent, values):
+    """A producer may have a different Web subtree. Trust only its own COPY inputs."""
+    from standard_release_profile import pinned
+    source = parent['dualFlavorRelease']['source']
+    old, producer = parent['controlPlaneCommit'], source['workloadCommits']['web']
+    require(pinned(old, 40) and pinned(producer, 40) and old == source['controlPlaneCommit'],
+            'Previous control or Console revision differs')
+    repo = getattr(args, 'web_control', None) or args.control
+    require(base.text(repo, 'rev-parse', producer + '^{commit}') == producer
+            and base.text(args.control, 'rev-parse', old + '^{tree}') == source['controlPlaneTree'],
+            'Missing previous source or parent tree')
+
+    def listing(repository, revision):
+        return base.git(repository, 'ls-tree', '-rz', '--full-tree', revision, '--', 'web', *_WEB_RETAIN, _WEB_IGNORE)
+
+    raw = listing(repo, producer)
+    produced, baseline = _web_listing(raw), _web_listing(listing(args.control, old))
+    require(all(produced[p] == baseline[p] for p in _WEB_RETAIN),
+            'Producer recipe, service lock or workflow changed')
+    identity = _retained_web_bytes(raw, raw, parent['dualFlavorRelease'], values)
+    builders = json.loads(base.git(repo, 'show', producer + ':containers/builders.lock.json'))
+    nginx = base.git(repo, 'show', producer + ':' + _WEB_NGINX)
+    identity.update(webTree=base.text(repo, 'rev-parse', producer + ':web'),
+                    webSourceTree=base.text(repo, 'rev-parse', producer + '^{tree}'),
+                    parentControlWebTree=base.text(args.control, 'rev-parse', old + ':web'),
+                    runtime=builders['images']['web'], nginxSHA256=sha256(nginx).hexdigest())
+    require(all(pinned(identity[k], 40) for k in ('webTree', 'webSourceTree', 'parentControlWebTree')),
+            'Missing producer or parent Web tree')
+    return identity
+
+
+def _previous_console(root, base, args, approved, read):
+    from standard_previous_console import open_previous
+    parent, _ = read('source-lock.json', None)
+    release = parent['dualFlavorRelease']
+    values, _ = read('values.json', release['profileSHA256'][VALUES])
+    web = _independent_console(base, args, parent, values)
+    # Never use the two-receipt format to bypass an existing full publication.
+    require(not any(name.endswith('/web/manifest.json') and web['webImage'].endswith('@sha256:' + checksum)
+                    for name, checksum in release['evidenceSHA256'].items()), 'Use the full existing publication')
+    return open_previous(root, parent, web, approved, read, _console_ci)
+
+
+def _seal_previous_console(args, base, evidence, approved):
+    def read(name, expected):
+        original = {'source-lock.json': args.root / 'standard-source-lock.json', 'values.json': args.root / VALUES}
+        key = 'previous-web/' + name
+        evidence.read(key, original.get(name, args.foundations / key), expected)
+        return document(evidence.directory / key, evidence.sums[key])
+
+    return _previous_console(args.root, base, args, approved, read)
+
+
 def _new_console(args, base, evidence, release, values, original, commit, tree, expected):
     from standard_release_profile import pinned
     require(pinned(expected), 'Pin the independent Web publication receipt')
     # A new image still has to start from an intact predecessor. Reopen that
     # evidence before any changes to the profile or workload references.
-    parent = _previous_web(base, args.control, original, commit, release, values,
-                          web_control=getattr(args, 'web_control', None), parent_only=True)
-    prior = _retained_web_evidence(args.root, release, parent)
+    approved = getattr(args, 'previous_web_harbor_sha256', None)
+    if approved is None:
+        parent = _previous_web(base, args.control, original, commit, release, values,
+                               web_control=getattr(args, 'web_control', None), parent_only=True)
+        prior = _retained_web_evidence(args.root, release, parent)
+    else:
+        prior = _seal_previous_console(args, base, evidence, approved)
+        parent = prior['source']
     docs = {k: evidence.read(k, args.foundations / k, expected if k == 'web/harbor.json' else None)
             for k in _WEB_BUILD_RECORDS}
     registry = docs['web/harbor.json']['web']['reference'].split('/', 1)[0]
@@ -1365,6 +1496,7 @@ def control_inputs(args, base, evidence, lock, values, original, commit, tree):
     release = lock['dualFlavorRelease']
     approval = getattr(args, 'web_publication_sha256', None)
     if approval is None:
+        require(getattr(args, 'previous_web_harbor_sha256', None) is None, 'A new Console approval is required')
         retained = retained_web(base, control, original, commit, release, values,
                                 web_control=getattr(args, 'web_control', None))
         retained['publication'] = _retained_web_evidence(args.root, release, retained)
@@ -1414,7 +1546,7 @@ def control_inputs(args, base, evidence, lock, values, original, commit, tree):
     return result
 
 
-def verify_control_inputs(root, descriptor, expected, web_approval=None):
+def verify_control_inputs(root, descriptor, expected, web_approval=None, *, base=None, args=None):
     lock, _ = document(root / 'standard-source-lock.json')
     release = lock['dualFlavorRelease']
     source, inputs = release['source'], descriptor['controlInputs']
@@ -1432,6 +1564,26 @@ def verify_control_inputs(root, descriptor, expected, web_approval=None):
             and web['publication'] == _retained_web_evidence(root, release, web), 'Reopened Control source linkage differs')
     pins = descriptor['evidenceSHA256']
     prefix = 'docs/standard/evidence/site-control-' + commit[:12] + '/'
+    approved = getattr(args, 'previous_web_harbor_sha256', None)
+    previous = {k for k in pins if k.startswith('previous-web/')}
+    if approved is not None:
+        require(web_approval is not None and base is not None and
+                previous == {'previous-web/' + k for k in ('source-lock.json', 'values.json', 'manifest.json',
+                                                            'config.json', 'ci.json')}
+                and descriptor['parentSourceLockSHA256'] == pins['previous-web/source-lock.json'],
+                'Incomplete predecessor or wrong parent')
+
+        def read(name, checksum):
+            key = 'previous-web/' + name
+            require(pins[key] == release['evidenceSHA256'][prefix + key]
+                    and (checksum is None or checksum == pins[key]), 'Reopened predecessor differs')
+            return document(root / (prefix + key), pins[key])
+
+        prior = _previous_console(root, base, args, approved, read)
+        require(prior == web['previousPublication'] and prior['source']['webImage'] != web['webImage']
+                and prior['source']['serviceLock'] == web['serviceLock'], 'Unexpected previous Console binding')
+    else:
+        require(not previous, 'Unexpected independent predecessor')
     if web_approval is not None:
         require(web['webSource'] == commit and web['webSourceTree'] == inputs['controlTree']
                 and web['publication']['prefix'] == prefix and web['publication']['sha256']['web/harbor.json'] == web_approval
@@ -1467,16 +1619,22 @@ def pack(args):
     helper = load_packaging()
     base = helper.base
     helm = HERE.parent
+    control = args.control
+    commit = base.text(control, 'rev-parse', 'HEAD')
+    args.verified_carrier = _carrier_inputs(args, base, commit)
     require(digest(args.base) == args.base_sha256, 'Base standard package SHA-256 differs')
     root = args.root = base.unpack(args.base, args.out)
     lock_path = root / 'standard-source-lock.json'
     lock, previous_lock = document(lock_path)
     release = lock['dualFlavorRelease']
     old_helm, old_cp = lock['helmCommit'], lock['controlPlaneCommit']
+    if args.verified_carrier is not None:
+        prior = args.verified_carrier[1]
+        require(old_cp == prior['activeCommit'] and sha256(previous_lock).hexdigest() == prior['activeSourceLockSHA256']
+                and digest(root / 'SHA256SUMS') == prior['activeInventorySHA256'],
+                'Unpacked Control, source lock or inventory differs from the installed release')
     head = base.text(helm, 'rev-parse', 'HEAD')
     b8 = args.site_commit
-    control = args.control
-    commit = base.text(control, 'rev-parse', 'HEAD')
     chart = base.text(control, 'rev-parse', 'HEAD:' + CONTROL_CHART)
     require(base.text(control, 'merge-base', old_cp, commit) == old_cp
             and base.text(helm, 'merge-base', old_helm, head) == old_helm
@@ -1525,9 +1683,12 @@ def pack(args):
                   'ownerAgent': lock['qualifiedOwnerAgent']}
     if not migrations:
         descriptor['unchangedMigrationsSHA256'] = evidence.sums[UNCHANGED_PROOF]
-    if args.base_sha256 == SCHEDULER_BASE:
+    if _carrier_required(args):
         descriptor['schedulerPodProtectionRelease'] = lock['schedulerPodProtectionRelease']
     descriptor['controlInputs'] = inputs
+    if args.verified_carrier is not None:
+        descriptor['schedulerParentProof'] = dict(args.verified_carrier[1])
+    _check_active_parent(descriptor, args.verified_carrier)
     if args.compute_sizing_sha256 is not None:
         from standard_compute_sizing import prepare
         descriptor['computeSizing'] = prepare(helm, root, base, evidence, args.foundations,
@@ -1565,14 +1726,16 @@ def pack(args):
     source_lock = encode(lock)
     lock_path.write_bytes(source_lock)
     verify_migration_seal(root, prepared_recipe, descriptor)
-    verify_control_inputs(root, descriptor, args.control_sdk_sha256, getattr(args, "web_publication_sha256", None))
+    verify_control_inputs(root, descriptor, args.control_sdk_sha256, getattr(args, "web_publication_sha256", None),
+                          base=base, args=args)
     if args.compute_sizing_sha256 is not None:
         from standard_compute_sizing import fresh_catalog, canonical_sha
         projected = fresh_catalog(root / 'profiles/standard-site', 'runtime-catalog-template.json', {}, None)
         require(canonical_sha(projected) == descriptor['computeSizing']['catalogSHA256'],
                 'Reopened compute sizing differs')
     verify_gateway_seal(root, descriptor)
-    if args.base_sha256 == SCHEDULER_BASE:
+    _check_active_parent(descriptor, args.verified_carrier, document(lock_path)[0])
+    if _carrier_required(args):
         verify_scheduler_seal(root, descriptor['schedulerPodProtectionRelease'], descriptor)
         verify_agent_seal(root, descriptor, args.agent_native_sha256, args.agent_build_sha256)
         require(scheduler_source(base, args.autoscaling) == args.scheduler_source, 'Scheduler source changed')
@@ -1604,14 +1767,16 @@ def pack(args):
     if compact_approval is not None:
         verify_package(reopened, compact_approval, compact_binding)
     verify_migration_seal(reopened, prepared_recipe, descriptor)
-    verify_control_inputs(reopened, descriptor, args.control_sdk_sha256, getattr(args, "web_publication_sha256", None))
+    verify_control_inputs(reopened, descriptor, args.control_sdk_sha256, getattr(args, "web_publication_sha256", None),
+                          base=base, args=args)
     if args.compute_sizing_sha256 is not None:
         from standard_compute_sizing import fresh_catalog, canonical_sha
         projected = fresh_catalog(reopened / 'profiles/standard-site', 'runtime-catalog-template.json', {}, None)
         require(canonical_sha(projected) == descriptor['computeSizing']['catalogSHA256'],
                 'Reopened compute sizing differs')
     verify_gateway_seal(reopened, descriptor)
-    if args.base_sha256 == SCHEDULER_BASE:
+    _check_active_parent(descriptor, args.verified_carrier, document(reopened / 'standard-source-lock.json')[0])
+    if _carrier_required(args):
         verify_scheduler_seal(reopened, descriptor['schedulerPodProtectionRelease'], descriptor)
         verify_agent_seal(reopened, descriptor, args.agent_native_sha256, args.agent_build_sha256)
         require(scheduler_source(base, args.autoscaling) == args.scheduler_source, 'Scheduler source changed')
@@ -1643,12 +1808,16 @@ if __name__ == '__main__':
     cli.add_argument('--compute-sizing-sha256', help='Independent approval of the reviewed ordinary compute matrix')
     cli.add_argument('--compact-compute-sha256', help='SHA-256 of the reviewed private first-birth manifest')
     cli.add_argument('--web-publication-sha256', help='Approved SHA-256 of foundations/web/harbor.json for a new Console')
+    cli.add_argument('--previous-web-harbor-sha256',
+                     help='Pin the previous paired publication for a complete Console replacement only')
     cli.add_argument('--web-control', type=Path, help='Repository containing the original Web build commit')
     cli.add_argument('--pilot', type=Path)
     cli.add_argument('--autoscaling', type=Path)
     cli.add_argument('--agent-native-sha256', help='Digest of independently verified r10 native evidence')
     cli.add_argument('--agent-build-sha256', help='Digest of independently verified Agent build evidence')
     cli.add_argument('--base-sha256', required=True)
+    cli.add_argument('--scheduler-carrier', type=Path,
+                     help='Pinned direct successor used only for Scheduler provenance. The active package stays --base.')
     cli.add_argument('--site-commit', required=True)
     # CI supplies the reviewed Helm release, never the observed rollout's name.
     cli.add_argument('--gateway-release', help='Independently approved site release override')

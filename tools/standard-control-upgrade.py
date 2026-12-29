@@ -17,10 +17,12 @@ import yaml
 from standard_contract import atomic_json, lock_state, private_state, safe_path, verify_images
 from standard_branch_activation import branch_binding, checked_branch_changes, packaged_branch_images, relay_values, verify_original_order
 from standard_control_carrier_recovery import check_resume, check_suspension, recovery_inputs, resume_query, suspension_query
+from standard_control_migrations import check_baseline, check_contract, migration_review
 from standard_console_activation import activation_values, certificate_binding, checked_changes, login_binding, verify_session
 from standard_control_upgrade import (
     candidate_values,
     catalog_ref,
+    check_pool_progress,
     container_for,
     foundation_bindings,
     installed_images,
@@ -28,9 +30,11 @@ from standard_control_upgrade import (
     objects,
     pitr_env,
     require,
+    require_pool_guards,
     site_images,
-    validate_catalog,
+    sizing_pool,
 )
+from standard_existing_bindings import check_site_wiring, confirm_held, retained_hosts, validate_catalog
 
 
 def digest(data):
@@ -441,6 +445,14 @@ class Site:
                      and bool(re.fullmatch(r'[a-f0-9]{64}',self.contract.get('branchOrderFixtureSHA256',''))))),
                 'Prepared branch activation requires a separate original Chart, Catalog and metadata transaction')
         require(self.scope in ('catalog-only', 'control-release'), 'Unknown preview scope')
+        if 'sizingReview' in p or 'sizingReview' in self.contract:
+            retained = (self.scope == 'control-release' and self.catalog['changed'] is False
+                        and self.catalog['sha256'] == o['catalogSHA256'] and p.get('foundations') is None
+                        and not self.console and not self.branch and not self.pitr)
+            require((self.scope == 'catalog-only' or retained) and 'carrierRecovery' not in self.contract
+                    and p.get('sizingPool') and re.fullmatch(r'[a-f0-9]{64}', p.get('sizingSiteSHA256', ''))
+                    and p.get('sizingReview') and p['sizingReview'] == self.contract.get('sizingReview'),
+                    'Separate sizing review must match the maintenance contract')
         if self.scope == 'catalog-only':
             installed = safe_path(self.contract['originalPackage'])
             require(
@@ -539,6 +551,8 @@ class Site:
             require(key not in expected and r['uid'], 'Duplicate or empty protected identity')
             names.add(key)
             expected[key] = r['uid']
+        if 'sizingReview' in self.preview:
+            require_pool_guards(self.preview['sizingPool'], expected)
         result = {}
         for key in sorted(names):
             uid = self.uid_for(*key)
@@ -648,7 +662,7 @@ class Site:
             result['effectiveControl'] = original
         return result
 
-    def foundations(self, old, live_name=None):
+    def foundations(self, old, live_name=None, *, sizing_hosts=None):
         if self.preview.get('scope') != 'catalog-only':
             return None
 
@@ -670,12 +684,51 @@ class Site:
             h,
             deployed,
             live_name,
+            sizing_hosts=sizing_hosts,
         )
         require(
             proof == self.preview['foundations'],
             'Original foundation receipts or held consumer identities changed',
         )
         return proof['held']
+
+    def confirm_sizing_site(self, raw):
+        def read_live(*args):
+            return run(['kubectl', '--request-timeout=10s', *args], env=self.env)
+
+        identity = check_site_wiring(self.install, self.install_receipt, self.config, self.original,
+                                     json.loads(raw), read_live)
+        require(identity == self.preview['sizingSiteSHA256'], 'Original sizing site changed since preview')
+
+    def confirm_sizing_pool(self, state, catalog_file):
+        if 'sizingReview' not in self.preview:
+            return
+        held = self.verify_original_catalog(state)
+        old = state['originalCatalog']
+        if self.scope == 'catalog-only':
+            raw = safe_path(catalog_file).read_bytes()
+            dsga = {}
+            self.foundations(old, sizing_hosts=dsga)
+        else:
+            require(catalog_file is None and old == self.catalog['name'], 'Retention cannot replace the Catalog')
+            raw = held
+            dsga = retained_hosts(self.install, self.config,
+                                  lambda *args: run([self.helm, *args], env=self.env))
+        confirm_held(self.install, self.install_receipt, self.config, self.original, old, held,
+                     self.get_catalog(old), self.helm_read)
+        require(digest(raw) == self.catalog['sha256'], 'Sizing Catalog changed before activation')
+        self.confirm_sizing_site(raw)
+
+        def read_pool(*args):
+            return run(['kubectl', '--request-timeout=10s', *args, '-o', 'json'], env=self.env)
+
+        prior = self.preview['sizingPool']
+        if state['stage'] != 'prepared':
+            check_pool_progress(prior, state.get('sizingPool', {}))
+            prior = state['sizingPool']
+        state['sizingPool'] = sizing_pool(self.config, self.install, self.install_receipt, dsga,
+                                          json.loads(raw), read_pool, prior)
+        self.window()
 
     def installed_client(self, m):
         require(m['mode'] == 'installed-postgres', 'Unknown installed PostgreSQL client mode')
@@ -874,7 +927,15 @@ COMMIT;
         if self.scope=='catalog-only' and any(r['creation']['flavor_id'] not in ('standard','guest-hugetlb') for r in json.loads(candidate)['releases']):
             wanted_images=site_images(self.source,self.config['registry'],self.config['toolsImage'])
             require(all(self.images[k]==wanted_images[k] for k in ('api','worker')), 'Qualified shapes require the verified CP image')
-        validate_catalog(self.source, held, candidate, self.uid_for, self.foundations(old))
+        validate_catalog(self.source, held, candidate, self.uid_for, self.foundations(old),
+                         sizing=p.get('sizingReview'), package=self.package, site=self.config, images=self.images,
+                         scope=self.scope, catalog_file=catalog_file)
+        if 'sizingReview' in p:
+            self.confirm_sizing_site(candidate)
+            if self.scope == 'control-release':
+                require(old == self.catalog['name'], 'Original Catalog reference changed')
+            confirm_held(self.install, self.install_receipt, self.config, o, old, held,
+                         self.get_catalog(old), self.helm_read)
         args = [
             self.helm,
             'upgrade',
@@ -914,6 +975,8 @@ COMMIT;
             enable_pitr=self.pitr,
         )
         require(changes == p['changes'], 'Reviewed workload changes differ')
+        review = migration_review(self.package, self.source, self.site, o, changes)
+        check_contract(review, p, self.contract)
         if self.preview.get('scope') == 'catalog-only':
             require(
                 installed_images(values) == self.images
@@ -981,7 +1044,7 @@ COMMIT;
         )
         if self.contract['forwardMigrations']:
             require(
-                isinstance(w.get('backupReference'), str) and w['backupReference'],
+                isinstance(w.get('backupReference'), str) and w['backupReference'].strip(),
                 'Reviewed forward metadata migrations require an identified recovery point',
             )
 
@@ -999,14 +1062,18 @@ COMMIT;
             manifest_digest(manifest, self.ns) == p['candidateManifestDigest'] and values == self.values,
             'Deployed manifest or complete Helm values differ',
         )
-        self.verify_original_catalog(state)
+        held = self.verify_original_catalog(state)
         if self.console:
             self.console_binding(values)
         if self.branch:
             self.branch_binding(values)
         self.foundations(state['originalCatalog'], live_name=self.catalog['name'])
         if self.catalog['changed']:
-            self.next_catalog(state, self.get_catalog(self.catalog['name']))
+            secret = self.get_catalog(self.catalog['name'])
+            self.next_catalog(state, secret)
+            held = base64.b64decode(secret['data']['catalog.json'], validate=True)
+        if 'sizingReview' in p:
+            self.confirm_sizing_site(held)
         require(
             self.guarded_uids(self.contract['protectedResources']) == state['guardedUIDs'],
             'Protected resource changed',
@@ -1130,6 +1197,7 @@ COMMIT;
             guarded = self.guarded_uids(self.contract['protectedResources'])
             old_workloads = self.workloads('previous', old)
             before = self.metadata_read()
+            check_baseline(self.preview.get('migrationReview'), packages, before)
             additions = self.contract['forwardMigrations']
             migration_check(before, sorted(set(before).union(additions)), additions)
             probes, suspended = self.recovery_baseline() if self.recovery else (self.business_read(), None)
@@ -1174,9 +1242,14 @@ COMMIT;
             self.persist(state, 'prepared')
         self.window()
         self.original_checks(catalog_file)
+        review = self.preview.get('migrationReview')
+        check_baseline(review, state['packages'], state['originalMigrations'])
         if self.catalog['changed']:
             if state['stage'] == 'prepared':
                 payload = self.catalog_payload(state, catalog_file)
+                self.confirm_sizing_pool(state, catalog_file)
+                if review is not None:
+                    check_baseline(review, state['packages'], self.metadata_read())
                 self.persist(state, 'catalog-submitted')
                 created = self.kube('create', '-f', '-', '-o', 'json', payload=payload)
                 uid = self.next_catalog(state, created)
@@ -1205,6 +1278,9 @@ COMMIT;
             and self.metadata_read() == state['originalMigrations'],
             'Original workload, storage or migration changed before Helm',
         )
+        if review is not None:
+            check_contract(migration_review(self.package, self.source, self.site, self.original,
+                                            self.preview['changes']), self.preview, self.contract)
         self.window()
         args = [
             self.helm,
@@ -1224,6 +1300,7 @@ COMMIT;
             '--description',
             'neon-control-upgrade ' + state['id'],
         ]
+        self.confirm_sizing_pool(state, catalog_file)
         self.persist(state, 'helm-submitted')
         with (self.op / 'helm.private.log').open('xb') as log:
             rc = subprocess.run(

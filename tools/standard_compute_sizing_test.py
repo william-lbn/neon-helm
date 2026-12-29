@@ -183,3 +183,207 @@ class ComputeSizing(unittest.TestCase):
         self.assertIn('compute_sizing', result['releases'][0])
         self.assertEqual(result['releases'][-1]['creation']['vm']['protocol_version'], 6)
         self.assertNotIn('compute_sizing', result['releases'][-1])
+
+
+class RetainedSizing(unittest.TestCase):
+    """Pure transformations of the maintained template. No installation or qualification receipts."""
+
+    def test_projection_preserves_wiring_and_every_unselected_row(self):
+        from standard_control_upgrade import _retained_sizing
+        base, matrix, source = sample()
+        projected, _ = project(base, matrix, **source)
+        original = deepcopy(base)
+        for row in original['releases']:
+            row['region'] = 'selected-region'
+            row['creation']['namespace'] = 'retained-namespace'
+        before = deepcopy(original)
+        result = _retained_sizing(base, projected, original)
+        self.assertEqual(result['releases'][0]['bounds'], matrix['profiles'][0]['bounds'])
+        self.assertEqual(result['releases'][0]['compute_sizing'], projected['releases'][0]['compute_sizing'])
+        self.assertEqual(result['releases'][0]['creation'], original['releases'][0]['creation'])
+        self.assertEqual(result['releases'][0]['region'], original['releases'][0]['region'])
+        self.assertEqual(result['releases'][1:], original['releases'][1:])
+        result['releases'][0]['compute_sizing'].clear()
+        self.assertEqual(original, before)
+        self.assertTrue(projected['releases'][0]['compute_sizing'])
+
+    def test_only_a_complete_unsized_predecessor_is_eligible(self):
+        from standard_control_upgrade import _retained_sizing
+        base, matrix, source = sample()
+        projected, _ = project(base, matrix, **source)
+        for change in ('partial', 'extra', 'order', 'budget', 'typed', 'sized'):
+            old = deepcopy(base)
+            rows = old['releases']
+            if change == 'partial':
+                rows.pop()
+            elif change == 'extra':
+                rows.append(deepcopy(rows[0]))
+            elif change == 'order':
+                rows.reverse()
+            elif change == 'budget':
+                rows[0]['creation']['budget']['minimum_guest_memory_bytes'] += 1
+            elif change == 'typed':
+                rows[0]['default_flavor'] = 1
+            else:
+                old = projected
+            with self.subTest(change), self.assertRaises(ValueError):
+                _retained_sizing(base, projected, old)
+
+    def test_projection_cannot_swap_carriers_or_change_another_flavor(self):
+        from standard_control_upgrade import _retained_sizing
+        base, matrix, source = sample()
+        projected, _ = project(base, matrix, **source)
+        for change in ('noop', 'order', 'huge', 'carrier', 'default'):
+            new = deepcopy(projected)
+            rows = new['releases']
+            if change == 'noop':
+                new = base
+            elif change == 'order':
+                rows.reverse()
+            elif change == 'huge':
+                rows[-1]['compute_sizing'] = rows[0]['compute_sizing']
+            elif change == 'carrier':
+                rows[0]['creation']['vm']['runner_image'] = rows[0]['creation']['image']
+            else:
+                rows[0]['default_flavor'] = False
+            with self.subTest(change), self.assertRaises(ValueError):
+                _retained_sizing(base, new, base)
+
+    def test_missing_independent_pins_or_foundation_fail_closed(self):
+        from standard_control_upgrade import project_sizing, sizing_review, validate_catalog
+        self.assertIsNone(sizing_review(None, None))
+        base, matrix, source = sample()
+        pin = source['template_sha']
+        for pair in ((pin, None), (None, pin), ('0'*64, pin), (pin, True)):
+            with self.assertRaises(ValueError):
+                sizing_review(*pair)
+        with self.assertRaises(ValueError):
+            project_sizing(None, base, {'approvalSHA256': pin})
+        selected, _ = project(base, matrix, **source)
+        with self.assertRaisesRegex(ValueError, 'Catalog-only'):
+            validate_catalog({}, json.dumps(base).encode(), json.dumps(selected).encode(), None, sizing={})
+
+    def test_legacy_upgrade_is_not_a_matrix_approval(self):
+        from standard_control_upgrade import validate_catalog
+        from standard_release_profile import encode
+        base, matrix, source = sample()
+        selected, _ = project(base, matrix, **source)
+        for key in ('c1Release', 'dualFlavorRelease'):
+            with self.subTest(key), self.assertRaisesRegex(ValueError, 'separate reviewed projection'):
+                validate_catalog({key: {}}, encode(base), encode(selected), None)
+
+    def test_exact_bytes_and_an_explicit_host_reservation_are_required(self):
+        from standard_control_upgrade import _check_sizing_budget
+        from standard_release_profile import document, encode
+        base, matrix, source = sample()
+        selected, _ = project(base, matrix, **source)
+        site, _ = document(Path(__file__).resolve().parents[1] / 'profiles/standard-site/site.json')
+        policy = deepcopy(site['hostPolicy'])
+        policy['profile'].pop('system_cpu_millicores', None)
+        with self.assertRaisesRegex(ValueError, 'Catalog differs'):
+            _check_sizing_budget(selected, encode(selected) + b' ', policy)
+        with self.assertRaisesRegex(RuntimeError, 'invalid unsigned counter'):
+            _check_sizing_budget(selected, encode(selected), policy)
+
+
+class RetainedSizingPool(unittest.TestCase):
+    """Only in-memory identity, budget and fence checks. No cluster client or receipts."""
+
+    def test_every_flavor_must_cover_the_complete_domain(self):
+        from standard_control_upgrade import _check_pool_catalog
+        from standard_release_profile import document
+        catalog, _ = document(Path(__file__).resolve().parents[1] / 'profiles/standard-site/runtime-catalog-template.json')
+        ns = catalog['releases'][0]['creation']['namespace']
+        bindings = {'a': {'lease_name': 'first'}, 'b': {'lease_name': 'second'}}
+        for row in catalog['releases']:
+            vm = row['creation']['vm']
+            vm['placement']['allowed_node_names'] = list(reversed(bindings))
+            vm['generic_guest']['supply']['host_leases'] = [
+                dict(namespace=ns, name=b['lease_name']) for b in bindings.values()]
+        _check_pool_catalog(catalog, bindings, ns)
+        for i, row in enumerate(catalog['releases']):
+            for key in ('nodes', 'duplicate', 'leases', 'namespace', 'wrong'):
+                altered = deepcopy(catalog)
+                vm = altered['releases'][i]['creation']['vm']
+                refs = vm['generic_guest']['supply']['host_leases']
+                if key == 'nodes':
+                    vm['placement']['allowed_node_names'].pop()
+                elif key == 'duplicate':
+                    refs[1] = refs[0]
+                elif key == 'leases':
+                    refs.pop()
+                elif key == 'namespace':
+                    refs[-1]['namespace'] += '-other'
+                else:
+                    refs[-1]['name'] += '-other'
+                with self.subTest(i, key=key), self.assertRaises(ValueError):
+                    _check_pool_catalog(altered, bindings, ns)
+
+    def test_an_incomplete_protected_inventory_cannot_select_one_host(self):
+        from standard_control_upgrade import require_pool_guards
+        pool = {}
+        resources = {}
+        for name in ('a', 'b'):
+            binding = dict(node_name=name, node_uid=name+'-uid', namespace='ns',
+                           lease_name='lease-'+name, lease_uid='lease-'+name+'-uid')
+            pool[name] = dict(binding=binding)
+            resources['node', 'ns', name] = binding['node_uid']
+            resources['lease', 'ns', binding['lease_name']] = binding['lease_uid']
+        require_pool_guards(pool, resources)
+        for key in resources:
+            partial = resources.copy()
+            partial.pop(key)
+            with self.assertRaises(ValueError):
+                require_pool_guards(pool, partial)
+            partial[key] = 'replacement'
+            with self.assertRaises(ValueError):
+                require_pool_guards(pool, partial)
+
+    def test_renewal_and_forward_accounting_preserve_the_pool(self):
+        from standard_control_upgrade import _pool_progress
+        from standard_site_test import HostActivationConfirmation, HostCPUActivation, m
+        for data in (HostActivationConfirmation().fixture(), HostCPUActivation().snapshot()):
+            first = m.physical_snapshot(*data)
+            summary = _pool_progress(first, None)
+            lease = next(iter(data[4].values()))
+            lease['spec']['renewTime'] = '2026-01-01T00:00:09Z'
+            self.assertEqual(_pool_progress(m.physical_snapshot(*data, prior=first), summary), summary)
+            name = next(iter(first))
+            self.assertFalse({'placements', 'holds', 'lease_floor'} & summary[name].keys())
+            advanced = deepcopy(first)
+            entry = advanced[name]
+            entry['sequence'] = str(int(entry['sequence']) + 1)
+            second = _pool_progress(advanced, summary)
+            entry['lease_floor']['epoch'] = str(int(entry['lease_floor']['epoch']) + 1)
+            entry['lease_floor']['holder_id'] += '-next'
+            entry['sequence'] = str(int(entry['sequence']) + 1)
+            third = _pool_progress(advanced, second)
+            self.assertNotEqual(second, third)
+            with self.assertRaises(ValueError):
+                _pool_progress(first, third)
+
+    def test_original_identity_and_fences_cannot_be_replaced(self):
+        from standard_control_upgrade import _pool_progress
+        from standard_site_test import HostActivationConfirmation, m
+        first = m.physical_snapshot(*HostActivationConfirmation().fixture())
+        prior = _pool_progress(first, None)
+        name = next(iter(first))
+        for key in ('membership', 'node', 'lease', 'origin', 'epoch', 'holder', 'sequence', 'rewrite'):
+            current = deepcopy(first)
+            model = current[name]
+            if key == 'membership':
+                current.clear()
+            elif key in ('node', 'lease'):
+                model['binding'][key+'_uid'] += '-replacement'
+            elif key == 'origin':
+                model['origin'] = '2'*32
+            elif key == 'epoch':
+                model['lease_floor']['epoch'] = '1'
+            elif key == 'holder':
+                model['lease_floor']['holder_id'] += '-other'
+            elif key == 'sequence':
+                model['sequence'] = '1'
+            else:
+                model['holds'].append({})
+            with self.subTest(key), self.assertRaises(ValueError):
+                _pool_progress(current, prior)

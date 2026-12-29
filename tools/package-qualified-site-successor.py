@@ -745,7 +745,7 @@ def agent_carrier(base, repo, origins, registry, head):
     return {'originsSHA256': list(AGENT_PINS), 'layers': AGENT_CHAIN}
 
 
-# r10 covers only the original tree. The fourth of nine increments retains
+# r10 covers only the original tree. The fourth of thirteen increments retains
 # the kernel checks from a different tree with four identical source files.
 AUTOSCALING_LINE = [
     ('cbd664ac3924375ebbf4307f5be16caea843f397', '9ca69368b9d491c29622a33e81aa026c1c1b850c', None),
@@ -758,8 +758,12 @@ AUTOSCALING_LINE = [
     ('f0b44b14485a00b77c20d440b42ec919e69a4d54', 'ef140434e72a0dd491768f9eecd1e0b3c257ccfc', 'c2d44196ecf8f58405dc3a12719b7481c4f4a616'),
     ('57658fb52f7e2ee1e813fd62e7afd802cac023f1', '1251ebbf857e111fafea01bf5d5087eb6f214fec', 'f0b44b14485a00b77c20d440b42ec919e69a4d54'),
     ('2a9608ba0a04f3016a1f23e9021781b3ff6678ce', '3ecae1ccf37868dec42a8b92c3476d09568227e0', '57658fb52f7e2ee1e813fd62e7afd802cac023f1'),
+    ('456dcf17ec60a14ff5527f4e995ffd0597e2d110', '8cb8e41baedab823a2eaaf5125afd02122191ae8', '2a9608ba0a04f3016a1f23e9021781b3ff6678ce'),
+    ('bab08e99c0a2794a96e9b1b9360e448221bbbaed', 'c91536e8b830ebea78034155440782e210aa9600', '456dcf17ec60a14ff5527f4e995ffd0597e2d110'),
+    ('1aa378d3dae3b95a31e1d189770c408b20dc36a8', '60713f67555850003772a65a6f1e93208ec47f10', 'bab08e99c0a2794a96e9b1b9360e448221bbbaed'),
+    ('40cc7ddeff433b442f336d323090f17819fb9336', '0ab13cd9e1c0c0ada42b340ed4fa3728935e3f8e', '1aa378d3dae3b95a31e1d189770c408b20dc36a8'),
 ]
-AUTOSCALING_EVIDENCE = 'd86e056d91033515b126b9f80334c4155c6ac357a726e2c04efb2fae2c44a71a'
+AUTOSCALING_EVIDENCE = '73b623f6a60bd0537c2a8d4211fd4ade4ee5dfffad380a75366e7aab88e28ffa'
 AUTOSCALING_BUNDLES = [
     'bd0dd60cebd2074f9499bc0bfaa3df85b4274588f178444a300a698fc937ca4b',
     'f4cdad17e4fc30121df3c1ab81137272c3854234055ecb06889e71dcb49e76a0',
@@ -770,7 +774,57 @@ AUTOSCALING_BUNDLES = [
     '8dec4171304934fc58d93da59bb6d887b39e753172fc6376eeeeb6f2329ecb94',
     '960beee9324e33d90c5cc2c6cd82fe4fcf4f3f2373c71d28e38a57d0bb6b84ed',
     '0cffb4a19792b3cd0d190e96e681b7eea0673859ecb3d3de33603f9ed918641a',
+    '013f96a0954a65f0e7e989d75dc13e0d2f2585e4ba1b7dbf0470c9804e4a199b',
+    '818e2bea2e11e826f9f09a0e21e90c5fe098b3ed5555761832d01723fa45f13f',
+    'bd23f9a387f6722e74c3b327701c6cf5fcecfc3c2705de554834a11880bcb468',
+    '8080f42402b7cc03c1d6d7186f4e1d1652e2f9c12eb72ed077a2490a9073af57',
 ]
+
+
+# 在已审阅的原九段之后逐项核实实际执行、仅编译列名和独立 CI。None 表示原批没有列名清单。
+AUTOSCALING_CHECKS = (
+    ('go:recovery:admission', 7, 0, None, 52200920633,
+         '71a91f68c169e6b8e5d7cb865a58d6910878eb0d220fb98800276acfd04eb9c1',
+         'adcb8b6e2aaf0ded4147b6e6aaf1bf6079c32296715c20d4a98659ca0701331c'),
+    ('go:recovery:inspect', 2, 0, None, 52250979320,
+         '11757e0a021a3fabe551e7f945113ab3346731dc482cfe4267b7415f1d1ec40e',
+         '48594dad218d87416de2a246c10a663740afc257caac33c5b71fab0c2fdea389'),
+    ('go:runner:cpu-window', 5, 0, None, 52443183320,
+         'ab3bf2107c4f51d09f0ee71f8e0c2421fd9b1a6f71c7a41e043a04e68ce8f0f7',
+         'bb787daf010ca82be8c894cf97d45dff00ca5aac366a7c6a30f5c75048ff0371'),
+    ('go:cpu:observation-and-authorization', 45, 42, 16, 52476089899,
+         '2cbc41f98960c0d2646765de713add0f04d96957b7d942455a5981d4880dfbbd',
+         '3ac817d7364fd9dc273e61d5e6bc758f829056a5825559f6dafedf83c4b89d74'),
+)
+# 原构建入口和完整非测试 Go 源码由两份签发树的逐文件复核确定。
+AUTOSCALING_MODULE = ('82fc56c14658706b95883271f7bc059b48ca3a91c8413249cfdf1dc7a293297f',
+                       '66f2e9ce367e08053a7ec3a13cce6ade426c9e9feafd85c778618762760e85ad')
+AUTOSCALING_PROGRAMS = {
+    'autoscaler-agent': ('linuxAgentELFSHA256', 'autoscaler-agent/cmd',
+        'f4afb6f02454f107eccd4786eefbe989759188bd555a6150173c26456b2a303a',
+        '90cfd813b53b23d1e8d2843d6b4a77a66bf4e6b57c503d4afc7abb2ea08dee3a'),
+    'kube-scheduler': ('linuxSchedulerELFSHA256', 'autoscale-scheduler/cmd',
+        'ca5fc56a32342475271ebcc72d82fae75fe767f1f7928d7f261e585f7af69fa6',
+        'a4fa58b54b674a86a0986fd4299ed781d30e02abf70d6bce3853950ca937334a'),
+}
+# 四段原单中的测试、恢复和 Runner 程序，以及上代两个构建输出均无权充当本次生产 ELF。
+AUTOSCALING_EXCLUDED_ELFS = (
+    'b0e5cbf0c690cd5972b65f300a1421ce03f02242061c969e62a0bfba4065925d',  # 456dcf17 dsga-service-recovery
+    'dd3054175cc8775647e01613ec7f26a0420f6dfdb01d4d5f4a5db1cfb32462bf',  # 456dcf17 recovery.test
+    'bcc16ed97a26a5ac188fd08036bc99da7164a16ac96b09db9e8f3cd56ef7720c',  # bab08e99 dsga-service-recovery
+    'b84b92e1c071fe7cbd6d6718d58da2895736cdf88a1c693feba53677300c08ec',  # bab08e99 recovery.test
+    'be4ef773861102e0cebeb22a9e91131574232fded7c08cf4c5a405ebfdd4299d',  # 1aa378d3 runner
+    'af0bef25ebe8d693ed62ff522b9ed616011cb60615e018ebb2e1c59a36cbdd01',  # 1aa378d3 runner.test
+    '1e45072fa72a224d0311ea8b748e8a82916ed0423c51f0bdcd25138b5e18bb0e',  # 40cc7dde agent.test
+    'b18439de55aae64c93b5fa892e1d5a0b903e6041f312cf898e4c7372228a69ee',  # 40cc7dde agentcmd.test
+    'af5b2b14565cd0ba0a0344d59120210139be12b78db35644e0c382b526a8d1fa',  # 40cc7dde owner.test
+    'e35714e22fd68a7f8aece692ef48aa5d98cf0370d2335f37a115b555a90b0f05',  # 40cc7dde reader.test
+    'fa4fac1f309f6dd0f4219083cce201ee6d4cd51e262bfd79ac9fef213f4288b9',  # 40cc7dde runner.test
+    'e902cfb56a36d017d6d1688220e2783e95f403733ce84684591c9b3b79bdc673',  # 40cc7dde scheduler.test
+    'aa241ed3da08093a5f587191f08038373c9440d75be036023bbe8f7c67ca3329',  # 40cc7dde selection.test
+    '0270df3c95bee1106c6d23fc943eecdfcc512b7bf09f6c750fa1cdc091e564ba',  # agent
+    '1c1ab1e902b03e588b7b80a262668161cfd1336c57e8ad71667654af65cddfa5',  # scheduler
+)
 
 
 def current_autoscaling(commit, tree, parents):
@@ -787,6 +841,34 @@ def verify_autoscaling_line(base, repo):
                 'Unexpected autoscaling source or parent order')
 
 
+def verify_autoscaling_binaries(build):
+    """复核受信构建回执中的生产程序与独立读回。两个镜像还须分别核对同一 ELF。"""
+    from standard_release_profile import pinned
+    programs = build.get('productionBinaries')
+    require(isinstance(programs, dict) and programs.keys() == AUTOSCALING_PROGRAMS.keys(),
+            'Expected both production binaries')
+    builds, readbacks = set(), set()
+    for name, (field, entrypoint, closure, dockerfile) in AUTOSCALING_PROGRAMS.items():
+        row = programs[name]
+        expected = dict(sourceCommit=build['sourceCommit'], sourceTree=build['sourceTree'],
+                        sourceBundleSHA256=build['sourceBundleSHA256'], platform='linux/amd64',
+                        goModSHA256=AUTOSCALING_MODULE[0], goSumSHA256=AUTOSCALING_MODULE[1],
+                        package='github.com/neondatabase/autoscaling/' + entrypoint,
+                        targetELF='usr/bin/' + name, filesSHA256=closure, dockerfileSHA256=dockerfile)
+        require(isinstance(row, dict) and row.keys() == expected.keys() | {'elf', 'buildReceiptSHA256', 'readbackReceiptSHA256'}
+                and all(row[k] == v for k, v in expected.items())
+                and pinned(row['buildReceiptSHA256']) and pinned(row['readbackReceiptSHA256']),
+                f'Unverified production source or receipts for {name}')
+        builds.add(row['buildReceiptSHA256'])
+        readbacks.add(row['readbackReceiptSHA256'])
+        elf = row['elf']
+        require(isinstance(elf, dict) and set(elf) == {'bytes', 'sha256', 'embedded', 'metadata'}
+                and type(elf['bytes']) is int and elf['bytes'] > 0 and pinned(elf['embedded']) and pinned(elf['metadata'])
+                and elf['sha256'] == build[field] and elf['sha256'] not in AUTOSCALING_EXCLUDED_ELFS,
+                f'Invalid production ELF for {name}')
+    require(builds.isdisjoint(readbacks), 'Build receipt cannot serve as its independent readback')
+
+
 def verify_agent_increment(identity, build):
     from standard_release_profile import pinned
     commit, tree, parents = identity
@@ -796,6 +878,7 @@ def verify_agent_increment(identity, build):
         require(tree == ref['tree'] and parents == ref['orderedParents']
                 and commit not in {c for c, _, _ in AUTOSCALING_LINE[1:]}
                 and 'sourceIncrements' not in build and 'linuxSchedulerELFSHA256' not in build
+                and 'productionBinaries' not in build
                 and build.get('sourceBundleSHA256') not in AUTOSCALING_BUNDLES,
                 'Agent baseline identity differs')
         return
@@ -807,18 +890,26 @@ def verify_agent_increment(identity, build):
     require(isinstance(records, dict) and agent_digest(records) == AUTOSCALING_EVIDENCE,
             'Missing or altered autoscaling incremental evidence')
     baseline = dict(commit=AUTOSCALING_LINE[0][0], tree=SCHEDULER_TREE, productTests=198, scope='LOG_CONTENT_ONLY')
-    changes = records['deltas']
-    require(records['baseline'] == baseline and records['releaseQualified'] is False
-            and [(d['commit'], d['tree'], d['parent']) for d in changes] == AUTOSCALING_LINE[1:]
-            and [d['bundleSHA256'] for d in changes] == AUTOSCALING_BUNDLES
-            and all(d['executedOnTree'] is (i != 3) and pinned(d['testedTree'], 40)
+    changes = records.get('deltas')
+    require(records.get('baseline') == baseline and records.get('releaseQualified') is False
+            and isinstance(changes, list) and len(changes) == len(AUTOSCALING_BUNDLES) == 9 + len(AUTOSCALING_CHECKS)
+            and all(isinstance(d, dict) for d in changes)
+            and [(d.get('commit'), d.get('tree'), d.get('parent')) for d in changes] == AUTOSCALING_LINE[1:]
+            and [d.get('bundleSHA256') for d in changes] == AUTOSCALING_BUNDLES
+            and all(d.get('executedOnTree') is (i != 3) and pinned(d.get('testedTree'), 40)
                     and (d['testedTree'] == d['tree']) == (i != 3) for i, d in enumerate(changes))
             and changes[-1]['bundleSHA256'] == build.get('sourceBundleSHA256')
-            and build.get('tested') == [d['scope'] for d in changes],
+            and build.get('tested') == [d.get('scope') for d in changes],
             'Autoscaling source bundles or test scopes differ')
+    for d, (scope, cases, subcases, listed, run, names, receipt) in zip(changes[9:], AUTOSCALING_CHECKS, strict=True):
+        expected = dict(scope=scope, cases=cases, subcases=subcases, compiledOnly=listed, caseDigest=names,
+                        ci=dict(run=run, success=10, sha256=receipt))
+        require(expected.keys() <= d.keys() and agent_digest({k: d[k] for k in expected}) == agent_digest(expected),
+                'Executed, listed-only or CI evidence differs')
     require(pinned(build.get('linuxAgentELFSHA256')) and pinned(build.get('linuxSchedulerELFSHA256'))
             and build['linuxAgentELFSHA256'] != build['linuxSchedulerELFSHA256'],
             'Expected two distinct Linux binaries')
+    verify_autoscaling_binaries(build)
 
 
 def agent_current(identity, build, image, harbor_sha, registry):

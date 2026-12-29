@@ -750,20 +750,32 @@ class MigrationEvidence(unittest.TestCase):
 def incremental_fixture(case, tool, previous):
     # Only in-memory values. The real records and native request IDs stay private.
     line = tool.AUTOSCALING_LINE
-    case.assertEqual(len(line), 10)
-    case.assertEqual(len(tool.AUTOSCALING_BUNDLES), 9)
-    bundles = [hashlib.sha256(f'bundle-{i}'.encode()).hexdigest() for i in range(9)]
+    case.assertEqual(len(line), 14)
+    case.assertEqual(len(tool.AUTOSCALING_BUNDLES), 13)
+    bundles = [hashlib.sha256(f'bundle-{i}'.encode()).hexdigest() for i in range(13)]
     deltas = [dict(commit=c, tree=t, parent=p, scope='fixture-' + str(i), bundleSHA256=bundles[i],
                    testedTree=t if i != 3 else 'e' * 40, executedOnTree=i != 3)
               for i, (c, t, p) in enumerate(line[1:])]
+    for row, (scope, count, sub, listed, run, names, receipt) in zip(deltas[9:], tool.AUTOSCALING_CHECKS, strict=True):
+        row.update(scope=scope, cases=count, subcases=sub, compiledOnly=listed, caseDigest=names,
+                   ci=dict(run=run, success=10, sha256=receipt))
     baseline = dict(commit=line[0][0], tree=line[0][1], productTests=198, scope='LOG_CONTENT_ONLY')
     record = dict(baseline=baseline, deltas=deltas, releaseQualified=False)
     case.enterContext(patch.object(tool, 'AUTOSCALING_EVIDENCE', tool.agent_digest(record)))
     case.enterContext(patch.object(tool, 'AUTOSCALING_BUNDLES', bundles))
     commit, tree, parent = line[-1]
-    return dict(previous, sourceIncrements=record, sourceCommit=commit, sourceParent=parent, sourceTree=tree,
+    build = dict(previous, sourceIncrements=record, sourceCommit=commit, sourceParent=parent, sourceTree=tree,
                 sourceBundleSHA256=bundles[-1], latestMaintenanceBase=tool.AGENT_REFS['autoscaling']['maintenance'],
-                tested=[d['scope'] for d in deltas], linuxSchedulerELFSHA256='9' * 64)
+                tested=[d['scope'] for d in deltas], productionBinaries={})
+    build.setdefault('linuxSchedulerELFSHA256', '9' * 64)
+    for name, (key, entry, files, dockerfile) in tool.AUTOSCALING_PROGRAMS.items():
+        build['productionBinaries'][name] = dict(
+            sourceCommit=commit, sourceTree=tree, sourceBundleSHA256=bundles[-1], platform='linux/amd64',
+            goModSHA256=tool.AUTOSCALING_MODULE[0], goSumSHA256=tool.AUTOSCALING_MODULE[1],
+            package='github.com/neondatabase/autoscaling/' + entry, targetELF='usr/bin/' + name,
+            filesSHA256=files, dockerfileSHA256=dockerfile, buildReceiptSHA256='b' * 64,
+            readbackReceiptSHA256='c' * 64, elf=dict(bytes=100, sha256=build[key], embedded='d' * 64, metadata='e' * 64))
+    return build
 
 
 class SchedulerForward(unittest.TestCase):
@@ -961,8 +973,8 @@ class SchedulerForward(unittest.TestCase):
         image, registry, _, _, _, original = self.publication()
         commit, tree, parent = self.seal.AUTOSCALING_LINE[-1]
         image.update(source=commit, tree=tree)
-        build = incremental_fixture(self, self.seal, dict(linuxAgentELFSHA256='8' * 64))
-        build['linuxSchedulerELFSHA256'] = image['elfSHA256'][7:]
+        build = incremental_fixture(self, self.seal, dict(linuxAgentELFSHA256='8' * 64,
+                                                         linuxSchedulerELFSHA256=image['elfSHA256'][7:]))
 
         def verify(parents, data=build):
             return self.seal.current_scheduler(image, registry, commit, tree, parents, original, build=data)
@@ -1542,7 +1554,7 @@ class AgentForward(unittest.TestCase):
         # increment reused its kernel checks and the final one ran on its own tree.
         original = updated['sourceIncrements']
         self.assertEqual([d['executedOnTree'] for d in original['deltas']],
-                         [True, True, True, False, True, True, True, True, True])
+                         [True] * 3 + [False] + [True] * 9)
         with self.assertRaises(ValueError):
             verify(dict(updated, sourceIncrements=dict(original, deltas=original['deltas'][:4])))
         with self.assertRaises(ValueError):
@@ -1565,6 +1577,76 @@ class AgentForward(unittest.TestCase):
             self.tool.verify_agent_increment(self.identity, dict(self.build, sourceBundleSHA256=updated['sourceBundleSHA256']))
         with self.assertRaises(ValueError):
             self.tool.verify_agent_increment((commit, *self.identity[1:]), self.build)
+
+    def fleet_build(self):
+        commit, tree, parent = self.tool.AUTOSCALING_LINE[-1]
+        return (commit, tree, [parent]), incremental_fixture(self, self.tool, self.build)
+
+    def test_fleet_requires_ordered_bundles_and_tested_trees(self):
+        identity, build = self.fleet_build()
+        self.tool.verify_agent_increment(identity, build)
+        for i in range(9, 13):
+            for field in ('bundleSHA256', 'parent', 'testedTree'):
+                altered = self.clone(build)
+                records = altered['sourceIncrements']
+                deltas = records['deltas']
+                deltas[i][field] = deltas[i-1][field]
+                with self.subTest(index=i, field=field), patch.object(
+                        self.tool, 'AUTOSCALING_EVIDENCE', self.tool.agent_digest(records)), self.assertRaises(ValueError):
+                    self.tool.verify_agent_increment(identity, altered)
+
+    def test_fleet_preserves_list_only_and_ci_scope(self):
+        identity, build = self.fleet_build()
+        rows = build['sourceIncrements']['deltas']
+        self.assertEqual([(d['cases'], d['subcases'], d['compiledOnly']) for d in rows[9:]],
+                         [(7, 0, None), (2, 0, None), (5, 0, None), (45, 42, 16)])
+        for i, change in [(9, {'compiledOnly': 0}), (10, {'subcases': False}), (11, {'ci': rows[10]['ci']}),
+                          (12, {'ci': dict(rows[12]['ci'], success=9)}), (12, {'caseDigest': rows[9]['caseDigest']}),
+                          (12, {'cases': 61, 'compiledOnly': 0}), (12, {'subcases': 41}), (12, {'compiledOnly': None})]:
+            altered = self.clone(build)
+            records = altered['sourceIncrements']
+            records['deltas'][i].update(change)
+            with self.subTest(index=i, change=change), patch.object(
+                    self.tool, 'AUTOSCALING_EVIDENCE', self.tool.agent_digest(records)), self.assertRaises(ValueError):
+                self.tool.verify_agent_increment(identity, altered)
+
+    def test_fleet_refuses_nonproduction_binaries_even_when_both_hashes_match(self):
+        identity, build = self.fleet_build()
+        for name, (field, *_) in self.tool.AUTOSCALING_PROGRAMS.items():
+            for digest in self.tool.AUTOSCALING_EXCLUDED_ELFS:
+                altered = self.clone(build)
+                altered[field] = altered['productionBinaries'][name]['elf']['sha256'] = digest
+                with self.subTest(name=name, digest=digest), self.assertRaises(ValueError):
+                    self.tool.verify_agent_increment(identity, altered)
+
+    def test_fleet_binary_source_and_role(self):
+        identity, build = self.fleet_build()
+        for name, original in build['productionBinaries'].items():
+            for field, value in [('platform', 'linux/arm64'), ('sourceCommit', identity[2][0]), ('sourceTree', 'f' * 40),
+                                 ('sourceBundleSHA256', '1' * 64), ('filesSHA256', '2' * 64), ('goModSHA256', '3' * 64),
+                                 ('goSumSHA256', '4' * 64), ('dockerfileSHA256', '5' * 64), ('targetELF', 'agent.test'),
+                                 ('package', original['package'] + '.test'), ('elf', dict(original['elf'], bytes=True)),
+                                 ('elf', dict(original['elf'], sha256='1' * 64)), ('elf', dict(original['elf'], metadata=''))]:
+                altered = self.clone(build)
+                altered['productionBinaries'][name][field] = value
+                with self.subTest(name=name, field=field), self.assertRaises(ValueError):
+                    self.tool.verify_agent_increment(identity, altered)
+
+    def test_fleet_requires_two_programs_and_independent_readbacks(self):
+        identity, build = self.fleet_build()
+        both = build['productionBinaries']
+        for rows in (None, {}, {'autoscaler-agent': both['autoscaler-agent']}, dict(both, runner={}),
+                     {k: both['kube-scheduler'] for k in both}):
+            with self.assertRaises(ValueError):
+                self.tool.verify_agent_increment(identity, dict(build, productionBinaries=rows))
+        for field, val in [('buildReceiptSHA256', ''), ('readbackReceiptSHA256', None),
+                           ('readbackReceiptSHA256', both['kube-scheduler']['buildReceiptSHA256'])]:
+            altered = self.clone(build)
+            altered['productionBinaries']['autoscaler-agent'][field] = val
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.tool.verify_agent_increment(identity, altered)
+        with self.assertRaises(ValueError):
+            self.tool.verify_agent_increment(self.identity, dict(self.build, productionBinaries=both))
 
     def test_oci_base_is_not_git_parent(self):
         asset = self.publication()

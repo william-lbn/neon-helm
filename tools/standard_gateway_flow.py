@@ -124,16 +124,21 @@ def _source(row, plan, before, binary):
         gw._current(plan, stage, *data, before, binary)
 
 
-def _historical(io, plan, stage, target):
+def _historical(io, plan, stage, target, binary=None):
     row = io.inspect(revision=target)
-    _revision(row, target, _chart(plan, stage, None))
-    gw._content(plan, stage, row['values'], row['manifest'])
+    _revision(row, target, _chart(plan, stage, binary))
+    gw._content(plan, stage, row['values'], row['manifest'], binary)
     return row
 
 
-def _candidate(state, io, action, artifact, chart, binary):
+def _candidate(state, io, action, artifact, chart, binary, target_binary):
     plan, before = state['plan'], state['confirmed']
     stage, target = journal._target(state, action)
+    if action == 'rollback' and stage == 3:
+        _require(type(target_binary) is dict and
+                 gw.digest(target_binary) == state['previousBinary']['bindingSHA256'])
+    else:
+        _require(target_binary is None)
     if action == 'binary':
         _require(type(artifact) is dict and type(chart) is dict)
     else:
@@ -154,20 +159,21 @@ def _candidate(state, io, action, artifact, chart, binary):
     elif action == 'binary':
         chart = deepcopy(chart)
         values, prepared = gw.prepare_binary(plan, values, manifest, live, confirmed=before,
-                                             artifact=artifact, chart=chart)
+                                             artifact=artifact, chart=chart, binary=binary)
     else:
-        old = _historical(io, plan, stage, target)
+        prepared = target_binary
+        old = _historical(io, plan, stage, target, target_binary)
         rollback = gw.prepare_rollback(plan, values, manifest, live, confirmed=before, binary=binary,
                                        target_revision=target, target_values=old['values'],
-                                       target_manifest=old['manifest'])
+                                       target_manifest=old['manifest'], target_binary=target_binary)
         values, chart = old['values'], old['chart']
     return deepcopy(chart), deepcopy(values), prepared, rollback
 
 
-def _preview(state, io, action, request_id, artifact, chart, binary):
+def _preview(state, io, action, request_id, artifact, chart, binary, target_binary):
     _require(journal._hex(request_id, 32))
     plan, before = state['plan'], state['confirmed']
-    chart, values, prepared, rollback = _candidate(state, io, action, artifact, chart, binary)
+    chart, values, prepared, rollback = _candidate(state, io, action, artifact, chart, binary, target_binary)
     stage, target = journal._target(state, action)
     proof = io.preview(action, deepcopy(chart), deepcopy(values), target_revision=target)
     _require(set(proof) == {'manifest', 'evidenceSHA256'} and type(proof['manifest']) is bytes
@@ -180,11 +186,13 @@ def _preview(state, io, action, request_id, artifact, chart, binary):
     elif action == 'binary':
         gw.verify_binary_preview(plan, prepared, values, rendered, chart)
     else:
-        gw._content(plan, stage, values, rendered)
+        gw._content(plan, stage, values, rendered, prepared)
     statement = dict(_common(state, action, plan), requestID=request_id, fromReceiptSHA256=gw.digest(before),
                      revision=before['revision'] + 1, stage=stage, targetRevision=target,
                      bindingSHA256=gw.digest(gw._binding(plan, stage, prepared)),
                      previewSHA256=proof['evidenceSHA256'])
+    if action == 'binary' and before['stage'] == 3:
+        statement['artifactSHA256'] = gw.digest(gw.binary_artifact(prepared))
     # Changes to the independently approved budgets require a new preview
     # and statement. The original plan, Helm proof and journal format stay fixed.
     pin = getattr(io, 'rollout_contract_sha256', None)
@@ -195,9 +203,9 @@ def _preview(state, io, action, request_id, artifact, chart, binary):
 
 
 @_public
-def prepare_step(log, io, *, request_id, action, artifact=None, chart=None, binary=None):
-    """Return unsigned facts and the private binary binding only for the binary step."""
-    return _preview(log.state(), io, action, request_id, artifact, chart, binary)[:2]
+def prepare_step(log, io, *, request_id, action, artifact=None, chart=None, binary=None, target_binary=None):
+    """Return unsigned facts and the private binding for a binary target, including rollback."""
+    return _preview(log.state(), io, action, request_id, artifact, chart, binary, target_binary)[:2]
 
 
 def _receipt(state, row, binary):
@@ -212,7 +220,7 @@ def _receipt(state, row, binary):
         return gw.verify_selector(plan, *data, confirmed=state['confirmed'])
     if action == 'binary':
         return gw.verify_binary(plan, binary, *data)
-    return gw.verify_rollback(plan, journal.rollback_intent(state), *data)
+    return gw.verify_rollback(plan, journal.rollback_intent(state), *data, binary=binary)
 
 
 def _resolve(log, io, state, binary):
@@ -227,7 +235,7 @@ def _resolve(log, io, state, binary):
         return state
     receipt = None
     if status == 'SUCCEEDED':
-        if pending['action'] == 'binary':
+        if pending['stage'] == 3:
             _require(type(binary) is dict and gw.digest(binary) == pending['bindingSHA256'])
         else:
             _require(binary is None)
@@ -249,7 +257,7 @@ def recover(log, io, *, previous, request_id, binary=None):
 
 
 @_public
-def step(log, io, *, approval, approval_sha256, artifact=None, chart=None, binary=None):
+def step(log, io, *, approval, approval_sha256, artifact=None, chart=None, binary=None, target_binary=None):
     """Submit at most once. Any exception after intent requires original-ID recovery."""
     state = log.state()
     approval = deepcopy(approval)
@@ -258,13 +266,13 @@ def step(log, io, *, approval, approval_sha256, artifact=None, chart=None, binar
     journal._target(state, action)
     _checkpoint(log, io, state)
     proposal, prepared, rollback, chart, values = _preview(
-        state, io, action, request_id, artifact, chart, binary)
+        state, io, action, request_id, artifact, chart, binary, target_binary)
     _same(proposal, approval)
     pending = log.intent(request_id, action, previous=state['head'], approval_sha256=approval_sha256,
                          preview_sha256=proposal['previewSHA256'], binary=prepared, rollback=rollback)
     _checkpoint(log, io, pending)
     if rollback is not None:
-        _historical(io, state['plan'], proposal['stage'], proposal['targetRevision'])
+        _historical(io, state['plan'], proposal['stage'], proposal['targetRevision'], target_binary)
     _source(io.inspect(), state['plan'], state['confirmed'], binary)
     _same(log.state(), pending)
     if rollback is not None:

@@ -81,6 +81,16 @@ def _target(state, action):
     _need(status in ('READY', 'ACTIVE', 'REVERSING'), 'Resolve the original gateway operation')
     stage = before['stage']
     base = plan['original']['revision']
+    if status == 'ACTIVE' and stage == 3:
+        # 已切换的网关沿用同一计划与同一选择器。只允许原位更新，或撤回最近的一次更新。
+        _need(before['bindingSHA256'] == state['binarySHA256'], 'Lost active gateway binding')
+        if action == 'binary':
+            return stage, None
+        if action == 'rollback' and 'previousBinary' in state:
+            previous = state['previousBinary']
+            _need(previous['stage'] == stage and previous['revision'] + 1 == before['revision'],
+                  'Non-adjacent gateway binary')
+            return stage, previous['revision']
     if action == 'rollback':
         _need(1 <= stage <= 3 and before['revision'] - base in range(stage, 7 - stage, 2),
               'Gateway rollback would skip a stage')
@@ -98,17 +108,25 @@ def rollback_intent(state):
                 targetSHA256=item['bindingSHA256'])
 
 
-def _intent(state, request_id, action, approval, preview, binding):
+def _intent(state, request_id, action, approval, preview, binding, artifact=None):
     stage, target = _target(state, action)
     plan, before = state['plan'], state['confirmed']
     _need(_hex(request_id, 32) and _hex(approval) and _hex(preview) and approval != preview
           and _hex(binding), 'Invalid operation identity or approval')
     if stage != 3:
         _need(binding == gw.digest(gw._binding(plan, stage)), 'Incorrect chart or rollback binding')
+    elif action == 'rollback':
+        _need(binding == state['previousBinary']['bindingSHA256'], 'Incorrect previous binary')
+    elif before['stage'] == stage:
+        _need(binding != before['bindingSHA256'], 'Repeated gateway binding')
+    extra = {}
+    if action == 'binary' and before['stage'] == 3:
+        _need(_hex(artifact), 'Missing approved gateway artifact')
+        extra['artifactSHA256'] = artifact
     return dict(requestID=request_id, action=action, planSHA256=gw.digest(plan),
                 fromReceiptSHA256=gw.digest(before), revision=before['revision'] + 1,
                 stage=stage, targetRevision=target, bindingSHA256=binding,
-                approvalSHA256=approval, previewSHA256=preview)
+                approvalSHA256=approval, previewSHA256=preview, **extra)
 
 
 def _verify_point(state, receipt):
@@ -156,7 +174,7 @@ def replay(scope, events):
                          pending=None, lastResult=None, binarySHA256=None)
         elif kind == 'intent':
             expected = _intent(state, body['requestID'], body['action'], approval,
-                               body['previewSHA256'], body['bindingSHA256'])
+                               body['previewSHA256'], body['bindingSHA256'], body.get('artifactSHA256'))
             _need(body['requestID'] not in requests and _wire(body) == _wire(expected),
                   'Duplicate request or changed intent')
             requests.add(body['requestID'])
@@ -175,7 +193,13 @@ def replay(scope, events):
             status, receipt = body['status'], body['receipt']
             if status == 'VERIFIED':
                 _verify_point(state, receipt)
-                if pending['action'] == 'rollback':
+                if receipt['stage'] == 3 and state['confirmed']['stage'] == 3:
+                    if pending['action'] == 'binary':
+                        state['previousBinary'] = state['confirmed']
+                    else:
+                        state.pop('previousBinary')
+                    status = 'ACTIVE'
+                elif pending['action'] == 'rollback':
                     status = 'REVERSING' if receipt['stage'] else 'ROLLED_BACK'
                 else:
                     status = 'ACTIVE' if receipt['stage'] == 3 else 'READY'
@@ -219,12 +243,17 @@ class _Journal:
         _need((binary is not None) == (stage == 3) and (rollback is not None) == (target is not None),
               'Unexpected prepared arguments')
         if stage == 3:
-            _need(_wire(binary['selector']) == _wire(state['confirmed']) and
-                  all(_hex(binary[k]) for k in ('elfSHA256', 'chartSHA256', 'manifestSHA256',
+            if action == 'binary':
+                key = 'selector' if state['confirmed']['stage'] == 2 else 'previousBinary'
+                _need(_wire(binary.get(key)) == _wire(state['confirmed']),
+                      'Binary does not match the accepted source')
+            _need(all(_hex(binary[k]) for k in ('elfSHA256', 'chartSHA256', 'manifestSHA256',
                                                'deploymentSpecSHA256', 'valuesSHA256')),
-                  'Binary does not match accepted selector')
+                  'Invalid gateway binary binding')
         binding = gw.digest(gw._binding(state['plan'], stage, binary))
-        body = _intent(state, request_id, action, approval_sha256, preview_sha256, binding)
+        artifact = (gw.digest(gw.binary_artifact(binary))
+                    if action == 'binary' and state['confirmed']['stage'] == 3 else None)
+        body = _intent(state, request_id, action, approval_sha256, preview_sha256, binding, artifact)
         if target is not None:
             _need(_wire(rollback) == _wire(rollback_intent(dict(state, pending=body))),
                   'Unconfirmed rollback target')

@@ -577,26 +577,43 @@ def _identity(template, lock, binary):
                     not directory.startswith(path + '/'), 'Gateway TLS directory is covered')
 
 
-def _replace(template, lock, target, previous_elf):
+def _replace(template, lock, target, previous_elf, current=None):
     annotations = template['metadata']['annotations']
     container = _one(template['spec']['containers'])
-    require(annotations[BINARY_ANNOTATION] == previous_elf and container['image'] == lock['image'] and
-            not any(e['name'] == SERVICE_ENV for e in container['env']), 'Unexpected source gateway binary')
+    require(annotations[BINARY_ANNOTATION] == previous_elf and container['image'] == lock['image'],
+            'Unexpected source gateway binary')
+    if current is None:
+        require(not any(e['name'] == SERVICE_ENV for e in container['env']), 'Unexpected Service override')
+        container['env'].insert(0, dict(name=SERVICE_ENV, value=lock['release']))
+    else:
+        # 已完成选择器切换的程序更新只替换镜像和 ELF 注解。原绑定须逐项相符。
+        _identity(template, lock, current)
     annotations[BINARY_ANNOTATION] = target['elfSHA256']
     container['image'] = target['image']
-    container['env'].insert(0, dict(name=SERVICE_ENV, value=lock['release']))
     _identity(template, dict(lock, image=target['image']), target)
 
 
-def prepare_binary(plan, values, manifest, live, *, confirmed, artifact, chart):
+def binary_artifact(binding):
+    return {key: binding[key] for key in ('image', 'chartSHA256', 'elfSHA256')}
+
+
+def prepare_binary(plan, values, manifest, live, *, confirmed, artifact, chart, binary=None):
     """Derive the only acceptable final manifest from the confirmed selector stage.
 
     artifact is an independently approved site image, ELF and chart binding.
     Never compute it from an untrusted preview or from a post-apply read.
     """
-    _forward(plan, confirmed, 2)
-    ds = deepcopy(_current(plan, 2, values, manifest, live, confirmed))
+    selector = confirmed if binary is None else binary['selector']
+    _forward(plan, selector, 2)
     lock = plan['original']
+    if binary is not None:
+        require(set(artifact) == {'image', 'chartSHA256', 'elfSHA256'}
+                and confirmed['stage'] == 3 and confirmed['revision'] > selector['revision']
+                and binary['chartSHA256'] == artifact['chartSHA256']
+                and binary['environment'][SERVICE_ENV] == lock['release'],
+                'Gateway refresh requires the verified active chart and Service')
+        lock = dict(lock, image=binary['image'])
+    ds = deepcopy(_current(plan, 2 if binary is None else 3, values, manifest, live, confirmed, binary))
     ns, name = lock['namespace'], lock['release']
     # Preserve the original user values, including omitted defaults. Only take
     # a missing binding from the already reproduced, locked release manifest.
@@ -626,10 +643,14 @@ def prepare_binary(plan, values, manifest, live, *, confirmed, artifact, chart):
            'NEON_DSGA_AGENT_SERVICE_ACCOUNT': gateway['agentServiceAccount'],
            'NEON_DSGA_GATEWAY_CERT_FILE': '/etc/neon-dsga/gateway/tls.crt',
            'NEON_DSGA_GATEWAY_KEY_FILE': '/etc/neon-dsga/gateway/tls.key'}
-    target = dict(planSHA256=digest(plan), selector=deepcopy(confirmed), image=ref, elfSHA256=elf,
+    target = dict(planSHA256=digest(plan), selector=deepcopy(selector), image=ref, elfSHA256=elf,
                   chartSHA256=artifact['chartSHA256'], environment=env, tlsSecret=gateway['tlsSecret'])
+    if binary is not None:
+        require(binary['environment'] == env and binary['tlsSecret'] == target['tlsSecret']
+                and binary['elfSHA256'] == previous, 'Gateway runtime identity changed')
+        target['previousBinary'] = deepcopy(confirmed)
     for spec in (dep, ds):
-        _replace(spec['template'], lock, target, previous)
+        _replace(spec['template'], lock, target, previous, binary)
     updated = deepcopy(values)
     updated.setdefault('runtime', {})['binarySha256'] = elf
     updated['image']['reference'] = ref
@@ -645,8 +666,11 @@ def verify_binary_preview(plan, binary, values, rendered, chart):
 
 def verify_binary(plan, binary, revision, values, manifest, live):
     """Verify all replicas and every serving endpoint after convergence."""
-    previous = binary['selector']
-    _forward(plan, previous, 2)
+    _forward(plan, binary['selector'], 2)
+    previous = binary.get('previousBinary', binary['selector'])
+    if 'previousBinary' in binary:
+        require(previous['stage'] == 3 and previous['planSHA256'] == digest(plan)
+                and previous['revision'] > binary['selector']['revision'], 'Foreign previous gateway binary')
     require(revision == previous['revision'] + 1, 'Unexpected gateway binary revision')
     history = _history(live, revision, previous=previous['historySHA256'])
     route = _read(plan, 3, values, manifest, live, binary)[2]
@@ -655,32 +679,42 @@ def verify_binary(plan, binary, revision, values, manifest, live):
 
 
 def prepare_rollback(plan, values, manifest, live, *, confirmed, target_revision, target_values,
-                     target_manifest, binary=None):
+                     target_manifest, binary=None, target_binary=None):
     """Require a fresh read, a previously confirmed phase and its exact predecessor."""
     base = plan['original']['revision']
     stage = confirmed['stage']
     revision = confirmed['revision']
     require(type(stage) is int and 1 <= stage <= 3 and type(target_revision) is int
-            and target_revision == base + stage - 1 and type(revision) is int
-            and revision - base in range(stage, 7 - stage, 2), 'Gateway rollback would skip a stage')
+            and type(revision) is int, 'Invalid gateway revision')
+    if target_binary is None:
+        require(target_revision == base + stage - 1 and revision - base in range(stage, 7 - stage, 2),
+                'Gateway rollback would skip a stage')
+        target_stage = stage - 1
+    else:
+        before = binary['previousBinary']
+        require(stage == 3 and target_revision == revision - 1 and
+                before == _point(plan, target_revision, 3, before['route'], before['historySHA256'], target_binary),
+                'Gateway rollback target is not the preceding binary')
+        target_stage = 3
     _current(plan, stage, values, manifest, live, confirmed, binary)
-    _content(plan, stage - 1, target_values, target_manifest)
+    _content(plan, target_stage, target_values, target_manifest, target_binary)
     return dict(fromReceipt=deepcopy(confirmed), targetRevision=target_revision,
-                targetSHA256=digest(_binding(plan, stage - 1)))
+                targetSHA256=digest(_binding(plan, target_stage, target_binary)))
 
 
-def verify_rollback(plan, intent, revision, values, manifest, live):
+def verify_rollback(plan, intent, revision, values, manifest, live, binary=None):
     """Compare with the pinned preflight. A Service-only rollback must preserve traffic."""
     before = intent['fromReceipt']
-    stage = before['stage'] - 1
+    stage = before['stage'] - 1 if binary is None else 3
     target = intent['targetRevision']
     require(before['planSHA256'] == digest(plan) and revision == before['revision'] + 1
-            and stage in (0, 1, 2) and target == plan['original']['revision'] + stage
-            and intent['targetSHA256'] == digest(_binding(plan, stage)), 'Unrecognized gateway rollback')
+            and (stage in (0, 1, 2) and target == plan['original']['revision'] + stage if binary is None
+                 else before['stage'] == 3 and target == before['revision'] - 1)
+            and intent['targetSHA256'] == digest(_binding(plan, stage, binary)), 'Unrecognized gateway rollback')
     history = _history(live, revision, previous=before['historySHA256'], rollback_to=target)
-    route = _read(plan, stage, values, manifest, live)[2]
+    route = _read(plan, stage, values, manifest, live, binary)[2]
     if stage == 1:
         require(route == before['route'], 'Serving backends changed during Service rollback')
     else:
         _turnover(before['route'], route)
-    return _point(plan, revision, stage, route, history)
+    return _point(plan, revision, stage, route, history, binary)

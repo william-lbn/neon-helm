@@ -65,6 +65,16 @@ def _revision(rows, first):
     return len(rows)
 
 
+def _history_limits(first, state):
+    current = state['confirmed']
+    if current and current['stage'] == 3:
+        last = state['pending']['revision'] if state['pending'] else current['revision']
+        _require(current['revision'] >= first and last in (current['revision'], current['revision'] + 1),
+                 'Gateway request advanced beyond one operation')
+        return current['revision'], last
+    return first, first + 6
+
+
 def _digest_file(path):
     info = path.lstat()
     _require(path.is_absolute() and path.resolve(strict=True) == path and stat.S_ISREG(info.st_mode)
@@ -167,8 +177,10 @@ class GatewayHelm:
         return uids
 
     def _history(self):
-        rows = _decode(self._helm('history', self.name, '--max', str(self.first + 7), '-o', 'json'))
-        _revision(rows, self.first)
+        # 初次切换保留原六步边界。后续更新按已验日志的当前修订与唯一待决操作取完整历史。
+        first, last = _history_limits(self.first, self.archives.log.state())
+        rows = _decode(self._helm('history', self.name, '--max', str(last + 1), '-o', 'json'))
+        _require(_revision(rows, first) <= last, 'Unapproved gateway revision')
         return rows
 
     def _live(self, rows):

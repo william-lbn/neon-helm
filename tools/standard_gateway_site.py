@@ -70,6 +70,18 @@ def _rollout_pin(document):
     return sha256(journal._wire(document) + b'\n').hexdigest()
 
 
+def _intent_lineage(scope, events, pin=None):
+    # 校验每一份原陈述，包括后续 binary 的目标制品。不得更换原合同或降级。
+    for event in events:
+        if event['kind'] == 'intent':
+            statement = dict(event['body'])
+            approval = statement.pop('approvalSHA256')
+            statement.update(scope=scope, previous=event['previous'])
+            if pin is not None:
+                statement['rolloutContractSHA256'] = pin
+            _need(gw.digest(statement) == approval)
+
+
 def _lineage(rollout, lock, cursor, events, rows):
     """Read an already replayed journal and witness under both original locks."""
     pin = _rollout_pin(rollout)
@@ -86,12 +98,7 @@ def _lineage(rollout, lock, cursor, events, rows):
     _need(len(checkpoints) == 1 and gw.digest(checkpoints[0]) == rollout['witnessSHA256'])
     # Activation must start at the confirmed plan. Every later intent must
     # already bind this same successor contract. Never re-sign a v1 request.
-    for event in events[latest['sequence']:]:
-        if event['kind'] == 'intent':
-            statement = dict(event['body'])
-            approval = statement.pop('approvalSHA256')
-            statement.update(scope=state['scope'], previous=event['previous'], rolloutContractSHA256=pin)
-            _need(gw.digest(statement) == approval)
+    _intent_lineage(state['scope'], events[latest['sequence']:], pin)
 
 
 def _recovery_reference(cursor, request=None, original=None):
@@ -225,11 +232,27 @@ def _binding(root, pin, data=None):
     return _document(path, pin)
 
 
-def _inputs(root, state, action, archives, artifact):
+def _inputs(root, state, action, archives, artifact, request, *, preview):
+    if 'artifact' in request:
+        _need(preview and action == 'binary' and state['status'] == 'ACTIVE')
     if action == 'binary':
+        if state['status'] == 'ACTIVE':
+            # 新目标仅来自独立预演。正式请求只准重读审批摘要所指的私有绑定。
+            current = _binding(root, state['binarySHA256'])
+            if preview:
+                _need('artifact' in request)
+                target = request['artifact']
+            else:
+                saved = _binding(root, request['bindingSHA256'])
+                target = gw.binary_artifact(saved)
+            _need(artifact['chartSHA256'] == current['chartSHA256'] == target['chartSHA256'])
+            return dict(binary=current, artifact=target, chart=archives.target())
         return dict(artifact=artifact, chart=archives.target())
     if action == 'rollback' and state['confirmed']['stage'] == 3:
-        return dict(binary=_binding(root, state['binarySHA256']))
+        args = dict(binary=_binding(root, state['binarySHA256']))
+        if 'previousBinary' in state:
+            args['target_binary'] = _binding(root, state['previousBinary']['bindingSHA256'])
+        return args
     return {}
 
 
@@ -245,7 +268,15 @@ def _request(operation, request, authorization):
     elif operation == 'checkpoint':
         _need(set(request) == {'previous'} and journal._hex(request['previous']))
     elif operation == 'preview':
-        _need(set(request) == {'action', 'requestID'} and journal._hex(request['requestID'], 32)
+        expected = {'action', 'requestID'}
+        if 'artifact' in request:
+            item = request['artifact']
+            _need(request.get('action') == 'binary' and type(item) is dict
+                  and set(item) == {'image', 'elfSHA256', 'chartSHA256'}
+                  and type(item['image']) is str and journal._hex(item['elfSHA256'])
+                  and journal._hex(item['chartSHA256']))
+            expected.add('artifact')
+        _need(set(request) == expected and journal._hex(request['requestID'], 32)
               and request['action'] in ('labels', 'selector', 'binary', 'rollback'))
     else:
         _need(operation == 'recover' and set(request) == {'previous', 'requestID'}
@@ -276,7 +307,7 @@ def _dispatch(site, log, io, doc, operation, request, authorization):
     if operation == 'recover':
         pending = state['pending']
         _need(pending and pending['requestID'] == request['requestID'] and state['head'] == request['previous'])
-        binary = _binding(site.state, pending['bindingSHA256']) if pending['action'] == 'binary' else None
+        binary = _binding(site.state, pending['bindingSHA256']) if pending['stage'] == 3 else None
         result = flow.recover(log, io, previous=request['previous'], request_id=request['requestID'], binary=binary)
         return _status(result)
     _need(state['pending'] is None)
@@ -286,7 +317,8 @@ def _dispatch(site, log, io, doc, operation, request, authorization):
     if action == 'plan':
         return _status(flow.start(log, io, lock=doc['lock'], approval=request, approval_sha256=authorization))
     _need(state['plan']['original'] == doc['lock'])
-    arguments = _inputs(site.state, state, action, io.archives, doc['artifact'])
+    arguments = _inputs(site.state, state, action, io.archives, doc['artifact'], request,
+                        preview=operation == 'preview')
     if operation == 'preview':
         statement, binary = flow.prepare_step(log, io, request_id=request['requestID'], action=action, **arguments)
         if binary is not None:
@@ -346,6 +378,10 @@ def coordinate(doc, operation, request, authorization=None, *, original=None):
         if operation != 'plan':
             _need((site.state / ('gateway-' + gw.digest(scope))).is_dir())
         with journal.locked(site.state, scope['clusterUID'], scope['namespace'], scope['release']) as log:
+            if verify is None and log.state()['status'] != 'EMPTY':
+                # v2 已签操作不能在后续换回缺失 rollout 合同的 v1 调用。
+                def verify(cursor, events, rows):
+                    _intent_lineage(scope, events)
             with witness.locked(doc['witness'], log, lookup=lookup, inspect_only=operation == 'status',
                                 verify_existing=verify) as external:
                 if operation in ('status', 'checkpoint'):

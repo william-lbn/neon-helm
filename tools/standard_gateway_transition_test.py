@@ -308,6 +308,134 @@ class GatewayTransition(unittest.TestCase):
             container['env'].insert(0, dict(name='NEON_COMPUTE_GATEWAY_SERVICE', value=self.name))
         return binary, chart, updated, self.manifest(docs), live
 
+    def refresh_example(self):
+        binary, chart, values, manifest, live = self.binary_example()
+        before = gw.verify_binary(self.plan, binary, 10, values, manifest, live)
+        target = dict(image=self.image.replace('a' * 64, 'd' * 64), elfSHA256='f' * 64,
+                      chartSHA256=gw.chart_digest(chart))
+        updated, new = gw.prepare_binary(self.plan, values, manifest, live, confirmed=before,
+                                         artifact=target, chart=chart, binary=binary)
+        self.assertEqual(new['previousBinary'], before)
+        self.assertEqual(new['selector'], binary['selector'])
+        self.assertEqual(gw.binary_artifact(new), target)
+        self.assertEqual(new['environment'], binary['environment'])
+        self.assertEqual(updated['dsga'], values['dsga'])
+        rendered = manifest.replace(binary['image'], target['image']).replace(binary['elfSHA256'], target['elfSHA256'])
+        gw.verify_binary_preview(self.plan, new, updated, rendered, chart)
+        after = self.rolled(deepcopy(live), 3)
+        after['history'] = self.history_rows(11)
+        pod = after['pods']['items'][0]
+        pod['status']['containerStatuses'][0]['imageID'] = target['image']
+        for template in (after['deployments']['items'][0]['spec']['template'],
+                         after['replicaSets']['items'][0]['spec']['template'], pod):
+            template['metadata']['annotations'][gw.BINARY_ANNOTATION] = target['elfSHA256']
+            template['spec']['containers'][0]['image'] = target['image']
+        active = gw.verify_binary(self.plan, new, 11, updated, rendered, after)
+        return (binary, values, manifest, live, before), (new, updated, rendered, after, active), chart
+
+    def test_refresh_repeats_only_the_binary_with_separate_approval(self):
+        import standard_gateway_journal as journal
+        previous, current, chart = self.refresh_example()
+        old, _, _, _, before = previous
+        binary, values, manifest, live, active = current
+        params = dict(artifact=gw.binary_artifact(old), chart=chart, binary=binary)
+        _, again = gw.prepare_binary(self.plan, values, manifest, live, confirmed=active, **params)
+        self.assertEqual(again['previousBinary'], active)
+        state = dict(plan=self.plan, confirmed=active, previousBinary=before,
+                     binarySHA256=gw.digest(binary), status='ACTIVE')
+        self.assertEqual(journal._target(state, 'binary'), (3, None))
+        self.assertEqual(journal._target(state, 'rollback'), (3, before['revision']))
+        for action in ('labels', 'selector'):
+            self.assertRaises(ValueError, journal._target, state, action)
+        args = state, 'a'*32, 'binary', 'b'*64, 'c'*64, gw.digest(again)
+        self.assertRaises(ValueError, journal._intent, *args)
+        artifact = gw.digest(gw.binary_artifact(again))
+        intent = journal._intent(*args, artifact)
+        self.assertEqual(intent['artifactSHA256'], artifact)
+        self.assertEqual(intent['fromReceiptSHA256'], gw.digest(active))
+        for status in ('PENDING', 'CHECK_ORIGINAL', 'FAILED', 'REVERSING', 'READY'):
+            self.assertRaises(ValueError, journal._target, dict(state, status=status), 'binary')
+
+    def test_refresh_rejects_changed_service_chart_route_source_or_artifact(self):
+        previous, current, chart = self.refresh_example()
+        old, values, manifest, live, before = previous
+        target = gw.binary_artifact(current[0])
+        kwargs = dict(confirmed=before, binary=old, artifact=target, chart=chart)
+        for change in (dict(artifact=dict(target, image=old['image'])),
+                       dict(artifact=dict(target, elfSHA256=old['elfSHA256'])),
+                       dict(artifact=dict(target, image=target['image'].replace('render.invalid', 'foreign.invalid'))),
+                       dict(artifact=dict(target, chartSHA256=gw.chart_digest({})), chart={}),
+                       dict(confirmed=dict(before, revision=before['revision']+1)),
+                       dict(binary=dict(old, tlsSecret='another')),
+                       dict(binary=None)):
+            self.assertRaises(ValueError, gw.prepare_binary, self.plan, values, manifest, live, **dict(kwargs, **change))
+        changed = deepcopy(live)
+        env = changed['pods']['items'][0]['spec']['containers'][0]['env']
+        env.append(dict(env[0]))
+        self.assertRaises(ValueError, gw.prepare_binary, self.plan, values, manifest, changed, **kwargs)
+        changed = deepcopy(live)
+        changed['services']['items'][0]['spec']['selector'] = gw._labels(self.name)[0]
+        self.assertRaises(ValueError, gw.prepare_binary, self.plan, values, manifest, changed, **kwargs)
+        changed = deepcopy(live)
+        changed['history'][0]['description'] = 'edited'
+        self.assertRaises(ValueError, gw.prepare_binary, self.plan, values, manifest, changed, **kwargs)
+
+    def test_refresh_rollback_returns_only_to_last_active_binary_and_can_update_again(self):
+        import standard_gateway_journal as journal
+        previous, current, chart = self.refresh_example()
+        old, old_values, original, prior, before = previous
+        binary, values, manifest, live, active = current
+        kwargs = dict(confirmed=active, binary=binary, target_revision=before['revision'],
+                      target_manifest=original, target_values=old_values, target_binary=old)
+        for change in (dict(target_binary=None), dict(target_binary=binary), dict(target_revision=9),
+                       dict(target_manifest=manifest), dict(target_values=values)):
+            self.assertRaises(ValueError, gw.prepare_rollback, self.plan, values, manifest, live, **dict(kwargs, **change))
+        intent = gw.prepare_rollback(self.plan, values, manifest, live, **kwargs)
+        restored = self.rolled(deepcopy(prior), 4)
+        restored['history'] = self.history_rows(12, 10)
+        args = self.plan, intent, 12, old_values, original, restored
+        self.assertRaises(ValueError, gw.verify_rollback, *args)
+        self.assertRaises(ValueError, gw.verify_rollback, *args, binary=binary)
+        point = gw.verify_rollback(*args, binary=old)
+        self.assertEqual(point['bindingSHA256'], gw.digest(old))
+        state = dict(plan=self.plan, confirmed=point, binarySHA256=gw.digest(old), status='ACTIVE')
+        self.assertRaises(ValueError, journal._target, state, 'rollback')
+        self.assertEqual(journal._target(state, 'binary'), (3, None))
+        _, retried = gw.prepare_binary(self.plan, old_values, original, restored, confirmed=point,
+                                       binary=old, chart=chart, artifact=gw.binary_artifact(binary))
+        self.assertNotEqual(gw.digest(retried), gw.digest(binary))
+
+    def test_refresh_request_fixes_artifact_scope(self):
+        import standard_gateway_site as site
+        old, _, _, _, _ = self.binary_example()
+        target = gw.binary_artifact(old)
+        request = dict(action='binary', requestID='7'*32, artifact=target)
+        site._request('preview', request, None)
+        for changed in (dict(request, action='selector'), dict(request, action='rollback'),
+                        dict(request, artifact=dict(target, elfSHA256='0'*64)),
+                        dict(request, artifact=dict(target, environment=old['environment'])),
+                        dict(request, artifact=dict(target, image=None))):
+            self.assertRaises(ValueError, site._request, 'preview', changed, None)
+        self.assertRaises(ValueError, site._request, 'preview', request, gw.digest(request))
+        for status in ('READY', 'PENDING', 'CHECK_ORIGINAL', 'FAILED'):
+            self.assertRaises(ValueError, site._inputs, None, dict(status=status), 'binary',
+                              None, target, request, preview=True)
+
+    def test_refresh_history_extends_only_for_a_confirmed_request(self):
+        import standard_gateway_helm as adapter
+        start = self.plan['original']['revision']
+        self.assertEqual(adapter._history_limits(start, dict(confirmed=None)), (start, start+6))
+        revision = start + 9
+        state = dict(confirmed=dict(stage=3, revision=revision), pending=None)
+        self.assertEqual(adapter._history_limits(start, state), (revision, revision))
+        state['pending'] = dict(revision=revision+1)
+        self.assertEqual(adapter._history_limits(start, state), (revision, revision+1))
+        rows = self.history_rows(revision+1)
+        self.assertEqual(adapter._revision(rows, revision), revision+1)
+        self.assertRaises(ValueError, adapter._revision, rows[1:], revision)
+        state['pending']['revision'] += 1
+        self.assertRaises(ValueError, adapter._history_limits, start, state)
+
     def test_binary_preserves_sparse_user_values_and_checks_actual_bindings(self):
         del self.values['runtime']
         for key in ('agentNamespace', 'agentServiceAccount'):

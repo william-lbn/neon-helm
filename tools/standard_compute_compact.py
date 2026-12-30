@@ -280,37 +280,61 @@ def geometry(spec, vm, physical, envelope=None):
     return cpu, mib, slot, pod
 
 
-def native_budget(spec, native, assembly):
-    """Mirror the Guest's ordinary-page startup accounting before accepting an order."""
+def startup_charge(spec, native):
+    """Guest accounting in bytes for the immutable helper and its four startup maps."""
     require(positive(native["pg_major"]) == positive(spec["postgresVersion"])
             and positive(native["array_helper_protocol_version"]) == 1 and "array_provider" not in native,
             "Expected the ordinary native helper")
+    address, lock, reserve = (decimal(native["array_helper_" + name + "_bytes"])
+                              for name in ("address_space_max", "memlock_upper", "reserve"))
+    page = positive(native["page_bytes"])
+    elements = native["element_bytes"]
+    require(page == 4096 and type(elements) is list and len(elements) == 4 and
+            page <= lock <= MIB and lock < address < reserve and address >= MIB and
+            address % page == lock % page == reserve % page == 0, "Invalid ordinary helper memory contract")
+    start, remainder = divmod(positive(spec["budget"]["bootstrap_buffer_bytes"]), 8192)
+    require(start > 0 and not remainder, "Invalid startup buffer count")
+    # The four allocations are mapped separately. Rounding the sum undercounts partial pages.
+    initial = sum(((start * positive(width) + page - 1) // page) * page for width in elements)
+    return positive(initial + reserve)
+
+
+def bind_startup_partition(shape, native):
+    """Issue a new shape before signing. Never resize a signed descriptor during projection."""
+    spec = deepcopy(shape)
+    require("arrayHelper" not in spec, "Cannot replace a signed helper binding")
+    split = spec["split"]
+    current = decimal(split["initial_arrays_memory_max_bytes"])
+    private = decimal(split["private_memory_max_bytes"])
+    normal = decimal(spec["resourceLimits"]["memory_max_bytes"])
+    required = startup_charge(spec, native)
+    capacity = max(current, ((required + GRANULE - 1) // GRANULE) * GRANULE)
+    require(current % GRANULE == private % GRANULE == normal % GRANULE == 0 and
+            private + capacity <= normal, "Startup partition exceeds the normal memory budget")
+    split["initial_arrays_memory_max_bytes"] = str(capacity)
+    spec["arrayHelper"] = {name: native[name] for name in ARRAY_BINDING}
+    return spec
+
+
+ARRAY_BINDING = ("array_helper_address_space_max_bytes", "array_helper_memlock_upper_bytes",
+                 "array_helper_reserve_bytes", "array_helper_elf_sha256")
+
+
+def native_budget(spec, native, assembly):
+    """A compact release can choose a split, never the installed helper's limits or executable."""
     if "verified_helper" in assembly:
         helper = assembly["verified_helper"]
         require(helper["path"] == native["array_helper_path"] and helper["sha256"] == native["array_helper_elf_sha256"]
                 and positive(helper["protocol_version"]) == 1, "Installed helper differs from the Guest")
     policy = deepcopy(native)
-    # Only a digest-bound release may change this group. A site selection cannot set it.
     if "arrayHelper" in spec:
         limits = spec["arrayHelper"]
-        keys(limits, "array_helper_address_space_max_bytes array_helper_memlock_upper_bytes "
-                     "array_helper_reserve_bytes array_helper_elf_sha256")
-        require(pinned(limits["array_helper_elf_sha256"]) and
-                limits["array_helper_elf_sha256"] == native["array_helper_elf_sha256"],
-                "Helper budget belongs to a different executable")
-        policy.update(limits)
-    address, lock, reserve = (decimal(policy["array_helper_" + name + "_bytes"])
-                              for name in ("address_space_max", "memlock_upper", "reserve"))
-    page = positive(policy["page_bytes"])
-    elements = policy["element_bytes"]
-    require(page == 4096 and type(elements) is list and len(elements) == 4 and
-            page <= lock <= MIB and lock < address < reserve and address >= MIB and
-            address % page == lock % page == reserve % page == 0, "Invalid ordinary helper memory contract")
-    start = positive(spec["budget"]["bootstrap_buffer_bytes"]) // 8192
-    # The four allocations are mapped separately. Rounding the sum undercounts partial pages.
-    initial = sum(((start * positive(width) + page - 1) // page) * page for width in elements)
-    require(initial + reserve <= decimal(spec["split"]["initial_arrays_memory_max_bytes"]),
+        keys(limits, " ".join(ARRAY_BINDING))
+        require(pinned(limits["array_helper_elf_sha256"]) and all(limits[k] == native[k] for k in ARRAY_BINDING),
+                "Compact release cannot modify the installed helper")
+    require(startup_charge(spec, native) <= decimal(spec["split"]["initial_arrays_memory_max_bytes"]),
             "Ordinary startup arrays and helper exceed the selected split")
+    start = spec["budget"]["bootstrap_buffer_bytes"] // 8192
     policy.update(build_manifest_sha256=assembly["native_birth_manifest_sha256"],
                   max_buffers=spec["budget"]["maximum_buffer_bytes"] // 8192, startup_buffers=start)
     return policy

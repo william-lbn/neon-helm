@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import unittest
 
-from standard_compute_compact import MIB, project, verify_build
+from standard_compute_compact import MIB, bind_startup_partition, project, verify_build
 
 
 def inputs(pg=17, cpu=500, mib=1024, version=2):
@@ -62,17 +62,40 @@ class CompactRelease(unittest.TestCase):
                                                sha256=native["array_helper_elf_sha256"])
         return base, choice, material
 
-    def test_array_group_follows_selected_release_for_each_major(self):
+    @staticmethod
+    def native(row):
+        assets = row["creation"]["vm"]["generic_guest"]["policy_templates"]["templates"]
+        policy, = [e["policy"] for e in assets if e["asset"] == "dsga-native-birth.json"]
+        return policy
+
+    def test_project_rejects_different_helper_even_if_it_fits(self):
         for pg in (17, 18):
             base, choice, material = self.array_case(pg)
-            before = deepcopy((base, material))
-            result, _ = project(base, choice, material)
-            assets = result["releases"][-1]["creation"]["vm"]["generic_guest"]["policy_templates"]["templates"]
-            native, = [t["policy"] for t in assets if t["asset"] == "dsga-native-birth.json"]
-            for k, v in material[0]["shape"]["arrayHelper"].items():
-                self.assertEqual(native[k], v)
-            self.assertEqual((native["startup_buffers"], native["max_buffers"]), (256, 1024))
-            self.assertEqual(before, (base, material))
+            with self.assertRaisesRegex(ValueError, "cannot modify the installed helper"):
+                project(base, choice, material)
+
+    def test_partition_keeps_pilot_template_and_total_memory(self):
+        for pg in (17, 18):
+            base, choice, material = self.array_case(pg)
+            row, = [r for r in base["releases"] if r["creation"]["postgres_version"] == pg
+                    and r["creation"]["flavor_id"] == "standard"]
+            original = self.native(row)
+            raw = material[0]["shape"]
+            del raw["arrayHelper"]
+            before = deepcopy((base, raw))
+            result = bind_startup_partition(raw, original)
+            self.assertEqual(before, (base, raw))
+            material[0]["shape"] = result
+            projected, _ = project(base, choice, material)
+            actual = self.native(projected["releases"][-1])
+            mutable = {"build_manifest_sha256", "max_buffers", "startup_buffers"}
+            self.assertEqual({k:v for k,v in actual.items() if k not in mutable},
+                             {k:v for k,v in original.items() if k not in mutable})
+            self.assertEqual(result["resourceLimits"], raw["resourceLimits"])
+            self.assertEqual(result["memoryMiB"], raw["memoryMiB"])
+            self.assertEqual(result["runnerMemoryBytes"], raw["runnerMemoryBytes"])
+            self.assertEqual(result["split"]["private_memory_max_bytes"], raw["split"]["private_memory_max_bytes"])
+            self.assertEqual(int(result["split"]["initial_arrays_memory_max_bytes"]), 67*MIB + 65536)
 
     def test_inherited_helper_cannot_overrun_compact_split(self):
         base, choice, material = self.array_case()
@@ -81,24 +104,46 @@ class CompactRelease(unittest.TestCase):
             project(base, choice, material)
 
     def test_boundary_uses_four_individually_rounded_maps(self):
+        from standard_compute_compact import startup_charge
         base, choice, material = self.array_case()
         spec = material[0]["shape"]
+        native = self.native(next(r for r in base["releases"] if r["creation"]["flavor_id"] == "standard" and r["creation"]["postgres_version"] == 17))
         # For 256 buffers the four maps occupy 4, 512, 1 and 2 pages.
-        reserve = 48*MIB - (4 + 512 + 1 + 2)*4096
-        spec["arrayHelper"]["array_helper_reserve_bytes"] = str(reserve)
-        project(base, choice, material)
-        spec["arrayHelper"]["array_helper_reserve_bytes"] = str(reserve + 4096)
-        with self.assertRaisesRegex(ValueError, "exceed the selected split"):
-            project(base, choice, material)
+        self.assertEqual(startup_charge(spec, native), int(native["array_helper_reserve_bytes"]) + 519*4096)
 
     def test_rounding_happens_before_summing_nonintegral_maps(self):
+        from standard_compute_compact import startup_charge
         base, choice, material = self.array_case()
         spec = material[0]["shape"]
         spec["budget"]["bootstrap_buffer_bytes"] = 257*8192
-        # The aggregate occupies 521 pages when rounded once, but the four maps require 523.
-        spec["arrayHelper"]["array_helper_reserve_bytes"] = str(48*MIB - 522*4096)
-        with self.assertRaisesRegex(ValueError, "exceed the selected split"):
-            project(base, choice, material)
+        native = self.native(next(r for r in base["releases"] if r["creation"]["flavor_id"] == "standard" and r["creation"]["postgres_version"] == 17))
+        self.assertEqual(startup_charge(spec, native), int(native["array_helper_reserve_bytes"]) + 523*4096)
+
+    def test_preserve_larger_partition_and_reject_overcommit(self):
+        base, choice, material = self.array_case()
+        spec = material[0]["shape"]
+        native = self.native(next(r for r in base["releases"] if r["creation"]["flavor_id"] == "standard" and r["creation"]["postgres_version"] == 17))
+        del spec["arrayHelper"]
+        spec["split"]["initial_arrays_memory_max_bytes"] = str(112*MIB)
+        issued = bind_startup_partition(spec, native)
+        self.assertEqual(issued["split"], spec["split"])
+        with self.assertRaises(ValueError):
+            bind_startup_partition(issued, native)
+        spec["split"]["initial_arrays_memory_max_bytes"] = str(48*MIB)
+        spec["resourceLimits"]["memory_max_bytes"] = str(176*MIB)
+        with self.assertRaisesRegex(ValueError, "exceeds the normal memory budget"):
+            bind_startup_partition(spec, native)
+
+    def test_charge_follows_original_helper_and_selected_buffer_count(self):
+        base, choice, material = self.array_case()
+        spec = material[0]["shape"]
+        native = self.native(next(r for r in base["releases"] if r["creation"]["flavor_id"] == "standard" and r["creation"]["postgres_version"] == 17))
+        native.update(spec.pop("arrayHelper"))
+        spec["budget"]["bootstrap_buffer_bytes"] = 4*MIB
+        spec["split"]["initial_arrays_memory_max_bytes"] = str(24*MIB)
+        issued = bind_startup_partition(spec, native)
+        self.assertEqual(int(issued["split"]["initial_arrays_memory_max_bytes"]), 37*MIB + 65536)
+        self.assertEqual(issued["arrayHelper"]["array_helper_reserve_bytes"], str(33*MIB))
 
     def test_helper_contract_is_complete_and_canonical(self):
         for k, v in (("address_space_max", str(33*MIB)), ("memlock_upper", "04096"),

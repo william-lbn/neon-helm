@@ -44,6 +44,94 @@ def inputs(pg=17, cpu=500, mib=1024, version=2):
 
 
 class CompactRelease(unittest.TestCase):
+    @staticmethod
+    def array_case(pg=17):
+        base, choice, material = inputs(pg)
+        spec = material[0]["shape"]
+        spec["split"]["initial_arrays_memory_max_bytes"] = str(48*MIB)
+        spec["budget"]["maximum_buffer_bytes"] = 8*MIB
+        row, = [r for r in base["releases"] if r["creation"]["postgres_version"] == pg
+                and r["creation"]["flavor_id"] == "standard"]
+        assets = row["creation"]["vm"]["generic_guest"]["policy_templates"]["templates"]
+        native, = [t["policy"] for t in assets if t["asset"] == "dsga-native-birth.json"]
+        spec["arrayHelper"] = dict(array_helper_address_space_max_bytes=str(32*MIB),
+                                   array_helper_memlock_upper_bytes=str(MIB),
+                                   array_helper_reserve_bytes=str(33*MIB),
+                                   array_helper_elf_sha256=native["array_helper_elf_sha256"])
+        material[1]["verified_helper"] = dict(protocol_version=1, path=native["array_helper_path"],
+                                               sha256=native["array_helper_elf_sha256"])
+        return base, choice, material
+
+    def test_array_group_follows_selected_release_for_each_major(self):
+        for pg in (17, 18):
+            base, choice, material = self.array_case(pg)
+            before = deepcopy((base, material))
+            result, _ = project(base, choice, material)
+            assets = result["releases"][-1]["creation"]["vm"]["generic_guest"]["policy_templates"]["templates"]
+            native, = [t["policy"] for t in assets if t["asset"] == "dsga-native-birth.json"]
+            for k, v in material[0]["shape"]["arrayHelper"].items():
+                self.assertEqual(native[k], v)
+            self.assertEqual((native["startup_buffers"], native["max_buffers"]), (256, 1024))
+            self.assertEqual(before, (base, material))
+
+    def test_inherited_helper_cannot_overrun_compact_split(self):
+        base, choice, material = self.array_case()
+        del material[0]["shape"]["arrayHelper"]
+        with self.assertRaisesRegex(ValueError, "exceed the selected split"):
+            project(base, choice, material)
+
+    def test_boundary_uses_four_individually_rounded_maps(self):
+        base, choice, material = self.array_case()
+        spec = material[0]["shape"]
+        # For 256 buffers the four maps occupy 4, 512, 1 and 2 pages.
+        reserve = 48*MIB - (4 + 512 + 1 + 2)*4096
+        spec["arrayHelper"]["array_helper_reserve_bytes"] = str(reserve)
+        project(base, choice, material)
+        spec["arrayHelper"]["array_helper_reserve_bytes"] = str(reserve + 4096)
+        with self.assertRaisesRegex(ValueError, "exceed the selected split"):
+            project(base, choice, material)
+
+    def test_rounding_happens_before_summing_nonintegral_maps(self):
+        base, choice, material = self.array_case()
+        spec = material[0]["shape"]
+        spec["budget"]["bootstrap_buffer_bytes"] = 257*8192
+        # The aggregate occupies 521 pages when rounded once, but the four maps require 523.
+        spec["arrayHelper"]["array_helper_reserve_bytes"] = str(48*MIB - 522*4096)
+        with self.assertRaisesRegex(ValueError, "exceed the selected split"):
+            project(base, choice, material)
+
+    def test_helper_contract_is_complete_and_canonical(self):
+        for k, v in (("address_space_max", str(33*MIB)), ("memlock_upper", "04096"),
+                     ("reserve", str(33*MIB + 1)), ("reserve", True), ("memlock_upper", str(2*MIB))):
+            base, choice, material = self.array_case()
+            material[0]["shape"]["arrayHelper"]["array_helper_" + k + "_bytes"] = v
+            with self.assertRaises(ValueError):
+                project(base, choice, material)
+        for key in list(self.array_case()[2][0]["shape"]["arrayHelper"]):
+            base, choice, material = self.array_case()
+            del material[0]["shape"]["arrayHelper"][key]
+            with self.assertRaises(ValueError):
+                project(base, choice, material)
+
+    def test_helper_is_bound_to_both_guest_and_template(self):
+        for key, value in (("protocol_version", 2), ("path", "/another"), ("sha256", "c"*64)):
+            base, choice, material = self.array_case()
+            material[1]["verified_helper"][key] = value
+            with self.assertRaises(ValueError):
+                project(base, choice, material)
+        base, choice, material = self.array_case()
+        material[0]["shape"]["arrayHelper"]["array_helper_elf_sha256"] = "c"*64
+        with self.assertRaises(ValueError):
+            project(base, choice, material)
+
+    def test_site_and_release_cannot_override_native_layout(self):
+        for n in (0, 1):
+            base, choice, material = self.array_case()
+            target = (choice, material[0]["shape"]["arrayHelper"])[n]
+            target["element_bytes"] = [1]*4
+            with self.assertRaises(ValueError):
+                project(base, choice, material)
+
     def test_both_majors_inherit_authority_and_distinct_resources(self):
         for pg, cpu, mib, version in ((17, 500, 1024, 1), (18, 750, 1280, 2)):
             base, choice, material = inputs(pg, cpu, mib, version)

@@ -150,7 +150,12 @@ def released(path, pin, request):
     inputs, _ = document(directory / "assembly-inputs.json", files["assembly-inputs.json"])
     readback, _ = document(directory / "normal-readback.json", files["normal-readback.json"])
     system, _ = document(directory / "dsga-normal-system-source.json", assembly["system_manifest_sha256"])
-    document(directory / "native-build.json", assembly["native_birth_manifest_sha256"])
+    native, _ = document(directory / "native-build.json", assembly["native_birth_manifest_sha256"])
+    helper = native["array_helper"]
+    require(positive(native["pg_major"]) == positive(release["shape"]["postgresVersion"])
+            and native["runtime_closure"]["system_manifest_sha256"] == assembly["system_manifest_sha256"]
+            and positive(helper["protocol_version"]) == 1 and pinned(helper["sha256"]),
+            "Compact native helper or system manifest differs from the selected build")
     for role in ("guest", "kernel"):
         # The exact registry response bytes, not a JSON re-encoding.
         name = role + "ManifestSHA256"
@@ -165,7 +170,7 @@ def released(path, pin, request):
         observations, _ = document(directory / "runner-observations.json", release["runnerObservationsSHA256"])
         # Do not modify the signed receipt or let the request set the memory budget.
         assembly = dict(assembly, runner_envelope=runner_envelope(release, observations, directory))
-    return release, assembly, pin
+    return release, dict(assembly, verified_helper=helper), pin
 
 
 def verify_build(release, assembly, inputs, readback, system):
@@ -227,7 +232,7 @@ def ordinary_hstates(pools):
 
 def geometry(spec, vm, physical, envelope=None):
     keys(spec, "id postgresVersion cpuMilli memoryMiB memorySlotBytes runnerMemoryBytes budget "
-               "resourceLimits compactBoot postgresBirth split")
+               "resourceLimits compactBoot postgresBirth split" + (" arrayHelper" if "arrayHelper" in spec else ""))
     cpu, mib, slot = (positive(spec[k]) for k in ("cpuMilli", "memoryMiB", "memorySlotBytes"))
     mem, pod = mib * MIB, positive(spec["runnerMemoryBytes"])
     require(compact_cpu(cpu) and mib < 1 << 31 and slot % (8*MIB) == 0
@@ -273,6 +278,42 @@ def geometry(spec, vm, physical, envelope=None):
     require(private % GRANULE == arrays % GRANULE == 0 and private + arrays <= normal
             and decimal(split["private_pids_max_tasks"]) < tasks, "Root role ceilings exceed the approved limit")
     return cpu, mib, slot, pod
+
+
+def native_budget(spec, native, assembly):
+    """Mirror the Guest's ordinary-page startup accounting before accepting an order."""
+    require(positive(native["pg_major"]) == positive(spec["postgresVersion"])
+            and positive(native["array_helper_protocol_version"]) == 1 and "array_provider" not in native,
+            "Expected the ordinary native helper")
+    if "verified_helper" in assembly:
+        helper = assembly["verified_helper"]
+        require(helper["path"] == native["array_helper_path"] and helper["sha256"] == native["array_helper_elf_sha256"]
+                and positive(helper["protocol_version"]) == 1, "Installed helper differs from the Guest")
+    policy = deepcopy(native)
+    # Only a digest-bound release may change this group. A site selection cannot set it.
+    if "arrayHelper" in spec:
+        limits = spec["arrayHelper"]
+        keys(limits, "array_helper_address_space_max_bytes array_helper_memlock_upper_bytes "
+                     "array_helper_reserve_bytes array_helper_elf_sha256")
+        require(pinned(limits["array_helper_elf_sha256"]) and
+                limits["array_helper_elf_sha256"] == native["array_helper_elf_sha256"],
+                "Helper budget belongs to a different executable")
+        policy.update(limits)
+    address, lock, reserve = (decimal(policy["array_helper_" + name + "_bytes"])
+                              for name in ("address_space_max", "memlock_upper", "reserve"))
+    page = positive(policy["page_bytes"])
+    elements = policy["element_bytes"]
+    require(page == 4096 and type(elements) is list and len(elements) == 4 and
+            page <= lock <= MIB and lock < address < reserve and address >= MIB and
+            address % page == lock % page == reserve % page == 0, "Invalid ordinary helper memory contract")
+    start = positive(spec["budget"]["bootstrap_buffer_bytes"]) // 8192
+    # The four allocations are mapped separately. Rounding the sum undercounts partial pages.
+    initial = sum(((start * positive(width) + page - 1) // page) * page for width in elements)
+    require(initial + reserve <= decimal(spec["split"]["initial_arrays_memory_max_bytes"]),
+            "Ordinary startup arrays and helper exceed the selected split")
+    policy.update(build_manifest_sha256=assembly["native_birth_manifest_sha256"],
+                  max_buffers=spec["budget"]["maximum_buffer_bytes"] // 8192, startup_buffers=start)
+    return policy
 
 
 def project(catalog, selection, material):
@@ -333,10 +374,7 @@ def project(catalog, selection, material):
                                                 boot_memory_upper_bytes=limits["system_memory_max_bytes"])
     policy["dsga-normal-split.json"].update(spec["split"], physical_profile_id=physical["profile_id"])
     native = policy["dsga-native-birth.json"]
-    require(native["pg_major"] == pg and native["array_helper_protocol_version"] == 1,
-            "Original native helper differs")
-    native.update(build_manifest_sha256=assembly["native_birth_manifest_sha256"],
-                  max_buffers=budget["maximum_buffer_bytes"]//8192, startup_buffers=budget["bootstrap_buffer_bytes"]//8192)
+    native.update(native_budget(spec, native, assembly))
     row.pop("compute_sizing", None)
     row.update(default_flavor=False, bounds=dict(min_cpu_milli=cpu, max_cpu_milli=cpu,
                                                 min_memory_mib=mib, max_memory_mib=mib))

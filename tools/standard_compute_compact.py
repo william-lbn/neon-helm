@@ -212,6 +212,19 @@ def verify_build(release, assembly, inputs, readback, system):
             "Compact OCI readback differs from the release")
 
 
+def ordinary_hstates(pools):
+    # The approved kernel, not the site's default VM, determines the hstates.
+    # Match resourceguard.Limits validation. Ordinary memory reserves no huge pages.
+    require(type(pools) is list and 1 <= len(pools) <= 32, "Invalid HugeTLB inventory")
+    previous = 0
+    for pool in pools:
+        keys(pool, "page_size_kb pages")
+        size = decimal(pool["page_size_kb"])
+        require(previous < size <= ((1 << 64) - 1) // 1024 and pool["pages"] == "0",
+                "Invalid or nonzero ordinary HugeTLB pool")
+        previous = size
+
+
 def geometry(spec, vm, physical, envelope=None):
     keys(spec, "id postgresVersion cpuMilli memoryMiB memorySlotBytes runnerMemoryBytes budget "
                "resourceLimits compactBoot postgresBirth split")
@@ -247,11 +260,9 @@ def geometry(spec, vm, physical, envelope=None):
                  "pids_max_tasks huge_pools")
     normal, outside, system, tasks, address = (decimal(limits[k]) for k in ("memory_max_bytes",
         "outside_upper_bytes", "system_memory_max_bytes", "pids_max_tasks", "address_space_max_bytes"))
-    require(limits["huge_pools"] == vm["resource_limits"]["huge_pools"] and
-            len(limits["huge_pools"]) == 2 and
-            {pool["page_size_kb"] for pool in limits["huge_pools"]} == {"2048", "1048576"} and
-            all(pool["pages"] == "0" for pool in limits["huge_pools"]) and
-            normal % GRANULE == system % GRANULE == address % GRANULE == minimum % slot == 0 and
+    ordinary_hstates(vm["resource_limits"]["huge_pools"])
+    ordinary_hstates(limits["huge_pools"])
+    require(normal % GRANULE == system % GRANULE == address % GRANULE == minimum % slot == 0 and
             low % 8192 == high % 8192 == 0 and 16 * 8192 <= low <= high and low <= normal and
             high // 8192 <= ((1 << 31) - 1) // 2 and 0 < (minimum - reserve) // 1024 < 1 << 31 and
             reserve + high <= minimum <= mem and system <= outside and normal + outside <= minimum

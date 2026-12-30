@@ -74,6 +74,53 @@ class CompactRelease(unittest.TestCase):
             self.assertEqual(binding["kernel"], vm["kernel_image"])
             self.assertEqual(binding["nativeSHA256"], "3"*64)
 
+    def test_compact_pools_follow_approved_kernel_independently_for_each_major(self):
+        for pg, sizes in ((17, ["2048"]), (18, ["64", "2048", "1048576"])):
+            base, choice, material = inputs(pg)
+            approved = [dict(page_size_kb=size, pages="0") for size in sizes]
+            material[0]["shape"]["resourceLimits"]["huge_pools"] = approved
+            before = deepcopy((base, choice, material))
+            result, _ = project(base, choice, material)
+            actual = result["releases"][-1]["creation"]["vm"]["resource_limits"]["huge_pools"]
+            self.assertEqual(actual, approved)
+            self.assertEqual(result["releases"][:-1], base["releases"])
+            actual[0]["pages"] = "1"
+            self.assertEqual((base, choice, material), before)
+
+    def test_invalid_hstate_inventory_is_never_normalized(self):
+        pool = dict(page_size_kb="2048", pages="0")
+        for invalid in (None, [], {}, [None], [pool, pool], [pool, dict(pool, page_size_kb="64")],
+                        [dict(pool, page_size_kb=str(i)) for i in range(1, 34)],
+                        [dict(pool, extra=True)], [dict(pages="0")], [dict(page_size_kb="2048")]):
+            base, choice, material = inputs()
+            material[0]["shape"]["resourceLimits"]["huge_pools"] = invalid
+            with self.assertRaises(ValueError):
+                project(base, choice, material)
+
+    def test_compact_hstate_size_must_be_canonical_and_fit_bytes(self):
+        for size in ("0", "01", "-1", "+1", "1.0", "2048 ", 2048, True, str(1 << 54)):
+            base, choice, material = inputs()
+            material[0]["shape"]["resourceLimits"]["huge_pools"] = [dict(page_size_kb=size, pages="0")]
+            with self.assertRaises(ValueError):
+                project(base, choice, material)
+
+    def test_ordinary_pools_never_accept_a_reservation_or_implicit_zero(self):
+        for count in ("1", "-1", "00", "", 0, False, None):
+            base, choice, material = inputs()
+            material[0]["shape"]["resourceLimits"]["huge_pools"][0]["pages"] = count
+            with self.assertRaises(ValueError):
+                project(base, choice, material)
+
+    def test_site_cannot_override_approved_hstates_or_reuse_reserved_memory(self):
+        base, choice, material = inputs()
+        with self.assertRaises(ValueError):
+            project(base, dict(choice, huge_pools=[dict(page_size_kb="2048", pages="0")]), material)
+        row, = (r for r in base["releases"] if r["creation"]["postgres_version"] == choice["postgresVersion"]
+                and r["creation"]["flavor_id"] == "standard")
+        row["creation"]["vm"]["resource_limits"]["huge_pools"][0]["pages"] = "1"
+        with self.assertRaises(ValueError):
+            project(base, choice, material)
+
     def test_selection_cannot_supply_site_values_or_another_major(self):
         base, choice, material = inputs()
         for patch in (dict(postgresVersion=18), dict(id="other"), dict(region="unapproved"),

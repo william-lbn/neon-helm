@@ -247,21 +247,189 @@ def offline(command, cwd, env, data=None):
                           stdout=subprocess.PIPE).stdout
 
 
-def verify_control(api, folder, env, sources, all_rows):
+def _reader_passed(output, case):
+    lines = output.decode().splitlines()
+    return (lines.count('=== RUN   ' + case) == 1 and
+            sum(line.startswith('--- PASS: ' + case + ' (') for line in lines) == 1 and
+            not any(line.startswith(('--- SKIP:', '--- FAIL:')) for line in lines)
+            and lines[-1:] == ['PASS'])
+
+
+def verify_control(api, folder, env, sources, all_rows, *, reader=None):
     case = 'TestOriginalCompactComputeRelease'
+    work = dict(env, NEON_COMPACT_PROOF_DIRECTORY=str(folder))
+    for name, content in dict(sources, installed=encode(all_rows)).items():
+        with (folder / (name + '.json')).open('xb') as fd:
+            fd.write(content)
+    if reader is not None:
+        # Same overlay, compiled alongside the control module on the build host.
+        # A Go test binary returns zero for an empty match. Inspect the event names.
+        report = offline([reader, '-test.v', '-test.run=^' + case + '$', '-test.count=1'], folder, work)
+        require(_reader_passed(report, case), 'Control reader did not verify the original record')
+        return
     overlay = folder / 'overlay.json'
     target = api / 'internal/control/compute_compact_release_overlay_test.go'
     require(not target.exists() and not target.is_symlink(), 'Do not replace a tracked control test')
     overlay.write_bytes(encode(dict(Replace={
         str(target): str(TOOLS / 'compute-profile-proof/compact_test.go.txt')})))
-    for name, content in dict(sources, installed=encode(all_rows)).items():
-        with (folder / (name + '.json')).open('xb') as fd:
-            fd.write(content)
     raw = offline(['go', 'test', '-json', '-mod=readonly', '-overlay', str(overlay), '-count=1',
-                   '-run', '^'+case+'$', './internal/control'], api, dict(env, NEON_COMPACT_PROOF_DIRECTORY=str(folder)))
+                   '-run', '^'+case+'$', './internal/control'], api, work)
     events = [json.loads(s) for s in raw.splitlines()]
     require([e['Action'] for e in events if e.get('Test') == case and e['Action'] in ('run', 'pass', 'fail', 'skip')]
             == ['run', 'pass'], 'Control parser did not verify the original record')
+
+
+def _verified_profiles(lock, raw_lock, template, manifest, approval, api, env, verifier, reader, tmp):
+    # One verifier for the package and the active site. Reusing measurements
+    # requires their original authority, bytes and complete operation identity.
+    release = lock['dualFlavorRelease']
+    desc, _ = document(manifest, approval)
+    keys(desc, 'apiVersion sourceLockSHA256 controlCommit profiles')
+    entries = desc['profiles']
+    parent = digest(raw_lock)
+    version = desc['apiVersion']
+    require(version in (MODE, CHOICES) and desc['sourceLockSHA256'] == parent and
+            desc['controlCommit'] == lock['controlPlaneCommit'] == release['source']['controlPlaneCommit']
+            and type(entries) is list and 1 <= len(entries) <= 32-len(STANDARD), 'Wrong base or profile count')
+    seen, rows, measured, validations = set(), [], [], []
+    installed = None
+    for index, item in enumerate(entries):
+        keys(item, 'id postgresVersion sources')
+        keys(item['sources'], SOURCES)
+        proof = {k: original(manifest.parent, v) for k, v in item['sources'].items()}
+        export_path, record, _ = proof['export']
+        keys(record, 'apiVersion controlCommit profiles')
+        require(record['apiVersion'] == 'neon-qualified-compute/v1' and record['controlCommit'] == desc['controlCommit']
+                and len(record['profiles']) == 1, 'Wrong original export')
+        entry, = record['profiles']
+        keys(entry, 'id postgresVersion nonce sources')
+        require(entry['id'] == item['id'] and positive(entry['postgresVersion']) == positive(item['postgresVersion'])
+                and set(entry['sources']) == ROLES, 'Exported shape differs')
+        docs = {k:original(export_path.parent, ref) for k, ref in entry['sources'].items()}
+        plan = docs['plan'][1]
+        values, payload, accepted = (proof[k][1] for k in ('values', 'payload', 'accepted'))
+        contract = values['contract']
+        public = proof['public'][1]
+        require((reader is None or (contract['image'] == release['workloadImages']['apiWorker']
+                    and values['image'] == lock['qualifiedComputePilot']['image'])) and
+                pinned(contract['publicCatalog']['sha256']) and
+                digest(proof['public'][2]) == contract['publicCatalog']['sha256'] and
+                image(contract['image'])[1] == image(release['workloadImages']['apiWorker'])[1] and
+                image(values['image'])[1] == image(lock['qualifiedComputePilot']['image'])[1],
+                'Wrong public catalog or pilot carrier')
+        pin = item['sources']['material']['sha256']
+        material = released(proof['material'][0], pin, dict(compactReleaseSHA256=pin, sourceLockSHA256=parent))
+        check_outcome(item, contract, plan, docs['plan'][2], accepted, payload, proof['operation'][1], proof['sql'][1])
+        portable, full = reconstruct(template, public, values, item, material)
+        facts = json.loads(offline([str(verifier)], api, env, encode(dict(
+            {k:v[1] for k,v in docs.items() if k != 'plan'}, nonce=entry['nonce']))), object_pairs_hook=require_document)
+        check_facts(item, full, plan, facts)
+        verify_receipts(contract, accepted, payload, proof['operation'][1], proof['sql'][1],
+                        docs['vm'][1], docs['pod'][1])
+        pg, name = identity(portable)
+        token = f'{pg}/{name}'
+        if version == CHOICES:
+            token += '/' + str(fixed_cpu(portable))
+        check_unique(seen, dict(profile=token, plan=plan['operation_uuid'], compute=facts['compute'],
+                                project=accepted['project'], operation=accepted['operation'], nonce=entry['nonce'],
+                                vm=docs['vm'][1]['metadata']['uid'], pod=docs['pod'][1]['metadata']['uid'],
+                                birth=entry['sources']['birth']['sha256'], cpu=entry['sources']['cpu']['sha256']))
+        if installed is None:
+            installed = deepcopy(public)
+        require(canonical_sha(public) == canonical_sha(dict(installed, releases=installed['releases'][:len(STANDARD)])),
+                'Profiles refer to different original sites')
+        measured.append(full)
+        rows.append(dict(row=portable, qualificationSHA256=facts['qualificationSHA256'],
+                         sources={k:v['sha256'] for k,v in item['sources'].items()},
+                         originals={k:v['sha256'] for k,v in entry['sources'].items()}))
+        folder = Path(tmp) / str(index)
+        folder.mkdir(mode=0o700)
+        validations.append((folder, dict(contract=encode(contract), candidate=values['candidateJSON'].encode(),
+            public=proof['public'][2], plan=docs['plan'][2], payload=proof['payload'][2])))
+    approved = measured_rows(version, [e['row'] for e in rows])
+    actual = measured_rows(version, measured)
+    require(approved.keys() == actual.keys(), 'Site and portable selections differ')
+    held_hashes = {}
+    for (pg, name), full in actual.items():
+        standard, = [r for r in public['releases'] if identity(r) == (pg, 'standard')]
+        require(encode(site_profile(approved[pg, name], standard)) == encode(full),
+                'Qualified CPU interval changed during site binding')
+        installed['releases'].append(full)
+        held_hashes[f'{pg}/{name}'] = canonical_sha(full)
+    for folder, inputs in validations:
+        verify_control(api, folder, env, inputs, installed, reader=reader)
+
+    return desc, rows, approved, public, held_hashes, installed
+
+
+def _proof_program(path, pin):
+    """Run only artifacts bound to the release by the caller, never paths from a trial."""
+    path = Path(path)
+    require(pinned(pin) and path.is_absolute() and path.resolve(strict=True) == path and
+            path.is_file() and 0 < path.stat().st_size <= 256 << 20 and
+            os.access(path, os.X_OK) and not path.stat().st_mode & 0o022,
+            'Invalid profile proof program')
+    with path.open('rb') as stream:
+        claim = sha256()
+        for block in iter(lambda: stream.read(1 << 20), b''):
+            claim.update(block)
+    require(claim.hexdigest() == pin, 'Unexpected profile proof program')
+    return str(path)
+
+
+def _live_base(raw, catalog):
+    """Translate image prefixes for the portability check, keeping all measured limits."""
+    public = json.loads(raw, object_pairs_hook=require_document)
+    require(pinned(catalog) and digest(raw) == catalog, 'Active catalog changed')
+    source = public['releases']
+    require(len(source) == len(STANDARD) and {identity(r) for r in source} == STANDARD,
+            'Already extended or incomplete catalog')
+    template = deepcopy(public)
+    template['releases'] = [
+        relocate(row, image(row['creation']['image'])[0].rsplit('/', 1)[0] + '/', PLACEHOLDER)
+        for row in source]
+    check_base(template, public)
+    return public, template
+
+
+def site_candidate(lock_path, manifest, public_raw, *, origin, approval, verifier, reader):
+    """Derive a site-only addition from the exact active catalog and approved births.
+
+    The caller owns the active release and the separate review pins. The evidence
+    directory only supplies inputs. This function cannot sign or edit a release
+    lock, qualify different images, copy a trial's node subset or install a chart.
+    Both programs are built offline. Keep credentials and birth records on site.
+    """
+    keys(origin, 'lockSHA256 catalogSHA256 controlCommit apiWorker pilot proofSHA256 readerSHA256')
+    require(pinned(approval) and pinned(origin['controlCommit'], 40) and
+            pinned(origin['lockSHA256']) and manifest.absolute() == manifest.resolve(strict=True),
+            'Missing review for site admission')
+    lock, raw = document(lock_path, origin['lockSHA256'])
+    release = lock['dualFlavorRelease']
+    require(lock['controlPlaneCommit'] == release['source']['controlPlaneCommit'] == origin['controlCommit']
+            and release['workloadImages']['apiWorker'] == origin['apiWorker']
+            and lock['qualifiedComputePilot']['image'] == origin['pilot']
+            and lock['controlRelease']['qualifiedComputePilot'] == lock['qualifiedComputePilot'],
+            'Different active control or qualification carrier')
+    public, template = _live_base(public_raw, origin['catalogSHA256'])
+    original_manifest, _ = document(manifest, approval)
+    proof = _proof_program(verifier, origin['proofSHA256'])
+    controller = _proof_program(reader, origin['readerSHA256'])
+    env = dict(LANG='C', HOME='/', TZ='UTC', GOMAXPROCS='2')
+    with TemporaryDirectory() as tmp:
+        observed = _verified_profiles(lock, raw, template, manifest, approval,
+                                      Path(tmp), env, proof, controller, tmp)
+    _, _, _, retained, additions, candidate = observed
+    require(canonical_sha(retained) == canonical_sha(public)
+            and document(lock_path, origin['lockSHA256'])[1] == raw
+            and document(manifest, approval)[0] == original_manifest,
+            'Reviewed profile does not belong to the current site')
+    from standard_compute_profiles import validate_additions
+    validate_additions(dict(retainedBaseSHA256=canonical_sha(public), retainedRowsSHA256=additions),
+                       public, candidate)
+    require(additions and len(candidate['releases']) == len(public['releases']) + len(additions),
+            'Incomplete profile addition')
+    return candidate
 
 
 def prepare(root, control, manifest, approval):
@@ -278,86 +446,15 @@ def prepare(root, control, manifest, approval):
             and not manifest.resolve(strict=True).is_relative_to(root.resolve(strict=True)),
             'Private manifest must be external to the release')
     manifest = manifest.resolve(strict=True)
-    desc, _ = document(manifest, approval)
-    keys(desc, 'apiVersion sourceLockSHA256 controlCommit profiles')
-    entries = desc['profiles']
-    parent = digest(raw_lock)
-    version = desc['apiVersion']
-    require(version in (MODE, CHOICES) and desc['sourceLockSHA256'] == parent and
-            desc['controlCommit'] == lock['controlPlaneCommit'] == release['source']['controlPlaneCommit']
-            and type(entries) is list and 1 <= len(entries) <= 32-len(STANDARD), 'Wrong base or profile count')
     api = control.resolve(strict=True) / 'api'
     env = dict(os.environ, GOWORK='off', GOFLAGS='', GOTOOLCHAIN='local', GOPROXY='off', GONOPROXY='none')
-    seen, rows, measured, validations = set(), [], [], []
-    installed = None
     with TemporaryDirectory() as tmp:
         verifier = Path(tmp) / 'compute-profile-proof'
         offline(['go', 'build', '-mod=readonly', '-o', str(verifier),
                  str(TOOLS / 'compute-profile-proof/main.go')], api, env)
-        for index, item in enumerate(entries):
-            keys(item, 'id postgresVersion sources')
-            keys(item['sources'], SOURCES)
-            proof = {k: original(manifest.parent, v) for k, v in item['sources'].items()}
-            export_path, record, _ = proof['export']
-            keys(record, 'apiVersion controlCommit profiles')
-            require(record['apiVersion'] == 'neon-qualified-compute/v1' and record['controlCommit'] == desc['controlCommit']
-                    and len(record['profiles']) == 1, 'Wrong original export')
-            entry, = record['profiles']
-            keys(entry, 'id postgresVersion nonce sources')
-            require(entry['id'] == item['id'] and positive(entry['postgresVersion']) == positive(item['postgresVersion'])
-                    and set(entry['sources']) == ROLES, 'Exported shape differs')
-            docs = {k:original(export_path.parent, ref) for k, ref in entry['sources'].items()}
-            plan = docs['plan'][1]
-            values, payload, accepted = (proof[k][1] for k in ('values', 'payload', 'accepted'))
-            contract = values['contract']
-            public = proof['public'][1]
-            require(pinned(contract['publicCatalog']['sha256']) and
-                    digest(proof['public'][2]) == contract['publicCatalog']['sha256'] and
-                    image(contract['image'])[1] == image(release['workloadImages']['apiWorker'])[1] and
-                    image(values['image'])[1] == image(lock['qualifiedComputePilot']['image'])[1],
-                    'Wrong public catalog or pilot carrier')
-            pin = item['sources']['material']['sha256']
-            material = released(proof['material'][0], pin, dict(compactReleaseSHA256=pin, sourceLockSHA256=parent))
-            check_outcome(item, contract, plan, docs['plan'][2], accepted, payload, proof['operation'][1], proof['sql'][1])
-            portable, full = reconstruct(template, public, values, item, material)
-            facts = json.loads(offline([str(verifier)], api, env, encode(dict(
-                {k:v[1] for k,v in docs.items() if k != 'plan'}, nonce=entry['nonce']))), object_pairs_hook=require_document)
-            check_facts(item, full, plan, facts)
-            verify_receipts(contract, accepted, payload, proof['operation'][1], proof['sql'][1],
-                            docs['vm'][1], docs['pod'][1])
-            pg, name = identity(portable)
-            token = f'{pg}/{name}'
-            if version == CHOICES:
-                token += '/' + str(fixed_cpu(portable))
-            check_unique(seen, dict(profile=token, plan=plan['operation_uuid'], compute=facts['compute'],
-                                    project=accepted['project'], operation=accepted['operation'], nonce=entry['nonce'],
-                                    vm=docs['vm'][1]['metadata']['uid'], pod=docs['pod'][1]['metadata']['uid'],
-                                    birth=entry['sources']['birth']['sha256'], cpu=entry['sources']['cpu']['sha256']))
-            if installed is None:
-                installed = deepcopy(public)
-            require(canonical_sha(public) == canonical_sha(dict(installed, releases=installed['releases'][:len(STANDARD)])),
-                    'Profiles refer to different original sites')
-            measured.append(full)
-            rows.append(dict(row=portable, qualificationSHA256=facts['qualificationSHA256'],
-                             sources={k:v['sha256'] for k,v in item['sources'].items()},
-                             originals={k:v['sha256'] for k,v in entry['sources'].items()}))
-            folder = Path(tmp) / str(index)
-            folder.mkdir(mode=0o700)
-            validations.append((folder, dict(contract=encode(contract), candidate=values['candidateJSON'].encode(),
-                public=proof['public'][2], plan=docs['plan'][2], payload=proof['payload'][2])))
-        approved = measured_rows(version, [e['row'] for e in rows])
-        actual = measured_rows(version, measured)
-        require(approved.keys() == actual.keys(), 'Site and portable selections differ')
-        held_hashes = {}
-        for (pg, name), full in actual.items():
-            standard, = [r for r in public['releases'] if identity(r) == (pg, 'standard')]
-            require(encode(site_profile(approved[pg, name], standard)) == encode(full),
-                    'Qualified CPU interval changed during site binding')
-            installed['releases'].append(full)
-            held_hashes[f'{pg}/{name}'] = canonical_sha(full)
-        for folder, inputs in validations:
-            verify_control(api, folder, env, inputs, installed)
-
+        desc, rows, approved, public, held_hashes, _ = _verified_profiles(
+            lock, raw_lock, template, manifest, approval, api, env, str(verifier), None, tmp)
+    version, parent = desc['apiVersion'], digest(raw_lock)
     require(document(lock_path, parent)[1] == raw_lock and document(manifest, approval)[0] == desc,
             'Release or approval changed')
     catalog = release['profileSHA256']['profiles/standard-site/'+TEMPLATE]

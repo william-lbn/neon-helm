@@ -10,7 +10,7 @@ from standard_compute_compact_test import inputs
 from standard_compute_profiles import POOL, ROLES, canonical_sha, identity, select_profiles, site_row
 from standard_compute_promotion import (
     MODE, SOURCES, TEMPLATE, bind_pool, business_checksum, check_facts, check_outcome, check_unique, digest,
-    original, reconstruct, verify_package, CHOICES, measured_rows,
+    original, reconstruct, verify_package, CHOICES, measured_rows, _live_base, _reader_passed,
 )
 from standard_release_profile import PLACEHOLDER, encode
 
@@ -174,6 +174,54 @@ class CompactChoice(unittest.TestCase):
             record = dict(approved, poolSHA256=digest(encode(same)))
             with self.assertRaises(ValueError):
                 bind_pool(dict(lock, qualifiedComputeProfiles=record), record, template, same)
+
+
+class LiveProfileInput(unittest.TestCase):
+    """Only file and value contracts. Real programs and birth evidence stay on the cluster."""
+
+    def test_round_trip_uses_the_whole_placement_pool(self):
+        _, public, values, choice, material = example()
+        raw = encode(public)
+        retained, template = _live_base(raw, digest(raw))
+        _, full = reconstruct(template, retained, values, choice, material)
+        ordinary, = [r for r in public['releases'] if identity(r) == (choice['postgresVersion'], 'standard')]
+        hosts = lambda r: r['creation']['vm']['placement']['allowed_node_names']
+        self.assertEqual(hosts(full), hosts(ordinary))
+        self.assertGreater(len(hosts(full)), len(values['contract']['nodes']))
+        self.assertEqual(raw, encode(retained))
+        self.assertEqual(full['bounds'], values['contract']['bounds'])
+        self.assertFalse(full['default_flavor'])
+
+    def test_exact_catalog_even_if_json_is_equivalent(self):
+        _, public, *_ = example()
+        raw = encode(public)
+        with self.assertRaises(ValueError):
+            _live_base(raw + b' ', digest(raw))
+
+    def test_incomplete_or_already_extended_catalog_fails(self):
+        _, public, *_ = example()
+        for rows in (public['releases'][:-1], public['releases'] + public['releases'][:1],
+                     public['releases'][1:] + public['releases'][1:2]):
+            raw = encode(dict(public, releases=rows))
+            with self.subTest(length=len(rows)), self.assertRaises(ValueError):
+                _live_base(raw, digest(raw))
+
+    def test_no_change_of_pull_project(self):
+        _, public, *_ = example()
+        vm = public['releases'][0]['creation']['vm']
+        vm['kernel_image'] = 'other.invalid/changed/' + vm['kernel_image'].rsplit('/', 1)[-1]
+        raw = encode(public)
+        with self.assertRaises(ValueError):
+            _live_base(raw, digest(raw))
+
+    def test_no_empty_or_skipped_reader_success(self):
+        case = 'TestOriginalCompactComputeRelease'
+        for message in ('PASS\n', 'testing: warning: no tests to run\nPASS\n',
+                        f'=== RUN   {case}\n--- SKIP: {case} (0.00s)\nPASS\n',
+                        f'=== RUN   {case}\n--- FAIL: {case} (0.00s)\nFAIL\n',
+                        f'=== RUN   {case}\n--- PASS: {case}Extra (0.00s)\nPASS\n'):
+            with self.subTest(message=message):
+                self.assertFalse(_reader_passed(message.encode(), case))
 
 
 class CompactPromotion(unittest.TestCase):

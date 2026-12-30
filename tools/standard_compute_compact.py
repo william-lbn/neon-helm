@@ -277,7 +277,24 @@ def geometry(spec, vm, physical, envelope=None):
     private, arrays = decimal(split["private_memory_max_bytes"]), decimal(split["initial_arrays_memory_max_bytes"])
     require(private % GRANULE == arrays % GRANULE == 0 and private + arrays <= normal
             and decimal(split["private_pids_max_tasks"]) < tasks, "Root role ceilings exceed the approved limit")
+    check_normal_floor(spec, arrays)
     return cpu, mib, slot, pod
+
+
+def check_normal_floor(spec, arrays):
+    """Reject infeasible releases before signing and before projection.
+
+    kernelcore is a placement target. The Guard remains authoritative for
+    present pages, allocator watermarks and the complete Outside charge.
+    """
+    core = decimal(spec["compactBoot"]["kernel_core_kib"]) * 1024
+    private = decimal(spec["split"]["private_memory_max_bytes"])
+    normal = decimal(spec["resourceLimits"]["memory_max_bytes"])
+    # Same four page-counter batches as resourceguard.compactGuardBudget.
+    base_page = 4096
+    gap = 4 * 128 * base_page
+    require(core % base_page == 0 and private + arrays + core + gap <= normal,
+            "Startup partition exceeds the normal memory budget including kernel and counters")
 
 
 def startup_charge(spec, native):
@@ -311,6 +328,7 @@ def bind_startup_partition(shape, native):
     capacity = max(current, ((required + GRANULE - 1) // GRANULE) * GRANULE)
     require(current % GRANULE == private % GRANULE == normal % GRANULE == 0 and
             private + capacity <= normal, "Startup partition exceeds the normal memory budget")
+    check_normal_floor(spec, capacity)
     split["initial_arrays_memory_max_bytes"] = str(capacity)
     spec["arrayHelper"] = {name: native[name] for name in ARRAY_BINDING}
     return spec
@@ -321,7 +339,7 @@ ARRAY_BINDING = ("array_helper_address_space_max_bytes", "array_helper_memlock_u
 
 
 def native_budget(spec, native, assembly):
-    """A compact release can choose a split, never the installed helper's limits or executable."""
+    """Only the signed shape can tighten the verified helper. Preserve the file-charge margin."""
     if "verified_helper" in assembly:
         helper = assembly["verified_helper"]
         require(helper["path"] == native["array_helper_path"] and helper["sha256"] == native["array_helper_elf_sha256"]
@@ -330,9 +348,20 @@ def native_budget(spec, native, assembly):
     if "arrayHelper" in spec:
         limits = spec["arrayHelper"]
         keys(limits, " ".join(ARRAY_BINDING))
-        require(pinned(limits["array_helper_elf_sha256"]) and all(limits[k] == native[k] for k in ARRAY_BINDING),
-                "Compact release cannot modify the installed helper")
-    require(startup_charge(spec, native) <= decimal(spec["split"]["initial_arrays_memory_max_bytes"]),
+        require(pinned(limits["array_helper_elf_sha256"]) and
+                limits["array_helper_elf_sha256"] == native["array_helper_elf_sha256"] and
+                limits["array_helper_memlock_upper_bytes"] == native["array_helper_memlock_upper_bytes"],
+                "Compact release cannot modify the installed helper identity or locked memory")
+        original = decimal(native["array_helper_address_space_max_bytes"])
+        selected = decimal(limits["array_helper_address_space_max_bytes"])
+        if original != selected:
+            require("verified_helper" in assembly and selected < original,
+                    "Only a verified helper can use a smaller address space")
+        require(decimal(limits["array_helper_reserve_bytes"]) - selected ==
+                decimal(native["array_helper_reserve_bytes"]) - original,
+                "Helper file charge must stay unchanged")
+        policy.update(limits)
+    require(startup_charge(spec, policy) <= decimal(spec["split"]["initial_arrays_memory_max_bytes"]),
             "Ordinary startup arrays and helper exceed the selected split")
     start = spec["budget"]["bootstrap_buffer_bytes"] // 8192
     policy.update(build_manifest_sha256=assembly["native_birth_manifest_sha256"],
@@ -398,7 +427,9 @@ def project(catalog, selection, material):
                                                 boot_memory_upper_bytes=limits["system_memory_max_bytes"])
     policy["dsga-normal-split.json"].update(spec["split"], physical_profile_id=physical["profile_id"])
     native = policy["dsga-native-birth.json"]
-    native.update(native_budget(spec, native, assembly))
+    projected = native_budget(spec, native, assembly)
+    narrowed = projected["array_helper_address_space_max_bytes"] != native["array_helper_address_space_max_bytes"]
+    native.update(projected)
     row.pop("compute_sizing", None)
     row.update(default_flavor=False, bounds=dict(min_cpu_milli=cpu, max_cpu_milli=cpu,
                                                 min_memory_mib=mib, max_memory_mib=mib))
@@ -415,4 +446,7 @@ def project(catalog, selection, material):
     rows.append(row)
     binding = dict(releaseSHA256=pin, assemblySHA256=release["assemblySHA256"],
                    nativeSHA256=assembly["native_birth_manifest_sha256"], guest=release["guest"], kernel=release["kernel"])
+    if narrowed:
+        # This binding goes to the private pilot, never to the tenant request.
+        binding["arrayHelper"] = deepcopy(spec["arrayHelper"])
     return result, binding

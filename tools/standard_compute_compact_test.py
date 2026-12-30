@@ -21,7 +21,7 @@ def inputs(pg=17, cpu=500, mib=1024, version=2):
                   bootstrap_buffer_bytes=2*MIB, maximum_buffer_bytes=128*MIB)
     split = dict(private_memory_max_bytes=str(128*MIB), initial_arrays_memory_max_bytes=str(128*MIB),
                  private_pids_max_tasks="64")
-    boot = dict(protocol_version=version, cpu_millicores=cpu, memory_bytes=str(mib*MIB), kernel_core_kib="262144",
+    boot = dict(protocol_version=version, cpu_millicores=cpu, memory_bytes=str(mib*MIB), kernel_core_kib="90112",
                 kernel_sha256="a"*64, pid_hard_limit=301)
     if version == 2:
         boot.update(pid_hard_limit=4096, concurrent_task_limit=300)
@@ -68,11 +68,57 @@ class CompactRelease(unittest.TestCase):
         policy, = [e["policy"] for e in assets if e["asset"] == "dsga-native-birth.json"]
         return policy
 
-    def test_project_rejects_different_helper_even_if_it_fits(self):
+    def test_signed_helper_covers_both_compact_majors_without_changing_site(self):
         for pg in (17, 18):
             base, choice, material = self.array_case(pg)
-            with self.assertRaisesRegex(ValueError, "cannot modify the installed helper"):
+            before = deepcopy(base)
+            shape = material[0]["shape"]
+            shape["compactBoot"]["kernel_core_kib"] = str(192*1024)
+            shape["resourceLimits"]["memory_max_bytes"] = str(320*MIB)
+            shape["split"]["private_memory_max_bytes"] = str(64*MIB)
+            result, binding = project(base, choice, material)
+            actual = self.native(result["releases"][-1])
+            self.assertEqual(base, before)
+            self.assertEqual(binding["arrayHelper"], shape["arrayHelper"])
+            for field, value in shape["arrayHelper"].items():
+                self.assertEqual(actual[field], value)
+            self.assertEqual(result["releases"][-1]["creation"]["vm"]["resource_limits"], shape["resourceLimits"])
+
+    def test_narrowing_requires_original_identity_and_unchanged_margin(self):
+        for address, locked, reserve in ((32, 1, 34), (32, 1, 32), (65, 1, 66), (32, 0.5, 33)):
+            base, choice, material = self.array_case()
+            material[0]["shape"]["arrayHelper"].update(array_helper_address_space_max_bytes=str(address*MIB),
+                array_helper_memlock_upper_bytes=str(int(locked*MIB)), array_helper_reserve_bytes=str(reserve*MIB))
+            with self.assertRaises(ValueError):
                 project(base, choice, material)
+        base, choice, material = self.array_case()
+        del material[1]["verified_helper"]
+        with self.assertRaises(ValueError):
+            project(base, choice, material)
+
+    def test_rejects_leaf_only_allocation_before_signing_and_projection(self):
+        base, choice, material = self.array_case()
+        shape = material[0]["shape"]
+        shape["compactBoot"]["kernel_core_kib"] = str(192*1024)
+        shape["resourceLimits"]["memory_max_bytes"] = str(320*MIB)
+        shape["split"]["private_memory_max_bytes"] = str(64*MIB)
+        native = self.native(next(r for r in base["releases"] if r["creation"]["flavor_id"] == "standard" and
+                                  r["creation"]["postgres_version"] == 17))
+        del shape["arrayHelper"]
+        with self.assertRaisesRegex(ValueError, "kernel and counters"):
+            bind_startup_partition(shape, native)
+        shape["split"]["initial_arrays_memory_max_bytes"] = str(67*MIB+65536)
+        with self.assertRaisesRegex(ValueError, "kernel and counters"):
+            project(base, choice, material)
+
+    def test_issuer_counts_page_counter_gap_once_at_exact_limit(self):
+        base, choice, material = self.array_case()
+        shape = material[0]["shape"]
+        shape["compactBoot"]["kernel_core_kib"] = str(174*1024)
+        project(base, choice, material)
+        shape["compactBoot"]["kernel_core_kib"] = str(174*1024+4)
+        with self.assertRaisesRegex(ValueError, "kernel and counters"):
+            project(base, choice, material)
 
     def test_partition_keeps_pilot_template_and_total_memory(self):
         for pg in (17, 18):

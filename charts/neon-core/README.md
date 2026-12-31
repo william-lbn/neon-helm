@@ -19,3 +19,16 @@ Helm 管理常驻对象；业务运行时及原生预算由对应所有者管理
 内部入口限 ClusterIP。公网必须显式声明 `proxy.service.public.externalTrafficPolicy=Local`。全新站点先核空命名空间与端口，在服务端拒绝接管已有 Service，创建后复核实际策略。升级时在服务端核查原 Service 归属、选择器、端口和 Local 策略，拒绝缺少现场证据的离线升级。关闭唤醒时保留已选的 Local 设置。
 
 代理以 TCP 对端为准，拒绝 PROXY Protocol v2 和私网白名单绕过。Local 只限制节点转发，无法证明上游保留了来源。放行前必须从真实入口核实源地址、无中间代理或 SNAT，并确认流量仅到达有本地就绪代理的节点。重调度后也要满足这些条件。无法确认时保持关闭，不调整现有入口或绑定节点。
+
+## SQL NodePort ingress
+
+The native proxy defaults to a Deployment. For a public SQL wake site the
+installer selects a DaemonSet using the original placement, TLS and resource
+policy. Keep the legacy proxy API and Deployment scaler disabled. Each eligible
+node needs room for a proxy. Rolling updates also need room for one surge pod.
+
+On upgrade, first deploy the DaemonSet with the original Service and traffic
+policy. Check the live EndpointSlices and source path for every advertised
+address. Only then set the existing NodePort to Local, verify client identity
+and enable SQL wake. A node without a local ready proxy cannot serve this path.
+If coverage fails, restore the previous traffic policy before reducing coverage.

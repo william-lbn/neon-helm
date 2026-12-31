@@ -526,6 +526,10 @@
           "if": {"properties": {"enabled": {"const": true}}},
           "then": {"required": ["serviceName", "proxyPort", "connectTimeoutSeconds", "proxyTokenSecret", "caSecret"]}
         },
+        "workloadKind": {
+          "type": "string",
+          "enum": ["Deployment", "DaemonSet"]
+        },
         "legacyApiEnabled": {
           "type": "boolean"
         },

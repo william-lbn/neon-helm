@@ -67,6 +67,14 @@
   {{- fail "proxy.sqlWake.enabled must be a boolean" -}}
 {{- end -}}
 {{- $public := (.Values.proxy.service | default dict).public | default dict -}}
+{{- if not (has .Values.proxy.workloadKind (list "Deployment" "DaemonSet")) -}}
+  {{- fail "Unknown proxy.workloadKind" -}}
+{{- end -}}
+{{- if eq .Values.proxy.workloadKind "DaemonSet" -}}
+  {{- if or (not .Values.proxy.enabled) .Values.proxy.legacyApiEnabled .Values.proxy.scaleToZero.enabled (ne .Values.proxy.service.type "ClusterIP") (not $public.enabled) (ne $public.type "NodePort") -}}
+    {{- fail "Per-node SQL ingress requires a native proxy, internal ClusterIP and public NodePort without the legacy API or Deployment scaler" -}}
+  {{- end -}}
+{{- end -}}
 {{- if and $public.externalTrafficPolicy (or (ne $public.externalTrafficPolicy "Local") (ne $public.type "NodePort")) -}}
   {{- fail "proxy.service.public.externalTrafficPolicy is supported only for an explicit Local NodePort" -}}
 {{- end -}}

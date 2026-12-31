@@ -210,6 +210,9 @@ def bind_sql_wake(site, values):
     common = dict(enabled=True, connectTimeoutSeconds=policy['connectTimeoutSeconds'])
     route = dict(common, serviceName=name('adapter'), proxyPort=policy['proxyPort'],
                  proxyTokenSecret=secrets['bearer'])
+    if sql['type'] == 'NodePort':
+        # The Local data path cannot forward to a different node.
+        proxy['workloadKind'] = 'DaemonSet'
     proxy['sqlWake'] = dict(route, caSecret=secrets['adapter-ca'])
     adapter['sqlWake'] = dict(route, brokerPort=policy['brokerPort'], brokerName=service('broker'),
                               brokerCASecret=secrets['broker-ca'], proxyTLSSecret=secrets['adapter-server'],

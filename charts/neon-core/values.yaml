@@ -114,6 +114,9 @@ proxy:
   # Fresh native projects use the dynamic adapter and require no static Compute.
   # Enable only to preserve the original lab proxy-api deployment during migration.
   legacyApiEnabled: false
+  # A public Local NodePort needs a backend on each intended ingress node.
+  # Placement, TLS and resources are shared by both workload types.
+  workloadKind: Deployment
   resources:
     requests: {cpu: 100m, memory: 256Mi}
     limits: {cpu: 2, memory: 1Gi}

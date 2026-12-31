@@ -99,10 +99,18 @@ spec:
 ---
 {{- end }}
 apiVersion: apps/v1
-kind: Deployment
+kind: {{ .Values.proxy.workloadKind }}
 metadata: { name: proxy }
 spec:
+  {{- if eq .Values.proxy.workloadKind "DaemonSet" }}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  {{- else }}
   replicas: 1
+  {{- end }}
   selector:
     matchLabels: { app: proxy }
   template:

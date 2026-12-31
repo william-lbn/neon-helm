@@ -102,6 +102,33 @@ for(const chart of fs.readdirSync(path.join(root,'charts')).sort()) {
 
   }
   if(chart==='neon-core') {
+    const ingress = (kind, local) => {
+      const file=path.join(output,'sql-ingress-'+kind+'-'+local+'.json');
+      const values=merge(structuredClone(profile),{proxy:{enabled:true,legacyApiEnabled:false,
+        scaleToZero:{enabled:false},service:{type:'ClusterIP',public:{enabled:true,type:'NodePort'}}}});
+      if(kind==='DaemonSet')values.proxy.workloadKind=kind;
+      else delete values.proxy.workloadKind;
+      if(local)values.proxy.service.public.externalTrafficPolicy='Local';
+      else delete values.proxy.service.public.externalTrafficPolicy;
+      fs.writeFileSync(file,JSON.stringify(values));
+      const docs=documents(helm(['template','neon-core','charts/'+chart,'-f',file,'-n','neon','--kube-version',ciKubeVersion(chart)]).stdout);
+      const workloads=docs.filter(o=>['Deployment','DaemonSet'].includes(o.kind)&&o.metadata.name==='proxy');
+      assert.equal(workloads.length,1);
+      const [proxy]=workloads;
+      assert.equal(proxy.kind,kind);
+      const service=docs.find(o=>o.kind==='Service'&&o.spec.type==='NodePort'&&o.spec.selector?.app==='proxy');
+      assert.deepEqual(service.spec.selector,proxy.spec.selector.matchLabels);
+      assert.equal(service.spec.externalTrafficPolicy,local?'Local':undefined);
+      assert.equal(service.spec.ports[0].nodePort,values.proxy.service.public.nodePort);
+      if(kind==='DaemonSet'){
+        assert.equal(proxy.spec.replicas,undefined);
+        assert.deepEqual(proxy.spec.updateStrategy.rollingUpdate,{maxSurge:1,maxUnavailable:0});
+      }else assert.equal(proxy.spec.replicas,1);
+      return {pod:proxy.spec.template,ports:service.spec.ports,name:service.metadata.name};
+    };
+    const before=ingress('Deployment',false);
+    assert.deepEqual(ingress('DaemonSet',false),before);
+    assert.deepEqual(ingress('DaemonSet',true),before);
     const minioService=objs.find(o=>o.kind==='Service'&&o.metadata.name==='minio');
     assert.equal(minioService.spec.type,'ClusterIP');
     assert.deepEqual(minioService.spec.selector,{app:'minio'});

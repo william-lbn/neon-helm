@@ -47,6 +47,28 @@ class SQLWakeBindings(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             bind_sql_wake(self.site, self.values)
 
+    def test_public_wake_keeps_route_and_placement(self):
+        core = self.values['core']
+        expected = json.loads(json.dumps(core))
+        bind_sql_wake(self.site, self.values)
+        self.assertEqual(core['proxy'].pop('workloadKind'), 'DaemonSet')
+        self.assertTrue(core['proxy'].pop('sqlWake')['enabled'])
+        expected['proxy'].pop('sqlWake', None)
+        expected['proxy'].pop('workloadKind', None)
+        self.assertEqual(core, expected)
+
+    def test_public_wake_rejects_loss_of_client_source(self):
+        for key in (self.public, self.policy):
+            with self.subTest(policy=key is self.policy):
+                saved = key.pop('externalTrafficPolicy')
+                try:
+                    before = json.dumps(self.values)
+                    with self.assertRaises(RuntimeError):
+                        bind_sql_wake(self.site, self.values)
+                    self.assertEqual(json.dumps(self.values), before)
+                finally:
+                    key['externalTrafficPolicy'] = saved
+
     def test_derive_consistent_names_and_permissions(self):
         bound = bind_sql_wake(self.site, self.values)
         proxy = self.values['core']['proxy']['sqlWake']
@@ -75,7 +97,9 @@ class SQLWakeBindings(unittest.TestCase):
         self.public.clear()
         self.public.update(type='ClusterIP', enabled=False)
         original = json.dumps(self.values)
+        previous = self.values['core']['proxy'].get('workloadKind')
         first = bind_sql_wake(self.site, self.values)
+        self.assertEqual(previous, self.values['core']['proxy'].get('workloadKind'))
         self.assertEqual(first, bind_sql_wake(self.site, json.loads(original)))
         self.site['name'] = 'next'
         second = bind_sql_wake(self.site, json.loads(original))

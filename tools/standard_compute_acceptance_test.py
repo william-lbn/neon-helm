@@ -1,9 +1,10 @@
 """Pure records; no DB, service simulation, network or credentials."""
 from copy import deepcopy
+import json
 import unittest
 
 from standard_compute_acceptance import (
-    COMMANDS, QUERIES, STEPS, active_receipt, business_checksum, check_sql_step, digest, journal_state, match_selection,
+    COMMANDS, FIXED_CONTRACT, QUERIES, STEPS, active_receipt, business_checksum, check_sql_step, digest, journal_state, match_selection,
     operation_state, receipt_identity, sql_receipt, verify_receipts,
 )
 from standard_compute_compact import CONTRACT, REQUEST
@@ -47,6 +48,64 @@ def results(pg=17):
 
 
 class CompactAcceptance(unittest.TestCase):
+    def retained_order(self, pg, fixed):
+        _, values, accepted, op, endpoint = inputs(pg)
+        contract = values["contract"]
+        if fixed:
+            del contract["compact"]
+            contract["apiVersion"] = FIXED_CONTRACT
+        order = receipt_identity(contract, accepted, fixed=fixed)
+        ready = active_receipt(order, contract, op, endpoint)
+        payload = dict(project_id=order["projectID"], branch_id=order["branchID"],
+                       endpoint_id=order["endpointID"], endpoint_type="read_write")
+        vm = dict(metadata=dict(uid=ready["vmUID"], name=ready["vmName"], namespace=contract["namespace"]),
+                  status=dict(podName=ready["podName"]))
+        pod = dict(metadata=dict(name=ready["podName"], namespace=contract["namespace"]))
+        steps = [check_sql_step(i, reply, pg) for i, reply in enumerate(results(pg))]
+        sql = sql_receipt(ready, steps)
+        records = [contract, accepted, payload, ready, sql, vm, pod]
+        return json.loads(json.dumps(records, sort_keys=True, separators=(",", ":")))
+
+    def test_retained_receipts_ignore_key_order_only(self):
+        for pg in (17, 18):
+            for fixed in (False, True):
+                rows = self.retained_order(pg, fixed)
+                original = encode(rows)
+                self.assertNotEqual(rows[4]["operationSHA256"], digest(encode(rows[3])))
+                verify_receipts(*rows, fixed=fixed)
+                self.assertEqual(original, encode(rows))
+
+    def test_retained_receipts_reject_rebound_digest(self):
+        rows = self.retained_order(17, True)
+        rows[4]["operationSHA256"] = digest(encode(rows[3]))
+        with self.assertRaises(ValueError):
+            verify_receipts(*rows, fixed=True)
+
+    def test_retained_receipts_reject_changed_shape_or_steps(self):
+        for field in ("cpuMilli", "extra", "steps", "vmUID"):
+            rows = self.retained_order(18, True)
+            if field == "cpuMilli":
+                rows[3][field] = float(rows[3][field])
+            elif field == "steps":
+                rows[3][field].reverse()
+            else:
+                rows[3][field] = "unrelated"
+            with self.assertRaises(ValueError, msg=field):
+                verify_receipts(*rows, fixed=True)
+
+    def test_retained_receipts_reject_foreign_or_modified_sql(self):
+        for field in ("endpointID", "sumID", "actualVersionNum", "statements"):
+            rows = self.retained_order(17, True)
+            sql = rows[4]
+            if field == "statements":
+                sql[field].reverse()
+            elif field == "sumID":
+                sql[field] = float(sql[field])
+            else:
+                sql[field] = self.retained_order(18, True)[4][field] if field == "actualVersionNum" else "ep_wrong"
+            with self.assertRaises(ValueError, msg=field):
+                verify_receipts(*rows, fixed=True)
+
     def test_actual_major_endpoint_and_first_birth_are_bound_together(self):
         for pg in (17, 18):
             req, values, accepted, op, endpoint = inputs(pg)

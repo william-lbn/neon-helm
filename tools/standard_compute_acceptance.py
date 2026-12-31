@@ -1,5 +1,6 @@
 """Original Compact order and SQL evidence. Pure data, no network, no secrets."""
 from hashlib import md5, sha256
+import json
 import re
 
 from standard_compute_compact import CONTRACT, REQUEST, keys, positive
@@ -172,6 +173,11 @@ def journal_state(operation, files):
     return dict(sql="PASS", confirmed=len(confirmed), sqlSHA256=digest(raw))
 
 
+def _record_bytes(value):
+    """Compare decoded evidence without depending on object key order."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
 def verify_receipts(contract, accepted, payload, operation, sql, vm, pod, *, fixed=False):
     """Join the API observation, SQL and independently captured first birth."""
     order = receipt_identity(contract, accepted, fixed=fixed)
@@ -179,10 +185,13 @@ def verify_receipts(contract, accepted, payload, operation, sql, vm, pod, *, fix
                     vmUID=vm["metadata"]["uid"], podName=pod["metadata"]["name"],
                     cpuMilli=positive(contract["bounds"]["min_cpu_milli"]),
                     memoryMiB=positive(contract["bounds"]["min_memory_mib"]), steps=list(STEPS))
-    require(encode(expected) == encode(operation)
+    # Site archives sort JSON keys. The SQL receipt, however, binds the exact
+    # writer schema emitted by active_receipt. Reconstruct that order from
+    # the independently verified first birth. Never re-sign the input.
+    require(_record_bytes(expected) == _record_bytes(operation)
             and payload["project_id"] == order["projectID"] and payload["endpoint_id"] == order["endpointID"]
             and payload["branch_id"] == order["branchID"] and payload["endpoint_type"] == "read_write"
             and vm["metadata"]["namespace"] == pod["metadata"]["namespace"] == contract["namespace"]
             and vm["status"]["podName"] == expected["podName"]
-            and encode(sql_receipt(operation, sql["statements"])) == encode(sql),
+            and _record_bytes(sql_receipt(expected, sql["statements"])) == _record_bytes(sql),
             "SQL, endpoint, operation and original VM or Runner do not match")

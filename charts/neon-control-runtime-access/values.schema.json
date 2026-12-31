@@ -16,6 +16,7 @@
   ],
   "properties": {
     "sqlWakeObservationEnabled": {"type": "boolean"},
+    "sqlWakeApiNamespace": {"type": "string", "maxLength": 63, "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$"},
     "fixedRunnerAccess": {
       "type": "object",
       "additionalProperties": false,

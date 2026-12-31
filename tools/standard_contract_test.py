@@ -37,6 +37,34 @@ class SQLWakeBindings(unittest.TestCase):
                          sqlService=dict(type='NodePort', host='sql.example.org', nodePort=self.public['nodePort']),
                          releases={k: dict(release=k + '-test') for k in ('adapter', 'control', 'core')})
 
+    def test_wake_grant_follows_api_not_runner(self):
+        for fixed in (False, True):
+            with self.subTest(fixed=fixed):
+                values = json.loads(json.dumps(self.values))
+                access = values['runtime-access']
+                access['fixedRunnerAccess'] = {'enabled': fixed}
+                site = json.loads(json.dumps(self.site))
+                site['releases']['control']['namespace'] = site['namespaces']['workload']
+                bind_sql_wake(site, values)
+                self.assertEqual(access['sqlWakeApiNamespace'], site['releases']['control']['namespace'])
+                self.assertIs(access['sqlWakeObservationEnabled'], True)
+                self.assertEqual(access['fixedRunnerAccess'], {'enabled': fixed})
+
+    def test_wake_rejects_wrong_api_release_namespace(self):
+        self.site['releases']['control']['namespace'] = 'wrong-issuer'
+        before = json.dumps(self.values, sort_keys=True)
+        with self.assertRaisesRegex(RuntimeError, '命名空间'):
+            bind_sql_wake(self.site, self.values)
+        self.assertEqual(json.dumps(self.values, sort_keys=True), before)
+
+    def test_wake_refuses_prebound_subject(self):
+        for preset in ('foreign', 'customers', True, None):
+            with self.subTest(preset=preset):
+                self.values['runtime-access']['sqlWakeApiNamespace'] = preset
+                with self.assertRaisesRegex(RuntimeError, '不能提前授予'):
+                    bind_sql_wake(self.site, self.values)
+                self.assertNotIn('sqlWake', self.values['control'])
+
     def test_disabled_preserves_values_and_permissions(self):
         del self.site['sqlWake']
         del self.public['externalTrafficPolicy']

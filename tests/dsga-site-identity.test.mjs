@@ -296,7 +296,7 @@ for (const fixed of [false, true]) test(`SQL wake grants only workload Pod list 
   const selected = obj => obj.metadata.name === name;
   assert.ok(!original.some(selected));
   assert.deepEqual(render(chart, {...values, sqlWakeObservationEnabled: false}), original);
-  const enabled = render(chart, {...values, sqlWakeObservationEnabled: true});
+  const enabled = render(chart, {...values, sqlWakeObservationEnabled: true, sqlWakeApiNamespace: namespace});
   assert.deepEqual(enabled.filter(obj => !selected(obj)), original);
   const extra = enabled.filter(selected);
   assert.equal(extra.length, 2);
@@ -311,13 +311,24 @@ for (const fixed of [false, true]) test(`SQL wake grants only workload Pod list 
   assert.deepEqual(extra.find(obj => obj.kind === 'RoleBinding'), {
     apiVersion, kind: 'RoleBinding', metadata: {name, namespace},
     roleRef: {apiGroup: 'rbac.authorization.k8s.io', kind: 'Role', name},
-    subjects: [{kind: 'ServiceAccount', name: values.apiServiceAccount, namespace: fixed ? namespace : 'neon-control-offline'}],
+    subjects: [{kind: 'ServiceAccount', name: values.apiServiceAccount, namespace}],
   });
+  for (const target of ['', 'foreign']) {
+    render(chart, {...values, sqlWakeObservationEnabled: true, sqlWakeApiNamespace: target}, /sqlWakeApiNamespace/);
+  }
+  render(chart, {...values, sqlWakeApiNamespace: namespace}, /sqlWakeApiNamespace/);
+  const dedicated = {...values, sqlWakeObservationEnabled: true, sqlWakeApiNamespace: 'neon-control-offline'};
+  if (fixed) {
+    render(chart, dedicated, /sqlWakeApiNamespace/);
+  } else {
+    const grant = render(chart, dedicated).find(obj => selected(obj) && obj.kind === 'RoleBinding');
+    assert.deepEqual(grant.subjects, [{kind: 'ServiceAccount', name: values.apiServiceAccount, namespace: 'neon-control-offline'}]);
+  }
 });
 
 test('SQL wake rejects non-boolean grants and shared API identities', () => {
   const chart = 'neon-control-runtime-access';
-  const values = valuesFor(chart);
+  const values = {...valuesFor(chart), sqlWakeApiNamespace: 'neon-control-offline'};
   for (const sqlWakeObservationEnabled of ['true', 'false', 1, {enabled: true}]) {
     render(chart, {...values, sqlWakeObservationEnabled}, /sqlWakeObservationEnabled/);
   }
@@ -328,6 +339,7 @@ test('SQL wake rejects non-boolean grants and shared API identities', () => {
   render(chart, {...values, sqlWakeObservationEnabled: true, apiServiceAccount: 'default'}, /separate API ServiceAccount/);
   for (const other of ['agentServiceAccount', 'schedulerServiceAccount']) {
     render(chart, {...values, sqlWakeObservationEnabled: true, apiServiceAccount: 'shared',
+      sqlWakeApiNamespace: 'workload-observation',
       workloadNamespace: 'workload-observation', agentNamespace: 'workload-observation', hostLeaseNamespace: 'host-observation',
       fixedRunnerAccess: {enabled: true, hostReadRole: 'host-reader', [other]: 'shared'}}, /separate API ServiceAccount/);
   }

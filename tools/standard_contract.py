@@ -151,7 +151,7 @@ def bind_sql_wake(site, values):
             declared = section['sqlWake']
             if not isinstance(declared, dict) or set(declared) != {'enabled'} or declared['enabled'] is not False:
                 raise RuntimeError('统一安装须从站点 sqlWake 派生，不能在单个 Chart 预置')
-    if access.get('sqlWakeObservationEnabled', False) is not False:
+    if access.get('sqlWakeObservationEnabled', False) is not False or access.get('sqlWakeApiNamespace', '') != '':
         raise RuntimeError('站点尚未绑定，不能提前授予 SQL 唤醒观察权限')
     policy = sql_wake_policy(site)
     if policy is None:
@@ -188,6 +188,11 @@ def bind_sql_wake(site, values):
     # These ports are listeners in the corresponding chart, not site defaults.
     if policy['proxyPort'] == 8080 or policy['brokerPort'] in (8788, 8792, 8793, 8795):
         raise RuntimeError('SQL 唤醒专用端口与已保留的进程端口重叠')
+    # The API release and its broker run together. Never infer their namespace
+    # from the Runner access mode or the runtime-access chart's own release.
+    api_namespace = site['releases']['control'].get('namespace', ns)
+    if api_namespace != ns:
+        raise RuntimeError('SQL 唤醒 API 与站点业务命名空间不一致')
     release = site['releases']['control']['release']
     prefix = (control.get('fullnameOverride') or release + '-control')[:50].removesuffix('-')
     if (access['apiServiceAccount'] != prefix + '-api' or access['workerServiceAccount'] != prefix + '-worker'):
@@ -235,6 +240,7 @@ def bind_sql_wake(site, values):
                               adapterName=service('adapter'), ticketKeySecret=secrets['ticket'],
                               brokerTLSSecret=secrets['broker-server'])
     access['sqlWakeObservationEnabled'] = True
+    access['sqlWakeApiNamespace'] = api_namespace
     return dict(names=secrets, adapter=service('adapter'), broker=service('broker'), days=policy['certificateDays'])
 
 

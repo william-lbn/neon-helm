@@ -14,7 +14,9 @@ Agent 按租户命名空间管理 Owner Lease，并从专用运行时命名空�
 
 ## SQL 首连恢复的退场检查
 
-`sqlWakeObservationEnabled` 默认关闭，只接受布尔值。启用后，业务命名空间增加一对独立的 `Role` 和 `RoleBinding`，仅绑定 `apiServiceAccount`。默认模式沿用发行命名空间内的 API 身份，`fixedRunnerAccess.enabled` 模式沿用业务命名空间内的 API 身份。API 必须使用独立身份，不能使用 `default` 或与本图表中的 Worker、Qualifier、Agent、Scheduler 共用同一身份。撤销时关闭此值并核实这两个对象已移除，原 Worker、Qualifier 和节点权限不变。
+SQL 首连唤醒默认关闭。开启时，标准安装从控制面 API 的发行命名空间派生 `sqlWakeApiNamespace`，禁止在站点单独预置。业务命名空间只增加一对专用 Role 和 RoleBinding，向实际 API 身份授予列出 Pod 和读取租约的权限。Runner 模式不决定 SQL 观察者的身份。
+
+独立安装需显式提供 API 的实际命名空间，仅可选择业务命名空间，或在非固定模式下选择该图表的发行命名空间。禁止与默认账号、Worker 和同一命名空间的 Qualifier、Agent、Scheduler 共用身份。升级时检查绑定主体与 API Pod 身份一致。关闭时清空该字段并确认专用授权已移除，其他角色保持不变。
 
 API 按原 VM 身份派生 Owner Lease 名，并分页核对所有 Pod 的属主。新权限仅含业务命名空间内的 `leases.get` 和 `pods.list`。这会允许读取该命名空间内已知名称的任意 Lease 和完整的 Pod 列表。若 Host Lease 也在这个命名空间，按名读取的范围也包括它们。要求隔离 Host Lease 的站点应使用现有的独立 Host 命名空间模式。
 

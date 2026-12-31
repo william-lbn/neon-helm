@@ -5,6 +5,8 @@ agentDaemonSet: autoscaler-agent
 apiServiceAccount: neon-control-api
 # Only for the API broker's independent proof of idle Writer retirement.
 sqlWakeObservationEnabled: false
+# Standard installation derives this identity from the API release when SQL wake is on.
+sqlWakeApiNamespace: ""
 workerServiceAccount: neon-control-worker
 qualifierServiceAccount: qualification-issuer
 nodeReadClusterRole: neon-control-runtime-worker-nodes

@@ -172,6 +172,19 @@ def bind_sql_wake(site, values):
     if sql['type'] == 'ClusterIP' and (public['enabled'] is not False or public['type'] != 'ClusterIP'
                                        or 'externalTrafficPolicy' in public or 'nodePort' in public):
         raise RuntimeError('站点只允许集群内 SQL 入口')
+    ingress = proxy.get('ingressPlacement', {})
+    if not isinstance(ingress, dict) or set(ingress) - {'scope', 'controlPlaneTaint'}:
+        raise RuntimeError('SQL 入口调度字段无效')
+    scope = ingress.get('scope', 'Inherit')
+    if scope not in ('Inherit', 'NodePort') or (scope == 'NodePort' and sql['type'] != 'NodePort'):
+        raise RuntimeError('仅公开 NodePort 可单独选择 SQL 入口范围')
+    if 'controlPlaneTaint' in ingress:
+        taint = ingress['controlPlaneTaint']
+        if (scope != 'NodePort' or not isinstance(taint, dict) or set(taint) != {'key', 'value'}
+                or taint['key'] not in ('node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master')
+                or not isinstance(taint['value'], str) or len(taint['value']) > 63
+                or not re.fullmatch(r'([A-Za-z0-9]([A-Za-z0-9_.-]*[A-Za-z0-9])?)?', taint['value'])):
+            raise RuntimeError('SQL 入口仅可精确匹配控制面专用 NoSchedule 污点')
     # These ports are listeners in the corresponding chart, not site defaults.
     if policy['proxyPort'] == 8080 or policy['brokerPort'] in (8788, 8792, 8793, 8795):
         raise RuntimeError('SQL 唤醒专用端口与已保留的进程端口重叠')

@@ -129,6 +129,29 @@ for(const chart of fs.readdirSync(path.join(root,'charts')).sort()) {
     const before=ingress('Deployment',false);
     assert.deepEqual(ingress('DaemonSet',false),before);
     assert.deepEqual(ingress('DaemonSet',true),before);
+    const separate=merge(structuredClone(profile),{proxy:{enabled:true,legacyApiEnabled:false,
+      scaleToZero:{enabled:false},service:{type:'ClusterIP',public:{enabled:true,type:'NodePort'}},
+      workloadKind:'DaemonSet',ingressPlacement:{scope:'NodePort',
+      controlPlaneTaint:{key:'node-role.kubernetes.io/control-plane',value:''}}}});
+    const separateFile=path.join(output,'sql-ingress-placement.json');
+    const renderEntry=()=>helm(['template','neon-core','charts/'+chart,'-f',separateFile,'-n','neon','--kube-version',ciKubeVersion(chart)],{allowFailure:true});
+    fs.writeFileSync(separateFile,JSON.stringify(separate));
+    const edge=renderEntry();
+    assert.equal(edge.status,0,edge.stderr);
+    const edgeDocs=documents(edge.stdout);
+    const edgePod=edgeDocs.find(o=>o.kind==='DaemonSet'&&o.metadata.name==='proxy').spec.template.spec;
+    assert.deepEqual(edgePod.nodeSelector,before.pod.spec.nodeSelector);
+    assert.equal(edgePod.affinity,undefined);
+    assert.deepEqual(edgePod.tolerations,[{key:'node-role.kubernetes.io/control-plane',operator:'Equal',value:'',effect:'NoSchedule'}]);
+    assert.deepEqual(edgePod.containers,before.pod.spec.containers);
+    assert.ok(!edgeDocs.some(o=>o.metadata.name!=='proxy'&&o.spec?.template?.spec?.tolerations?.some(t=>t.key==='node-role.kubernetes.io/control-plane')));
+    for(const invalid of [
+      {workloadKind:'Deployment'}, {ingressPlacement:{scope:'Inherit',controlPlaneTaint:separate.proxy.ingressPlacement.controlPlaneTaint}},
+      {ingressPlacement:{scope:'NodePort',controlPlaneTaint:{key:'dedicated',value:''}}}
+    ]){
+      fs.writeFileSync(separateFile,JSON.stringify({...separate,proxy:{...separate.proxy,...invalid}}));
+      assert.notEqual(renderEntry().status,0);
+    }
     const minioService=objs.find(o=>o.kind==='Service'&&o.metadata.name==='minio');
     assert.equal(minioService.spec.type,'ClusterIP');
     assert.deepEqual(minioService.spec.selector,{app:'minio'});

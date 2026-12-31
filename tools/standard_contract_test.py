@@ -47,6 +47,35 @@ class SQLWakeBindings(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             bind_sql_wake(self.site, self.values)
 
+    def test_explicit_ingress_preserves_data_pool(self):
+        core = self.values['core']
+        pool = json.dumps(core.get('placement'))
+        route = dict(scope='NodePort', controlPlaneTaint={'key': 'node-role.kubernetes.io/control-plane', 'value': ''})
+        core['proxy']['ingressPlacement'] = json.loads(json.dumps(route))
+        bind_sql_wake(self.site, self.values)
+        self.assertEqual(core['proxy']['ingressPlacement'], route)
+        self.assertEqual(core['proxy']['workloadKind'], 'DaemonSet')
+        self.assertEqual(json.dumps(core.get('placement')), pool)
+
+    def test_ingress_rejects_general_toleration(self):
+        for bad in (None, {}, {'key': '', 'value': ''}, {'key': 'reserved', 'value': 'other'},
+                    {'key': 'node-role.kubernetes.io/master', 'value': '*'},
+                    {'key': 'node-role.kubernetes.io/control-plane', 'value': '', 'operator': 'Exists'}):
+            self.values['core']['proxy']['ingressPlacement'] = dict(scope='NodePort', controlPlaneTaint=bad)
+            before = json.dumps(self.values)
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                bind_sql_wake(self.site, self.values)
+            self.assertEqual(json.dumps(self.values), before)
+
+    def test_ingress_rejects_scope_without_nodeport(self):
+        del self.policy['externalTrafficPolicy']
+        self.site['sqlService'] = dict(type='ClusterIP')
+        self.public.clear()
+        self.public.update(type='ClusterIP', enabled=False)
+        self.values['core']['proxy']['ingressPlacement'] = dict(scope='NodePort')
+        with self.assertRaises(RuntimeError):
+            bind_sql_wake(self.site, self.values)
+
     def test_public_wake_keeps_route_and_placement(self):
         core = self.values['core']
         expected = json.loads(json.dumps(core))

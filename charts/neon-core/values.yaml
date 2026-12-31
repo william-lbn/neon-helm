@@ -117,6 +117,10 @@ proxy:
   # A public Local NodePort needs a backend on each intended ingress node.
   # Placement, TLS and resources are shared by both workload types.
   workloadKind: Deployment
+  # Only a native NodePort DaemonSet can opt out of the data workload pool.
+  # OS, architecture and the site nodeSelector always apply.
+  ingressPlacement:
+    scope: Inherit
   resources:
     requests: {cpu: 100m, memory: 256Mi}
     limits: {cpu: 2, memory: 1Gi}

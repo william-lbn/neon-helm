@@ -117,7 +117,19 @@ spec:
     metadata:
       labels: { app: proxy }
     spec:
+      {{- $placement := .Values.proxy.ingressPlacement | default dict }}
+      {{- if eq ($placement.scope | default "Inherit") "NodePort" }}
+      {{- include "neon-core.placement.selector" $ | nindent 6 }}
+      {{- with $placement.controlPlaneTaint }}
+      tolerations:
+      - key: {{ .key | quote }}
+        operator: Equal
+        value: {{ .value | quote }}
+        effect: NoSchedule
+      {{- end }}
+      {{- else }}
       {{- include "neon-core.placement.pod" $ | nindent 6 }}
+      {{- end }}
       {{- with .Values.global.platformPriorityClassName }}
       priorityClassName: {{ . | quote }}
       {{- end }}

@@ -526,6 +526,22 @@
           "if": {"properties": {"enabled": {"const": true}}},
           "then": {"required": ["serviceName", "proxyPort", "connectTimeoutSeconds", "proxyTokenSecret", "caSecret"]}
         },
+        "ingressPlacement": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "scope": {"type": "string", "enum": ["Inherit", "NodePort"]},
+            "controlPlaneTaint": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["key", "value"],
+              "properties": {
+                "key": {"enum": ["node-role.kubernetes.io/control-plane", "node-role.kubernetes.io/master"]},
+                "value": {"type": "string", "maxLength": 63, "pattern": "^([A-Za-z0-9]([A-Za-z0-9_.-]*[A-Za-z0-9])?)?$"}
+              }
+            }
+          }
+        },
         "workloadKind": {
           "type": "string",
           "enum": ["Deployment", "DaemonSet"]

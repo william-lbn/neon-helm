@@ -70,6 +70,17 @@
 {{- if not (has .Values.proxy.workloadKind (list "Deployment" "DaemonSet")) -}}
   {{- fail "Unknown proxy.workloadKind" -}}
 {{- end -}}
+{{- $placement := .Values.proxy.ingressPlacement | default dict -}}
+{{- $scope := $placement.scope | default "Inherit" -}}
+{{- if or (not (has $scope (list "Inherit" "NodePort"))) (and (eq $scope "NodePort") (ne .Values.proxy.workloadKind "DaemonSet")) -}}
+  {{- fail "NodePort placement requires a per-node SQL ingress" -}}
+{{- end -}}
+{{- if hasKey $placement "controlPlaneTaint" -}}
+  {{- $t := $placement.controlPlaneTaint -}}
+  {{- if or (ne $scope "NodePort") (not (has $t.key (list "node-role.kubernetes.io/control-plane" "node-role.kubernetes.io/master"))) (not (kindIs "string" $t.value)) (ne (len $t) 2) -}}
+    {{- fail "Only the exact control plane NoSchedule taint is supported for SQL ingress" -}}
+  {{- end -}}
+{{- end -}}
 {{- if eq .Values.proxy.workloadKind "DaemonSet" -}}
   {{- if or (not .Values.proxy.enabled) .Values.proxy.legacyApiEnabled .Values.proxy.scaleToZero.enabled (ne .Values.proxy.service.type "ClusterIP") (not $public.enabled) (ne $public.type "NodePort") -}}
     {{- fail "Per-node SQL ingress requires a native proxy, internal ClusterIP and public NodePort without the legacy API or Deployment scaler" -}}

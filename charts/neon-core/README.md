@@ -32,3 +32,16 @@ policy. Check the live EndpointSlices and source path for every advertised
 address. Only then set the existing NodePort to Local, verify client identity
 and enable SQL wake. A node without a local ready proxy cannot serve this path.
 If coverage fails, restore the previous traffic policy before reducing coverage.
+
+### Separate SQL ingress placement
+
+A site with NodePort addresses outside the data workload pool can opt in with
+`proxy.ingressPlacement.scope=NodePort` on the proxy DaemonSet. Only the proxy
+omits the data pool's required affinity. The site node selector, OS, architecture,
+resources, ports and TLS stay in effect. The default `Inherit` keeps all constraints.
+
+If an existing SQL ingress node is a control plane node, administrators can
+specify the observed `controlPlaneTaint.key` and `controlPlaneTaint.value` under
+`proxy.ingressPlacement`. The generated toleration uses Equal and NoSchedule.
+An empty value matches only an empty value. No other workload inherits this
+permission. Check the site address inventory, pressure and capacity before opting in.

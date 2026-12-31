@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from standard_contract import sql_wake_policy
 from standard_contract import require_sql_node_port_free, sql_certificate_san, validate_sql_service
 
 
@@ -86,6 +87,7 @@ class SiteInput(unittest.TestCase):
             def __init__(self):
                 self.config = config
                 self.values = {'control': copy.deepcopy(control), 'core': core}
+                self.sql_wake = sql_wake_policy(self.config)
                 self.commands = []
 
             def kube(self, *args):

@@ -14,6 +14,7 @@ import shutil
 import ssl
 import subprocess
 from unittest.mock import patch
+from standard_contract import sql_wake_policy
 from standard_contract import OperationContract, atomic_json, input_manifest, lock_state, private_state, verify_images, preflight_image_references
 
 
@@ -563,6 +564,7 @@ class ReadOnlyDiagnosis(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root=pathlib.Path(directory);(root/'catalog.json').write_text('{}')
             site=object.__new__(module.Site);site.base=root;site.config={'registry':'registry.invalid','kubernetesMinor':'36','catalogTemplate':'catalog.json','toolsImage':'registry.invalid/p/image@sha256:'+'a'*64};site.values={};site.report={}
+            site.sql_wake = sql_wake_policy(site.config)
             with patch.object(site,'kube',return_value={'serverVersion':{'major':'1','minor':'36','gitVersion':'v1.36.6'}}),patch.object(site,'checkImages',side_effect=RuntimeError('registry unavailable')),patch.object(site,'command',side_effect=AssertionError('不得先操作集群')):
                 with self.assertRaisesRegex(RuntimeError,'registry unavailable'):site.preflight()
 

@@ -25,6 +25,73 @@ def one(rows, message):
     return rows[0]
 
 
+def fixed_guest_contract(creation, memory_bytes):
+    """Project one ordinary Guest birth from its installed supply targets.
+
+    Allocate the original outside share at the selected size, without using
+    the profile's unassigned margin to pay for a larger normal limit. This is
+    an offer only. The issuer must still cover every measured outside term
+    and check the complete offer against the actual usable memory at birth.
+    """
+    from copy import deepcopy
+
+    page = 4096  # PhysicalKernelObservation.PageSizeBytes
+    def integer(n):
+        require(type(n) is int and 0 < n < 1 << 64 and n % page == 0,
+                'Expected page-aligned Guest memory')
+        return n
+
+    def decimal(n):
+        require(isinstance(n, str) and re.fullmatch(r'[1-9][0-9]{0,19}', n),
+                'Expected canonical Guest byte count')
+        return integer(int(n))
+
+    selected = integer(memory_bytes)
+    vm = creation['vm']
+    limits = deepcopy(vm['resource_limits'])
+    require(not vm.get('compact_boot') and not vm.get('runtime_contract_version') and
+            isinstance(limits.get('huge_pools'), list) and
+            all(pool.get('pages') == '0' for pool in limits['huge_pools']),
+            'Ordinary fixed birth requires an ordinary page contract')
+    budget = dict(creation['budget'])
+    origin = integer(budget['minimum_guest_memory_bytes'])
+    slot = integer(creation['memory_slot_bytes'])
+    supply = vm['generic_guest']['supply']
+    targets = {}
+    previous = 0
+    for target in supply['targets']:
+        size = decimal(target['vm_memory_bytes'])
+        normal = decimal(target['normal_memory_max_bytes'])
+        require(size % slot == 0 and size > previous and normal < size,
+                'Invalid or ambiguous Guest memory target')
+        targets[size] = target
+        previous = size
+    require(targets and min(targets) == origin and selected in targets and
+            limits['memory_max_bytes'] == targets[origin]['normal_memory_max_bytes'],
+            'Fixed birth must match the installed supply and original limits')
+    outside = decimal(limits['outside_upper_bytes'])
+    margin = origin - decimal(limits['memory_max_bytes']) - outside
+    require(margin > 0 and decimal(limits['system_memory_max_bytes']) <= outside,
+            'Invalid original Guest partition')
+    target = targets[selected]
+    normal = decimal(target['normal_memory_max_bytes'])
+    # Integer arithmetic on whole pages. Round protected space up and the
+    # offer down. Do not relax the source contract to force a target to fit.
+    denominator = origin * page
+    protected = (margin * selected + denominator - 1) // denominator * page
+    offered = min(outside * selected // denominator * page, selected - normal - protected)
+    require(offered >= outside and (selected == origin or offered > outside),
+            'Insufficient space for fixed Guest partition')
+    limits.update(memory_max_bytes=str(normal), outside_upper_bytes=str(offered))
+    budget['minimum_guest_memory_bytes'] = selected
+    automatic = deepcopy(supply['automatic'])
+    automatic.update(minimumVMMemoryBytes=str(selected), maximumVMMemoryBytes=str(selected))
+    for row in automatic['targets']:
+        row['vmMemoryBytes'] = str(selected)
+    return dict(resourceLimits=limits, budget=budget, supplyTargets=[deepcopy(target)],
+                automatic=automatic)
+
+
 def startup_capacity(runner, qualifier, *, control_image, profile, host, kube):
     """Check a single ordinary-page birth against both independent ledgers.
 

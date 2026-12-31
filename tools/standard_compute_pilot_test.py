@@ -26,6 +26,89 @@ class SharedPilot(unittest.TestCase):
         self.raw = encode(self.catalog)
         self.current['publicCatalog']['sha256'] = self.m.digest(self.raw)
 
+    def ordinary_source(self):
+        unit = 1 << 20
+        sizes = (7 << 30, 8 << 30)
+        normal = (1077411840, 1127743488)
+        supply = dict(targets=[dict(vm_memory_bytes=str(size), normal_memory_max_bytes=str(cap))
+                               for size, cap in zip(sizes, normal)],
+                      automatic=dict(targets=[dict(buffers=n, vmMemoryBytes=str(size))
+                                              for n, size in zip((256, 2048), sizes)]))
+        limits = dict(memory_max_bytes=str(normal[0]), system_memory_max_bytes=str(512*unit),
+                      outside_upper_bytes='6278873088', huge_pools=[dict(page_size_kb='2048', pages='0')])
+        return dict(memory_slot_bytes=1 << 30, budget=dict(minimum_guest_memory_bytes=sizes[0],
+                    non_buffer_reserve_bytes=6 << 30), vm=dict(resource_limits=limits,
+                    generic_guest=dict(supply=supply)))
+
+    def test_fixed_birth_rebases_outside_with_selected_normal(self):
+        src = self.ordinary_source()
+        original = copy.deepcopy(src)
+        size = 8 << 30
+        row = self.m.fixed_guest_contract(src, size)
+        limits = row['resourceLimits']
+        outside = int(limits['outside_upper_bytes'])
+        self.assertEqual(outside, 6278873088 * 8 // (7 * 4096) * 4096)
+        self.assertGreater(outside, 6278873088)
+        self.assertEqual(limits['memory_max_bytes'], '1127743488')
+        self.assertEqual(row['budget'], dict(src['budget'], minimum_guest_memory_bytes=size))
+        self.assertEqual(row['supplyTargets'], src['vm']['generic_guest']['supply']['targets'][1:])
+        auto = row['automatic']
+        self.assertEqual(auto['minimumVMMemoryBytes'], auto['maximumVMMemoryBytes'])
+        self.assertEqual(auto['maximumVMMemoryBytes'], str(size))
+        self.assertEqual([(t['buffers'], t['vmMemoryBytes']) for t in auto['targets']],
+                         [(256, str(size)), (2048, str(size))])
+        row['supplyTargets'][0].clear()
+        limits['huge_pools'][0].clear()
+        self.assertEqual(original, src)
+
+    def test_fixed_birth_original_preserves_limits_and_budget(self):
+        src = self.ordinary_source()
+        row = self.m.fixed_guest_contract(src, src['budget']['minimum_guest_memory_bytes'])
+        self.assertEqual(row['resourceLimits'], src['vm']['resource_limits'])
+        self.assertEqual(row['budget'], src['budget'])
+
+    def test_fixed_birth_arbitrary_size_protects_remaining_pages(self):
+        src = self.ordinary_source()
+        slot = src['memory_slot_bytes'] = 1 << 29
+        size = 19 * slot
+        targets = src['vm']['generic_guest']['supply']['targets']
+        targets.append(dict(vm_memory_bytes=str(size), normal_memory_max_bytes=str(2 << 30)))
+        limits = self.m.fixed_guest_contract(src, size)['resourceLimits']
+        margin = (7 << 30) - 1077411840 - 6278873088
+        free = size - int(limits['outside_upper_bytes']) - int(limits['memory_max_bytes'])
+        self.assertEqual(free % 4096, 0)
+        self.assertGreaterEqual(free * 14, margin * 19)
+        self.assertLess((free - 4096) * 14, margin * 19)
+
+    def test_fixed_birth_rejects_missing_duplicate_or_unaligned_targets(self):
+        src = self.ordinary_source()
+        for bad in (True, '8589934592', (8 << 30) - 1, 9 << 30):
+            with self.assertRaises(ValueError):
+                self.m.fixed_guest_contract(src, bad)
+        targets = src['vm']['generic_guest']['supply']['targets']
+        targets.append(targets[-1])
+        with self.assertRaises(ValueError):
+            self.m.fixed_guest_contract(src, 8 << 30)
+
+    def test_fixed_birth_does_not_borrow_reserved_pages(self):
+        src = self.ordinary_source()
+        targets = src['vm']['generic_guest']['supply']['targets']
+        targets[1]['normal_memory_max_bytes'] = str(3 << 30)
+        with self.assertRaises(ValueError):
+            self.m.fixed_guest_contract(src, 8 << 30)
+
+    def test_fixed_birth_refuses_other_memory_contracts(self):
+        for key, value in (('huge_pools', [dict(pages='1')]), ('outside_upper_bytes', '01'),
+                           ('system_memory_max_bytes', str(6 << 30)), ('memory_max_bytes', '4096')):
+            src = self.ordinary_source()
+            src['vm']['resource_limits'][key] = value
+            with self.assertRaises(ValueError):
+                self.m.fixed_guest_contract(src, 8 << 30)
+        src = self.ordinary_source()
+        src['vm']['compact_boot'] = dict(version=1)
+        with self.assertRaises(ValueError):
+            self.m.fixed_guest_contract(src, 8 << 30)
+
     def startup_inputs(self):
         image = 'registry/controller@sha256:' + '9'*64
         return dict(control_image=image, profile=dict(vmOverheadBytes=80, podOverheadBytes=9),

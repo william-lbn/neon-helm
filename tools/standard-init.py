@@ -7,7 +7,7 @@ import os
 import pathlib
 import re
 from standard_contract import atomic_json, registry_options, safe_path, validate_sql_service
-from standard_contract import configure_compute_startup
+from standard_contract import configure_compute_startup, sql_wake_policy
 from standard_console import console_identity
 from standard_branch_relay import configure_branch_services
 from standard_object_tls import bind_values as bind_object_tls,object_tls_mode
@@ -91,6 +91,11 @@ def generate(settings, output, profile=None, qualification=None):
             raise RuntimeError('pitrEnabled 必须为布尔值')
         config['pitrEnabled'] = settings['pitrEnabled']
     config['sqlService'] = sql
+    if 'sqlWake' in settings:
+        config['sqlWake'] = copy.deepcopy(settings['sqlWake'])
+    wake = sql_wake_policy(config)
+    if wake:
+        config['imageProject'] = project
     if entries:
         config['objectEntrances'] = {role: {k: v for k, v in entry.items() if k != 'tlsSecret'}
                                      for role, entry in entries.items()}
@@ -117,6 +122,8 @@ def generate(settings, output, profile=None, qualification=None):
     public.pop('nodePort', None)
     if public['enabled']:
         public['nodePort'] = sql['nodePort']
+        if wake:
+            public['externalTrafficPolicy'] = wake['externalTrafficPolicy']
     from standard_compute_sizing import fresh_catalog
     template = fresh_catalog(profile, config['catalogTemplate'], settings, qualification)
     template = select_profiles(profile, template, settings.get('computeProfiles', []))

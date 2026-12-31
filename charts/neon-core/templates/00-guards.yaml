@@ -59,8 +59,71 @@
 {{- fail "compute.image.digest must be full IMAGE@sha256:... when enabled with pinned images" -}}
 {{- end -}}
 {{/* A dynamic auth/wake adapter does not need a permanently running test Compute. */}}
+{{- $sqlWake := dict "enabled" false -}}
+{{- if hasKey .Values.proxy "sqlWake" -}}
+  {{- $sqlWake = .Values.proxy.sqlWake -}}
+{{- end -}}
+{{- if or (not (kindIs "map" $sqlWake)) (not (kindIs "bool" $sqlWake.enabled)) -}}
+  {{- fail "proxy.sqlWake.enabled must be a boolean" -}}
+{{- end -}}
+{{- $public := (.Values.proxy.service | default dict).public | default dict -}}
+{{- if and $public.externalTrafficPolicy (or (ne $public.externalTrafficPolicy "Local") (ne $public.type "NodePort")) -}}
+  {{- fail "proxy.service.public.externalTrafficPolicy is supported only for an explicit Local NodePort" -}}
+{{- end -}}
+{{- if $sqlWake.enabled -}}
+  {{- if or (not .Values.proxy.enabled) .Values.proxy.legacyApiEnabled .Values.proxy.scaleToZero.enabled (ne .Values.proxy.service.type "ClusterIP") -}}
+    {{- fail "SQL wake needs the native ClusterIP proxy without the static API or Deployment scaler" -}}
+  {{- end -}}
+  {{- if not (regexMatch "^[^[:space:]]+@sha256:[a-f0-9]{64}$" (index $componentImages "proxy" | default "")) -}}
+    {{- fail "SQL wake needs a pinned global.componentImages.proxy with DSGA wake support" -}}
+  {{- end -}}
+  {{- if ne (.Values.proxy.projectInfoCache | default "size=0,ttl=0s,max_roles=500,gc_interval=60m") "size=0,ttl=0s,max_roles=500,gc_interval=60m" -}}
+    {{- fail "SQL wake requires the disabled projectInfoCache from the core chart" -}}
+  {{- end -}}
+  {{- if or (not (kindIs "string" $sqlWake.serviceName)) (not (regexMatch "^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$" $sqlWake.serviceName)) (has $sqlWake.serviceName (list "proxy" "proxy-api" $public.name)) -}}
+    {{- fail "SQL wake needs the dedicated adapter Service name" -}}
+  {{- end -}}
+  {{- if or (not (regexMatch "^[1-9][0-9]{0,4}$" (toJson $sqlWake.proxyPort))) (gt (int $sqlWake.proxyPort) 65535) (eq (int $sqlWake.proxyPort) 8080) -}}
+    {{- fail "SQL wake needs the dedicated adapter HTTPS port, separate from the HTTP listener" -}}
+  {{- end -}}
+  {{- if or (not (regexMatch "^[1-9][0-9]{0,2}$" (toJson $sqlWake.connectTimeoutSeconds))) (lt (int $sqlWake.connectTimeoutSeconds) 5) (gt (int $sqlWake.connectTimeoutSeconds) 150) -}}
+    {{- fail "SQL wake needs the native SQL connectTimeoutSeconds between 5 and 150" -}}
+  {{- end -}}
+  {{- $existing := list .Values.proxy.authSecret .Values.proxy.scaleToZero.adminSecret .Values.storageController.hookTokenSecret -}}
+  {{- $dns := "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?([.][a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$" -}}
+  {{- range $secret := list .Values.proxy.tlsSecret $sqlWake.proxyTokenSecret $sqlWake.caSecret -}}
+    {{- if or (not (kindIs "string" $secret)) (gt (len $secret) 253) (not (regexMatch $dns $secret)) (has $secret $existing) (regexMatch "^cp-[a-f0-9]{16}-(config|credentials)$" $secret) -}}
+      {{- fail "SQL wake requires separate proxyTokenSecret, caSecret and client-facing TLS Secret, independent of legacy credentials" -}}
+    {{- end -}}
+    {{- $existing = append $existing $secret -}}
+  {{- end -}}
+  {{- if $public.enabled -}}
+    {{- if or (ne $public.type "NodePort") (ne $public.externalTrafficPolicy "Local") -}}
+      {{- fail "Public SQL wake requires a source-preserving NodePort and explicit proxy.service.public.externalTrafficPolicy=Local" -}}
+    {{- end -}}
+    {{- $name := required "Public SQL wake requires the original Service name" $public.name -}}
+    {{- $live := lookup "v1" "Service" .Release.Namespace $name -}}
+    {{- if .Release.IsInstall -}}
+      {{- if $live -}}{{- fail "Fresh SQL wake install cannot take over an existing public Service" -}}{{- end -}}
+    {{- else if .Release.IsUpgrade -}}
+    {{- if or (empty $live) (empty $live.metadata.uid) $live.metadata.deletionTimestamp (ne (dig "metadata" "annotations" "meta.helm.sh/release-name" "" $live) .Release.Name) (ne (dig "metadata" "annotations" "meta.helm.sh/release-namespace" "" $live) .Release.Namespace) -}}
+      {{- fail "Public SQL wake requires a server-side lookup of this release's existing Service" -}}
+    {{- end -}}
+    {{- $spec := $live.spec -}}
+    {{- if or (ne $spec.type "NodePort") (ne $spec.externalTrafficPolicy "Local") (ne (toJson $spec.selector) (toJson (dict "app" "proxy"))) (ne (len $spec.ports) 1) -}}
+      {{- fail "Public SQL wake cannot change traffic policy or adopt another Service" -}}
+    {{- end -}}
+    {{- $port := first $spec.ports -}}
+    {{- if or (ne $port.name "postgres") (ne $port.protocol "TCP") (ne $port.targetPort "postgres") (ne (int $port.port) (int .Values.proxy.service.port)) (ne (int $port.nodePort) (int $public.nodePort)) -}}
+      {{- fail "Public SQL wake requires the original PostgreSQL TCP port and NodePort" -}}
+    {{- end -}}
+    {{- else -}}
+      {{- fail "Unknown SQL wake release operation" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- if and .Values.proxy.enabled .Values.proxy.legacyApiEnabled (not .Values.compute.enabled) -}}{{- fail "legacy proxy API requires the legacy compute; disable legacyApiEnabled for native managed endpoints" -}}{{- end -}}
-{{- if and .Values.proxy.enabled (not .Values.proxy.legacyApiEnabled) (eq .Values.proxy.authEndpoint "http://proxy-api:8080/cplane/") -}}{{- fail "dynamic proxy requires an explicit adapter authEndpoint" -}}{{- end -}}
+{{- if and .Values.proxy.enabled (not .Values.proxy.legacyApiEnabled) (not $sqlWake.enabled) (eq .Values.proxy.authEndpoint "http://proxy-api:8080/cplane/") -}}{{- fail "dynamic proxy requires an explicit adapter authEndpoint" -}}{{- end -}}
 {{- if and .Values.proxy.scaleToZero.enabled (lt (int .Values.proxy.scaleToZero.idleSeconds) 30) -}}{{- fail "proxy.scaleToZero.idleSeconds must be at least 30" -}}{{- end -}}
 {{- if ne (not (empty .Values.proxy.vmEndpointId)) (not (empty .Values.proxy.vmComputeAddress)) -}}{{- fail "proxy VM endpoint ID and address must be configured together" -}}{{- end -}}
 {{- if and .Values.proxy.vmEndpointId (eq .Values.proxy.vmEndpointId .Values.proxy.endpointId) -}}{{- fail "proxy VM endpoint ID must differ from the primary endpoint" -}}{{- end -}}

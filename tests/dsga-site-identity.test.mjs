@@ -283,6 +283,56 @@ test('control access still rejects a foreign Host Lease namespace', () => {
   render('neon-control-runtime-access', values, /Host leases must share/);
 });
 
+for (const fixed of [false, true]) test(`SQL wake grants only workload Pod list and Lease get to the API (fixed=${fixed})`, () => {
+  const chart = 'neon-control-runtime-access';
+  const namespace = 'workload-observation';
+  const values = {
+    ...valuesFor(chart), workloadNamespace: namespace, apiServiceAccount: 'wake-api',
+    hostLeaseNamespace: fixed ? 'host-observation' : namespace,
+    fixedRunnerAccess: {enabled: fixed, hostReadRole: fixed ? 'host-reader' : ''},
+  };
+  const original = render(chart, values);
+  const name = 'neon-control-offline-site-identity-sql-wake-read';
+  const selected = obj => obj.metadata.name === name;
+  assert.ok(!original.some(selected));
+  assert.deepEqual(render(chart, {...values, sqlWakeObservationEnabled: false}), original);
+  const enabled = render(chart, {...values, sqlWakeObservationEnabled: true});
+  assert.deepEqual(enabled.filter(obj => !selected(obj)), original);
+  const extra = enabled.filter(selected);
+  assert.equal(extra.length, 2);
+  const apiVersion = 'rbac.authorization.k8s.io/v1';
+  assert.deepEqual(extra.find(obj => obj.kind === 'Role'), {
+    apiVersion, kind: 'Role', metadata: {name, namespace},
+    rules: [
+      {apiGroups: [''], resources: ['pods'], verbs: ['list']},
+      {apiGroups: ['coordination.k8s.io'], resources: ['leases'], verbs: ['get']},
+    ],
+  });
+  assert.deepEqual(extra.find(obj => obj.kind === 'RoleBinding'), {
+    apiVersion, kind: 'RoleBinding', metadata: {name, namespace},
+    roleRef: {apiGroup: 'rbac.authorization.k8s.io', kind: 'Role', name},
+    subjects: [{kind: 'ServiceAccount', name: values.apiServiceAccount, namespace: fixed ? namespace : 'neon-control-offline'}],
+  });
+});
+
+test('SQL wake rejects non-boolean grants and shared API identities', () => {
+  const chart = 'neon-control-runtime-access';
+  const values = valuesFor(chart);
+  for (const sqlWakeObservationEnabled of ['true', 'false', 1, {enabled: true}]) {
+    render(chart, {...values, sqlWakeObservationEnabled}, /sqlWakeObservationEnabled/);
+  }
+  for (const other of ['workerServiceAccount', 'qualifierServiceAccount']) {
+    render(chart, {...values, sqlWakeObservationEnabled: true, apiServiceAccount: 'shared', [other]: 'shared'},
+      /separate API ServiceAccount/);
+  }
+  render(chart, {...values, sqlWakeObservationEnabled: true, apiServiceAccount: 'default'}, /separate API ServiceAccount/);
+  for (const other of ['agentServiceAccount', 'schedulerServiceAccount']) {
+    render(chart, {...values, sqlWakeObservationEnabled: true, apiServiceAccount: 'shared',
+      workloadNamespace: 'workload-observation', agentNamespace: 'workload-observation', hostLeaseNamespace: 'host-observation',
+      fixedRunnerAccess: {enabled: true, hostReadRole: 'host-reader', [other]: 'shared'}}, /separate API ServiceAccount/);
+  }
+});
+
 for (const count of [1, 5, 16]) test(`open placement keeps Node authority bound to ${count} trusted Host identities`, () => {
   const values = valuesFor('neon-autoscaler', count);
   values.placement = {allowedNodeNames: []};

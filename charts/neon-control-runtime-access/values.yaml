@@ -3,6 +3,8 @@ workloadNamespace: neon
 agentNamespace: kube-system
 agentDaemonSet: autoscaler-agent
 apiServiceAccount: neon-control-api
+# Only for the API broker's independent proof of idle Writer retirement.
+sqlWakeObservationEnabled: false
 workerServiceAccount: neon-control-worker
 qualifierServiceAccount: qualification-issuer
 nodeReadClusterRole: neon-control-runtime-worker-nodes

@@ -7,3 +7,15 @@ Storage Controller、Broker、Safekeeper、Proxy 与内置对象存储。属于 
 Helm 管理常驻对象；业务运行时及原生预算由对应所有者管理。升级保持原 release 身份，未知结果按[原操作接续](../../docs/standard/故障与接续.zh-CN.md)处理。CI 负责源码、渲染和打包检查，不能替代真实业务验收。
 
 标准配置关闭重复的旧内置 Pageserver，由 neon-managed-pageserver 承载已选定的管理模式。minio-init 是创建 bucket 的一次 Job，不是第二套 MinIO 服务。静态 PG18 SQL 候选 dsga-core/public 只预载 neon 与 pg_stat_statements；该独立静态路径不等于受管 Compute 的物理内存资格。
+
+## 按 SQL 首连恢复托管计算
+
+`proxy.sqlWake.enabled` 默认关闭。启用前先核实锁定的 `global.componentImages.proxy` 包含 DSGA V1 客户端，且控制面、Adapter 的专用监听和授权均已就绪。保持 `proxy.enabled` 开启，关闭 `legacyApiEnabled` 和旧的 `scaleToZero.enabled`。沿用默认禁用的 `projectInfoCache`，Chart 同时关闭计算路由缓存。只在直接 TCP 来源通过 IP 策略、支持的角色完成密码认证后才可请求恢复。
+
+在 `proxy.sqlWake` 下填写与 Adapter 的 `sqlWake` 同值的 `serviceName`、`proxyPort`、`proxyTokenSecret` 和 `connectTimeoutSeconds`。标准安装将两者放入同一工作负载命名空间。Adapter 服务端证书须覆盖 `<serviceName>.<命名空间>.svc`，代理只连接该名称和端口下的 HTTPS `/cplane/`，不回退到旧的 `authEndpoint`。超时采用控制面相同的 SQL 连接预算，范围 5 至 150 秒。
+
+`proxyTokenSecret` 仅引用独立的 `proxyToken`，至少 32 个可见 ASCII 字符且无空白。另由 `caSecret` 只投射验证 Adapter 的 PEM `ca.crt`。不得复用旧 HTTP 凭据、客户端 SQL 证书、Adapter 服务端私钥或内部 Broker 信任材料。证书与令牌在启动时读取，轮换时应使用新 Secret 名称并核对新 Pod。用户侧原 SQL TLS 配置不变。
+
+内部入口限 ClusterIP。公网必须显式声明 `proxy.service.public.externalTrafficPolicy=Local`。全新站点先核空命名空间与端口，在服务端拒绝接管已有 Service，创建后复核实际策略。升级时在服务端核查原 Service 归属、选择器、端口和 Local 策略，拒绝缺少现场证据的离线升级。关闭唤醒时保留已选的 Local 设置。
+
+代理以 TCP 对端为准，拒绝 PROXY Protocol v2 和私网白名单绕过。Local 只限制节点转发，无法证明上游保留了来源。放行前必须从真实入口核实源地址、无中间代理或 SNAT，并确认流量仅到达有本地就绪代理的节点。重调度后也要满足这些条件。无法确认时保持关闭，不调整现有入口或绑定节点。

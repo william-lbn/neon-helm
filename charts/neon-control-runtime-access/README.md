@@ -11,3 +11,11 @@ Worker具有业务namespace的CM更新权，是为原每VM State角色的合法�
 `fixedRunnerAccess.enabled` 用于 Host 与工作负载分属不同命名空间的站点。API 和 Worker 复用业务命名空间的现有身份。运行时命名空间单独创建 Qualifier 身份，节点名和 Host Lease 仍须精确匹配。Worker 只读取指定命名空间和 Role，并更新两个固定绑定。Runner 使用与 VM UID 和启动代际绑定的 ServiceAccount，获取相同的 Node 和 Host Lease 只读权限。Control 发行目录须引用安装后读回的 Role、绑定及两个命名空间 UID。
 
 Agent 按租户命名空间管理 Owner Lease，并从专用运行时命名空间按名读取 Runtime Selection。Scheduler 在私有业务命名空间核验 Owner 和原调度记录。应用新发行或卸载前，按原业务入口完成本发行所属 VM 的退出、Owner 结算和验证，再撤销固定绑定。
+
+## SQL 首连恢复的退场检查
+
+`sqlWakeObservationEnabled` 默认关闭，只接受布尔值。启用后，业务命名空间增加一对独立的 `Role` 和 `RoleBinding`，仅绑定 `apiServiceAccount`。默认模式沿用发行命名空间内的 API 身份，`fixedRunnerAccess.enabled` 模式沿用业务命名空间内的 API 身份。API 必须使用独立身份，不能使用 `default` 或与本图表中的 Worker、Qualifier、Agent、Scheduler 共用同一身份。撤销时关闭此值并核实这两个对象已移除，原 Worker、Qualifier 和节点权限不变。
+
+API 按原 VM 身份派生 Owner Lease 名，并分页核对所有 Pod 的属主。新权限仅含业务命名空间内的 `leases.get` 和 `pods.list`。这会允许读取该命名空间内已知名称的任意 Lease 和完整的 Pod 列表。若 Host Lease 也在这个命名空间，按名读取的范围也包括它们。要求隔离 Host Lease 的站点应使用现有的独立 Host 命名空间模式。
+
+该选项只提供退场检查所需的权限。启用 SQL 首连恢复还需单独配置控制面、代理的身份与连接策略。若无法确认旧 Lease 和原属 Pod 已退出，API 拒绝签发恢复证明。

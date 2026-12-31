@@ -20,6 +20,106 @@ from standard_contract import OperationContract, atomic_json, input_manifest, lo
 from standard_contract import configure_compute_startup, verify_packaged_control_charts
 
 
+from standard_contract import bind_sql_wake, ready_control_policy, verify_sql_wake_catalog
+
+
+class SQLWakeBindings(unittest.TestCase):
+    def setUp(self):
+        root = pathlib.Path(__file__).resolve().parents[1] / 'profiles/standard-site/values'
+        self.values = {p.stem: json.loads(p.read_bytes()) for p in sorted(root.glob('*.json'))}
+        self.values['runtime-access']['workloadNamespace'] = 'customers'
+        self.public = self.values['core']['proxy']['service']['public']
+        self.public['externalTrafficPolicy'] = 'Local'
+        self.policy = dict(enabled=True, proxyPort=18443, brokerPort=19443, certificateDays=60,
+                           connectTimeoutSeconds=109, externalTrafficPolicy='Local')
+        self.site = dict(name='first', namespaces=dict(workload='customers'), sqlWake=self.policy,
+                         sqlService=dict(type='NodePort', host='sql.example.org', nodePort=self.public['nodePort']),
+                         releases={k: dict(release=k + '-test') for k in ('adapter', 'control', 'core')})
+
+    def test_disabled_preserves_values_and_permissions(self):
+        del self.site['sqlWake']
+        del self.public['externalTrafficPolicy']
+        original = json.dumps(self.values)
+        self.assertIsNone(bind_sql_wake(self.site, self.values))
+        self.assertEqual(original, json.dumps(self.values))
+        self.site['sqlWake'] = dict(enabled=False, brokerPort=19443)
+        with self.assertRaises(RuntimeError):
+            bind_sql_wake(self.site, self.values)
+
+    def test_derive_consistent_names_and_permissions(self):
+        bound = bind_sql_wake(self.site, self.values)
+        proxy = self.values['core']['proxy']['sqlWake']
+        control = self.values['control']
+        adapter = self.values['adapter']['sqlWake']
+        self.assertEqual(len(set(bound['names'].values())), 7)
+        self.assertEqual(bound['days'], 60)
+        self.assertEqual(proxy['proxyTokenSecret'], adapter['proxyTokenSecret'])
+        self.assertEqual(bound['adapter'], proxy['serviceName'] + '.customers.svc')
+        self.assertEqual(bound['adapter'], control['sqlWake']['adapterName'])
+        self.assertEqual(self.values['adapter']['fullnameOverride'], control['sqlWake']['adapterServiceAccount'])
+        self.assertEqual(bound['broker'], control['sqlWake']['serviceName'] + '.customers.svc')
+        self.assertEqual(bound['broker'], adapter['brokerName'])
+        self.assertEqual(proxy['proxyPort'], adapter['proxyPort'])
+        self.assertEqual(adapter['brokerPort'], control['sqlWake']['brokerPort'])
+        self.assertEqual({s['connectTimeoutSeconds'] for s in (proxy, adapter, control['sqlWake'])}, {109})
+        self.assertTrue(self.values['runtime-access']['sqlWakeObservationEnabled'])
+        self.assertFalse(control['dsga']['autoSuspensionEnabled'])
+        ready_control_policy(control, self.site)
+        self.assertTrue(control['dsga']['autoSuspensionEnabled'])
+        self.assertFalse(control['api'].get('scaleToZeroEnabled', False))
+
+    def test_internal_only_uses_distinct_identity_per_site(self):
+        del self.policy['externalTrafficPolicy']
+        self.site['sqlService'] = dict(type='ClusterIP')
+        self.public.clear()
+        self.public.update(type='ClusterIP', enabled=False)
+        original = json.dumps(self.values)
+        first = bind_sql_wake(self.site, self.values)
+        self.assertEqual(first, bind_sql_wake(self.site, json.loads(original)))
+        self.site['name'] = 'next'
+        second = bind_sql_wake(self.site, json.loads(original))
+        self.assertTrue(set(first['names'].values()).isdisjoint(second['names'].values()))
+
+    def test_reject_invalid_inputs_before_binding(self):
+        original = json.dumps(self.values)
+        for key, value in (('proxyPort', 8080), ('brokerPort', 8788), ('enabled', 1),
+                           ('connectTimeoutSeconds', 151), ('connectTimeoutSeconds', 4),
+                           ('certificateDays', False), ('externalTrafficPolicy', 'Cluster'),
+                           ('proxyToken', 'invalid'), ('brokerPort', 65536)):
+            with self.subTest(field=key, value=value), self.assertRaises(RuntimeError):
+                bind_sql_wake(dict(self.site, sqlWake={**self.policy, key: value}), self.values)
+        self.assertEqual(original, json.dumps(self.values))
+        del self.public['externalTrafficPolicy']
+        with self.assertRaises(RuntimeError):
+            bind_sql_wake(self.site, self.values)
+
+    def test_refuse_partial_wiring_or_credential_alias(self):
+        before = json.dumps(self.values)
+        reserved = bind_sql_wake(self.site, json.loads(before))['names']['ticket']
+        for section, key, value in (('runtime-access', 'apiServiceAccount', 'other'),
+                                    ('runtime-access', 'sqlWakeObservationEnabled', True),
+                                    ('adapter', 'proxyTokenSecret', reserved),
+                                    ('adapter', 'fullnameOverride', 'default'),
+                                    ('adapter', 'sqlWake', dict(enabled=True))):
+            v = json.loads(before)
+            v[section][key] = value
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                pristine = json.dumps(v)
+                bind_sql_wake(self.site, v)
+            self.assertEqual(pristine, json.dumps(v))
+
+    def test_all_compute_profiles_bind_adapter(self):
+        adapter = self.values['adapter']
+        supply = dict(adapter_service_account=adapter['fullnameOverride'])
+        release = dict(creation=dict(vm=dict(generic_guest=dict(supply=supply))))
+        catalog = dict(releases=[release, json.loads(json.dumps(release))])
+        verify_sql_wake_catalog(catalog, adapter)
+        supply['adapter_service_account'] = 'other'
+        with self.assertRaises(RuntimeError):
+            verify_sql_wake_catalog(catalog, adapter)
+        supply.clear()
+        with self.assertRaises(RuntimeError):
+            verify_sql_wake_catalog(catalog, adapter)
 class StateLockCleanup(unittest.TestCase):
     def test_contended_descriptor_closes_before_error_escapes(self):
         # Linux keeps the holder live. Inspect the lock inode while the

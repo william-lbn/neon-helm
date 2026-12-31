@@ -39,3 +39,17 @@ managedRuntimeRead:
 storageManagement:
   enabled: false
   profile: {}
+
+# 开启前由站点提供独立服务、端口、信任链和连接时限，参见 README。
+# 只填写 Secret 对象名。请勿在 values 内放入令牌、证书或私钥。
+sqlWake:
+  enabled: false
+  # serviceName             独立的 TLS ClusterIP 短名称
+  # proxyPort               Proxy 调用本服务的端口
+  # brokerName              API Broker 的服务 DNS 名
+  # brokerPort              API Broker 的双向 TLS 端口
+  # connectTimeoutSeconds   与 API 及 Proxy 一致的连接时限，5 到 150 秒
+  # proxyTokenSecret        proxyToken
+  # proxyTLSSecret          tls.crt、tls.key
+  # brokerClientTLSSecret   tls.crt、tls.key
+  # brokerCASecret          ca.crt

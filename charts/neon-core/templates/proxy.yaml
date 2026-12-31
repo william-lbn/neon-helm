@@ -1,4 +1,5 @@
 {{- if .Values.proxy.enabled }}
+{{- $sqlWake := .Values.proxy.sqlWake | default dict }}
 {{- if .Values.proxy.legacyApiEnabled }}
 {{- if .Values.proxy.scaleToZero.enabled }}
 apiVersion: v1
@@ -123,9 +124,17 @@ spec:
         - --http=0.0.0.0:7001
         - --mgmt=0.0.0.0:7000
         - --auth-backend=control-plane
+        {{- if $sqlWake.enabled }}
+        - --auth-endpoint=https://{{ $sqlWake.serviceName }}.{{ .Release.Namespace }}.svc:{{ int $sqlWake.proxyPort }}/cplane/
+        - --dsga-sql-wake
+        - --dsga-sql-wake-ca=/etc/neon/sql-wake/ca.crt
+        - --proxy-protocol-v2=rejected
+        - --is-private-access-proxy=false
+        {{- else }}
         - --auth-endpoint={{ .Values.proxy.authEndpoint }}
+        {{- end }}
         - --project-info-cache={{ .Values.proxy.projectInfoCache | default "size=0,ttl=0s,max_roles=500,gc_interval=60m" }}
-        {{- if .Values.proxy.scaleToZero.enabled }}
+        {{- if or $sqlWake.enabled .Values.proxy.scaleToZero.enabled }}
         - --wake-compute-cache=size=0
         {{- end }}
         - --tls-cert=/tls/tls.crt
@@ -138,15 +147,34 @@ spec:
         - name: OTEL_EXPORTER_OTLP_ENDPOINT
           value: {{ required "proxy.tracing.otlpEndpoint is required when tracing is enabled" .Values.proxy.tracing.otlpEndpoint | quote }}
         {{- end }}
+        {{- if $sqlWake.enabled }}
+        - name: NEON_SQL_CONNECT_TIMEOUT_SECONDS
+          value: {{ int $sqlWake.connectTimeoutSeconds | quote }}
+        - name: NEON_PROXY_TO_CONTROLPLANE_TOKEN
+          valueFrom: { secretKeyRef: { name: {{ $sqlWake.proxyTokenSecret | quote }}, key: proxyToken } }
+        {{- else }}
         - name: NEON_PROXY_TO_CONTROLPLANE_TOKEN
           valueFrom: { secretKeyRef: { name: {{ .Values.proxy.authSecret }}, key: proxyToken } }
+        {{- end }}
         ports: [{ name: postgres, containerPort: 4432 }, { name: metrics, containerPort: 7001 }]
         readinessProbe:
           httpGet: { path: /v1/status, port: metrics }
           initialDelaySeconds: 5
+        {{- if $sqlWake.enabled }}
+        volumeMounts:
+        - { name: tls, mountPath: /tls, readOnly: true }
+        - { name: sql-wake-ca, mountPath: /etc/neon/sql-wake, readOnly: true }
+        {{- else }}
         volumeMounts: [{ name: tls, mountPath: /tls, readOnly: true }]
+        {{- end }}
       volumes:
       - { name: tls, secret: { secretName: {{ .Values.proxy.tlsSecret }} } }
+      {{- if $sqlWake.enabled }}
+      - name: sql-wake-ca
+        secret:
+          secretName: {{ $sqlWake.caSecret | quote }}
+          items: [{ key: ca.crt, path: ca.crt }]
+      {{- end }}
 ---
 apiVersion: v1
 kind: Service

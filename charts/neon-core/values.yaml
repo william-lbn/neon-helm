@@ -127,6 +127,11 @@ proxy:
     otlpEndpoint: ""
   image: ""                  # python:3.13-slim@sha256:... for the one-endpoint API adapter
   authEndpoint: http://proxy-api:8080/cplane/ # set to a dynamic adapter for managed endpoints
+  # Dedicated HTTPS connection to the adapter. No credential or timeout fallback.
+  sqlWake:
+    enabled: false
+    # Match the adapter's sqlWake.serviceName, proxyPort, proxyTokenSecret
+    # and connectTimeoutSeconds. caSecret supplies only the adapter's ca.crt.
   # Keep credential reads current until Redis invalidation/outbox is deployed.
   # Enabling a TTL cache without invalidation breaks password rotation.
   projectInfoCache: size=0,ttl=0s,max_roles=500,gc_interval=60m
@@ -150,6 +155,8 @@ proxy:
       name: neon-proxy-public
       type: ClusterIP
       nodePort: 30432
+      # SQL wake with a public NodePort requires an existing, independently
+      # verified source-preserving Service and explicit externalTrafficPolicy: Local.
 storageController:
   # Optional hostname pin for the controller role. Must be one of placement.allowedNodeNames.
   nodeSelector: {}

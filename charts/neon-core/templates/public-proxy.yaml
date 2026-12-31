@@ -8,6 +8,9 @@ metadata:
   labels: {app.kubernetes.io/part-of: neon, app.kubernetes.io/instance: {{ .Release.Name }}}
 spec:
   type: {{ .Values.proxy.service.public.type }}
+  {{- with .Values.proxy.service.public.externalTrafficPolicy }}
+  externalTrafficPolicy: {{ . | quote }}
+  {{- end }}
   selector: {app: proxy}
   ports:
     - {name: postgres, port: {{ .Values.proxy.service.port }}, targetPort: postgres{{ if eq .Values.proxy.service.public.type "NodePort" }}, nodePort: {{ .Values.proxy.service.public.nodePort }}{{ end }}}

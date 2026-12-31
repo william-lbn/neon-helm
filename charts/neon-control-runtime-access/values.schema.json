@@ -15,6 +15,7 @@
     "hostLeaseNames"
   ],
   "properties": {
+    "sqlWakeObservationEnabled": {"type": "boolean"},
     "fixedRunnerAccess": {
       "type": "object",
       "additionalProperties": false,

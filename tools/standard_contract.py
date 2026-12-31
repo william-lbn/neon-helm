@@ -78,6 +78,8 @@ def verify_sql_publication(sql, namespace, domain, releases, proxy, service, dep
     spec = service['spec']
     ports = [p for p in spec.get('ports', []) if p.get('name') == 'postgres']
     if (service['metadata']['name'] != proxy['public']['name'] or spec.get('type') != 'NodePort'
+            or ('externalTrafficPolicy' in proxy['public']
+                and spec.get('externalTrafficPolicy') != proxy['public']['externalTrafficPolicy'])
             or spec.get('selector') != {'app': 'proxy'} or len(ports) != 1
             or ports[0].get('protocol') != 'TCP' or ports[0].get('targetPort') != 'postgres'
             or ports[0].get('port') != proxy['port'] or ports[0].get('nodePort') != sql['nodePort']):
@@ -113,6 +115,128 @@ def require_sql_node_port_free(port, services):
     require_node_port_free(port, services, 'SQL')
 
 
+def sql_wake_policy(site):
+    policy = site.get('sqlWake', {'enabled': False})
+    if not isinstance(policy, dict) or type(policy.get('enabled')) is not bool:
+        raise RuntimeError('sqlWake.enabled 必须为布尔值')
+    if not policy['enabled']:
+        if len(policy) != 1:
+            raise RuntimeError('未启用的 SQL 唤醒配置中存在残留项')
+        return None
+    bounds = {'brokerPort': (1024, 65535), 'proxyPort': (1024, 65535),
+              'connectTimeoutSeconds': (5, 150), 'certificateDays': (1, 365)}
+    required = {'enabled', *bounds}
+    sql = site.get('sqlService')
+    if not isinstance(sql, dict) or sql.get('type') not in ('NodePort', 'ClusterIP'):
+        raise RuntimeError('启用 SQL 唤醒前须明确 SQL 入口')
+    if sql['type'] == 'NodePort':
+        required.add('externalTrafficPolicy')
+        if policy.get('externalTrafficPolicy') != 'Local':
+            raise RuntimeError('公开 SQL 首连要求显式声明 Local 流量策略')
+    if set(policy) != required:
+        raise RuntimeError('请声明代理端口、Broker 端口、连接时限和证书有效期')
+    for name, (lo, hi) in bounds.items():
+        n = policy[name]
+        if type(n) is not int or not lo <= n <= hi:
+            raise RuntimeError('无效的 SQL 唤醒设置 ' + name)
+    return policy.copy()
+
+
+def bind_sql_wake(site, values):
+    """Derive the four charts from one frozen site policy before any mutation."""
+    adapter, control, access = (values[k] for k in ('adapter', 'control', 'runtime-access'))
+    proxy = values['core']['proxy']
+    for section in (adapter, control, proxy):
+        if 'sqlWake' in section:
+            declared = section['sqlWake']
+            if not isinstance(declared, dict) or set(declared) != {'enabled'} or declared['enabled'] is not False:
+                raise RuntimeError('统一安装须从站点 sqlWake 派生，不能在单个 Chart 预置')
+    if access.get('sqlWakeObservationEnabled', False) is not False:
+        raise RuntimeError('站点尚未绑定，不能提前授予 SQL 唤醒观察权限')
+    policy = sql_wake_policy(site)
+    if policy is None:
+        return None
+    if (control['worker']['enabled'] is not True or proxy['enabled'] is not True or proxy['service']['type'] != 'ClusterIP'
+            or proxy['legacyApiEnabled'] is not False or proxy['scaleToZero']['enabled'] is not False
+            or control['api'].get('scaleToZeroEnabled', False) is not False):
+        raise RuntimeError('SQL 首连需要独立的控制面进程和托管代理，不能复用旧的缩零路径')
+    ns = site['namespaces']['workload']
+    dns = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+    if not re.fullmatch(dns, ns) or access['workloadNamespace'] != ns:
+        raise RuntimeError('SQL 服务命名空间与工作负载不一致')
+    sql = validate_sql_service(site.get('sqlService'), control['service'])
+    public = proxy['service']['public']
+    if (sql['type'] == 'NodePort' and (public['enabled'] is not True or public['type'] != 'NodePort'
+            or public.get('externalTrafficPolicy') != 'Local' or public.get('nodePort') != sql['nodePort'])):
+        raise RuntimeError('公开 SQL 首连要求显式保留客户端来源的 Local 路由')
+    if sql['type'] == 'ClusterIP' and (public['enabled'] is not False or public['type'] != 'ClusterIP'
+                                       or 'externalTrafficPolicy' in public or 'nodePort' in public):
+        raise RuntimeError('站点只允许集群内 SQL 入口')
+    # These ports are listeners in the corresponding chart, not site defaults.
+    if policy['proxyPort'] == 8080 or policy['brokerPort'] in (8788, 8792, 8793, 8795):
+        raise RuntimeError('SQL 唤醒专用端口与已保留的进程端口重叠')
+    release = site['releases']['control']['release']
+    prefix = (control.get('fullnameOverride') or release + '-control')[:50].removesuffix('-')
+    if (access['apiServiceAccount'] != prefix + '-api' or access['workerServiceAccount'] != prefix + '-worker'):
+        raise RuntimeError('SQL 唤醒观察授权与计算控制面的身份不一致')
+    # No node, address, issuer, secret name, resource size or tenant policy in
+    # the distribution. Names are stable only inside this immutable site.
+    seed = [site['name'], ns, *(site['releases'][k]['release'] for k in ('control', 'adapter', 'core'))]
+    suffix = sha(json.dumps(seed, separators=(',', ':')).encode())[:16]
+
+    def name(kind):
+        return 'sql-wake-' + kind + '-' + suffix
+
+    def service(kind):
+        return name(kind) + '.' + ns + '.svc'
+
+    secrets = {kind: name(kind) for kind in ('bearer', 'ticket', 'adapter-server', 'adapter-client',
+                                            'broker-server', 'broker-ca', 'adapter-ca')}
+
+    def contains_reserved(v):
+        if isinstance(v, dict):
+            return any(contains_reserved(item) for item in v.values())
+        if isinstance(v, list):
+            return any(contains_reserved(item) for item in v)
+        return isinstance(v, str) and v in reserved
+
+    reserved = set(secrets.values()) | {name('broker'), name('adapter')}
+    if contains_reserved(values):
+        raise RuntimeError('新 SQL 身份与已使用的资源重名')
+    account = adapter.get('fullnameOverride')
+    if (not isinstance(account, str) or not re.fullmatch(r'[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?', account)
+            or account in ('default', access['apiServiceAccount'], access['workerServiceAccount'])):
+        raise RuntimeError('SQL 适配器必须使用独立的工作负载身份')
+    common = dict(enabled=True, connectTimeoutSeconds=policy['connectTimeoutSeconds'])
+    route = dict(common, serviceName=name('adapter'), proxyPort=policy['proxyPort'],
+                 proxyTokenSecret=secrets['bearer'])
+    proxy['sqlWake'] = dict(route, caSecret=secrets['adapter-ca'])
+    adapter['sqlWake'] = dict(route, brokerPort=policy['brokerPort'], brokerName=service('broker'),
+                              brokerCASecret=secrets['broker-ca'], proxyTLSSecret=secrets['adapter-server'],
+                              brokerClientTLSSecret=secrets['adapter-client'])
+    control['sqlWake'] = dict(common, serviceName=name('broker'), brokerPort=policy['brokerPort'],
+                              adapterServiceAccount=account,
+                              adapterName=service('adapter'), ticketKeySecret=secrets['ticket'],
+                              brokerTLSSecret=secrets['broker-server'])
+    access['sqlWakeObservationEnabled'] = True
+    return dict(names=secrets, adapter=service('adapter'), broker=service('broker'), days=policy['certificateDays'])
+
+
+def verify_sql_wake_catalog(catalog, adapter):
+    """A new VM must grant reads to the same Adapter as its owning release."""
+    account = adapter.get('fullnameOverride')
+    releases = catalog.get('releases')
+    if not account or not isinstance(releases, list) or not releases:
+        raise RuntimeError('缺少负责 SQL 路由的 Adapter 身份或发行规格')
+    for release in releases:
+        try:
+            declared = release['creation']['vm']['generic_guest']['supply']['adapter_service_account']
+        except (KeyError, TypeError):
+            raise RuntimeError('计算目录缺少 Adapter 身份') from None
+        if declared != account:
+            raise RuntimeError('计算目录中每代 VM 的路由读取身份必须与 Adapter 一致')
+
+
 def ready_control_policy(values, site):
     """Apply site features only when the standard install enables resource creation."""
     settings = values['api']
@@ -121,6 +245,10 @@ def ready_control_policy(values, site):
         raise RuntimeError('pitrEnabled 必须为布尔值')
     settings.update(creationEnabled=True, pitrEnabled=pitr)
     values['dsga'].update(createEnabled=True, suspensionEnabled=True)
+    if values.get('sqlWake', {}).get('enabled'):
+        if not sql_wake_policy(site):
+            raise RuntimeError('站点未声明 SQL 唤醒')
+        values['dsga']['autoSuspensionEnabled'] = True
 
 
 def safe_path(path):

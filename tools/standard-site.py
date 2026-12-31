@@ -3,6 +3,7 @@
 import argparse,base64,copy,decimal,fcntl,hashlib,json,os,pathlib,re,secrets,subprocess,time,urllib.parse,urllib.request
 from standard_pod_protection import active_host_namespaces, check_pod_protection, pod_protection_namespaces
 from standard_contract import OperationContract,atomic_json,private_state,lock_state,safe_path,verify_images,preflight_image_references,ready_control_policy
+from standard_contract import bind_sql_wake, verify_sql_wake_catalog
 from standard_contract import require_external_sql_host,verify_sql_publication,require_node_port_free,require_sql_node_port_free,sql_certificate_san,validate_sql_service
 from standard_console import console_identity,install_console_certificate
 from standard_branch_relay import install_branch_trust,bind_branch
@@ -470,6 +471,9 @@ class Site:
    if u.scheme!='https' or u.port is None:raise RuntimeError('Explicit TLS Gateway port required')
    value[key]='https://'+self.entries['gateway']['release']+'.'+ns+'.svc:'+str(u.port)
   gateway_routes(ns,release,control['api'],auto['dsga']['agent'])
+  self.sql_wake=bind_sql_wake(self.config,self.values)
+  if self.sql_wake:
+   verify_sql_wake_catalog(host_document((self.base/self.config['catalogTemplate']).read_bytes()),self.values['adapter'])
   mgmt=core['storageController']['management'];self.values['pageserver']['config']['controllerEndpoint']='https://'+mgmt['serviceName']+'.'+ns+'.svc:'+str(mgmt['port'])+'/upcall/v1/';self.values['neonvm']['controller']['managedMemoryRetirement']['namespaces']=[ns]
  def save(self):
   if self.readonly:raise RuntimeError('只读检查不能修改安装收据')
@@ -509,7 +513,7 @@ class Site:
  def preflight(self):
   version=self.kube('version')['serverVersion'];minor=re.sub('[^0-9]','',version['minor'])
   if version['major']!='1' or minor!=self.config['kubernetesMinor']:raise RuntimeError('实际 Kubernetes 版本与显式站点及发行资格不一致，尚未创建产品资源')
-  if 'computeQualification' in self.config:
+  if 'computeQualification' in self.config or self.sql_wake:
    for ns in (self.ns['workload'],self.ns['platform']):
     existing=self.get('namespace',ns)
     if existing and not any(r['kind']=='Namespace' and r['name']==ns and r['uid']==existing['metadata']['uid'] for r in self.report['createdResources']):
@@ -578,7 +582,40 @@ class Site:
   subject=(self.config['name']+' '+name)
   if len(subject)>64:subject=self.config['name'][:40]+'-'+digest(subject.encode())[:12]+' '+name[:10]
   self.command('openssl','req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:P-256','-nodes','-days','3650','-subj','/CN='+subject,'-addext','basicConstraints=critical,CA:TRUE,pathlen:0','-addext','keyUsage=critical,keyCertSign,cRLSign','-keyout',str(key),'-out',str(cert));return key,cert
+ def sqlWakeCredentials(self):
+  # This entire phase is covered by the immutable installation receipt. Never
+  # replace a partially generated keypair, even if the Secret was not created.
+  cfg=self.sql_wake
+  names=cfg['names']
+  directory=self.state/'pki'
+  def identity(role,hostname,purpose):
+   prefix='sql-wake-'+role
+   if any(directory.glob(prefix+'.*')) or any(directory.glob(prefix+'-issuer.*')):
+    raise RuntimeError('Reconcile original SQL wake PKI before retrying')
+   issuer,ca=self.rootCA(prefix+'-issuer')
+   key,csr,cert,ext=[directory/(prefix+'.'+suffix) for suffix in ('key','csr','crt','cnf')]
+   ext.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n'
+                  'extendedKeyUsage='+purpose+'\nsubjectAltName=DNS:'+hostname+'\n')
+   self.command('openssl','req','-new','-newkey','ec','-pkeyopt','ec_paramgen_curve:P-256','-nodes',
+                '-subj','/CN='+prefix,'-keyout',str(key),'-out',str(csr))
+   self.command('openssl','x509','-req','-in',str(csr),'-CA',str(ca),'-CAkey',str(issuer),
+                '-CAcreateserial','-days',str(cfg['days']),'-extfile',str(ext),'-out',str(cert))
+   self.command('openssl','verify','-purpose','sslclient' if purpose=='clientAuth' else 'sslserver',
+                '-verify_hostname',hostname,'-CAfile',str(ca),str(cert))
+   return {'tls.key':key.read_text(),'tls.crt':cert.read_text()},ca.read_text()
+  front,frontCA=identity('adapter-server',cfg['adapter'],'serverAuth')
+  client,clientCA=identity('adapter-client',cfg['adapter'],'clientAuth')
+  server,serverCA=identity('broker-server',cfg['broker'],'serverAuth')
+  # Only the public CA of the client issuer belongs next to the Broker leaf.
+  server['ca.crt']=clientCA
+  for role,pair in [('adapter-server',front),('adapter-client',client),('broker-server',server)]:
+   self.secret(names[role],pair,type='kubernetes.io/tls',immutable=True)
+  for role,ca in [('adapter-ca',frontCA),('broker-ca',serverCA)]:
+   self.secret(names[role],{'ca.crt':ca},immutable=True)
+  self.secret(names['ticket'],{'ticketKey':base64.b64encode(secrets.token_bytes(32)).decode('ascii')},immutable=True)
+  self.secret(names['bearer'],{'proxyToken':secrets.token_urlsafe(32)},immutable=True)
  def credentials(self):
+  if self.sql_wake:self.sqlWakeCredentials()
   core=self.values['core'];control=self.values['control'];metadata=self.values['metadata'];pageserver=self.values['pageserver'];adapter=self.values['adapter'];ns=self.ns['workload'];token=lambda:secrets.token_urlsafe(32)
   cpPassword=token();controllerPassword=token();admin=token();self.private('admin.private.json',{'username':'admin','password':admin})
   self.secret(metadata.get('existingSecret','neon-control-v2-db'),{'password':cpPassword});self.secret(control['api']['existingSecret'],{'database-url':'postgresql://'+metadata.get('username','neon_control_v2')+':'+cpPassword+'@'+metadata.get('fullnameOverride','neon-control-v2-db')+':5432/'+metadata.get('database','neon_control_v2')+'?sslmode=disable','admin-password':admin,'idempotency-key':base64.b64encode(secrets.token_bytes(32)).decode()})
@@ -670,6 +707,10 @@ class Site:
   self.checkContract()
   package=pathlib.Path(__file__).resolve().parents[1]
   lock=json.loads(safe_path(package/'standard-source-lock.json').read_text())
+  if self.sql_wake:
+   from standard_sql_wake_artifacts import verify_sql_wake_artifacts
+   self.report['sqlWakeApprovalSHA256']=verify_sql_wake_artifacts(
+    lock,self.config['registry'],self.values,image_project=self.config['imageProject'])
   values=self.values['gateway'];runtime=values.setdefault('runtime',{})
   binary=gateway_artifact(lock,self.config['registry'],values['image']['reference'],self.gatewayInputCA)
   if (runtime.get('mode','image')!='image' or runtime.get('binaryHostPath') or

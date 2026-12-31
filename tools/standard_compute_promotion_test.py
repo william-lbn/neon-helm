@@ -60,6 +60,133 @@ def binding(lock, template, row):
     return record, pool
 
 
+class FixedSite(unittest.TestCase):
+    """A measured ordinary-page birth only authorizes that exact fixed shape."""
+
+    @staticmethod
+    def birth(pg=17):
+        from standard_compute_acceptance import FIXED_CONTRACT
+        from standard_compute_candidate import trial_catalog
+        from standard_compute_candidate_test import first_shape
+        _, public, compact, _, _ = example(pg)
+        public['releases'].append(json.loads(compact['candidateJSON'])['releases'][-1])
+        choice = first_shape()['candidates'][0]
+        choice['postgresVersion'] = pg
+        trial = trial_catalog(public, [choice])
+        row = trial['releases'][-1]
+        vm = row['creation']['vm']
+        vm['placement']['allowed_node_names'] = ['next-host']
+        del vm['generic_guest']['supply']['host_leases'][0]
+        raw = encode(trial)
+        contract = dict(apiVersion=FIXED_CONTRACT, region=row['region'], namespace=row['creation']['namespace'],
+                        postgresVersion=pg, flavor=choice['id'], bounds=row['bounds'],
+                        nodes=['next-host'], candidateSHA256=digest(raw))
+        return public, dict(contract=contract, candidateJSON=raw.decode()), dict(
+            postgresVersion=pg, id=choice['id']), choice
+
+    def test_fixed_full_pool_no_inherited_interval(self):
+        from standard_compute_promotion import reconstruct_fixed
+        from standard_compute_candidate import trial_catalog
+        for pg in (17, 18):
+            args = self.birth(pg)
+            frozen = encode(args)
+            public, values, entry, selected = args
+            row = reconstruct_fixed(*args)
+            self.assertEqual(row, trial_catalog(public, [selected])['releases'][-1])
+            self.assertEqual(identity(row), (pg, entry['id']))
+            self.assertFalse(row['default_flavor'])
+            self.assertNotIn('compute_sizing', row)
+            self.assertEqual(row['bounds'], values['contract']['bounds'])
+            self.assertEqual(row['creation']['vm']['placement']['allowed_node_names'], ['first-host', 'next-host'])
+            row['creation']['vm']['placement'].clear()
+            self.assertEqual(encode(args), frozen)
+
+    def test_fixed_rejects_changed_plan_even_if_rehashed(self):
+        from standard_compute_promotion import reconstruct_fixed
+        for change in ('runner', 'original', 'default', 'interval', 'order', 'lease'):
+            args = self.birth()
+            values = args[1]
+            trial = json.loads(values['candidateJSON'])
+            rows = trial['releases']
+            added = rows[-1]
+            vm = added['creation']['vm']
+            if change == 'runner':
+                vm['runner_pod_resources']['memory_request_bytes'] += 1
+            elif change == 'original':
+                rows[-2]['creation']['namespace'] = 'changed'
+            elif change == 'default':
+                added['default_flavor'] = True
+            elif change == 'interval':
+                added['compute_sizing'] = {}
+            elif change == 'order':
+                rows[:2] = reversed(rows[:2])
+            else:
+                vm['generic_guest']['supply']['host_leases'][0]['namespace'] = 'outside'
+            raw = encode(trial)
+            values['candidateJSON'] = raw.decode()
+            values['contract']['candidateSHA256'] = digest(raw)
+            with self.assertRaises(ValueError):
+                reconstruct_fixed(*args)
+
+    def test_fixed_rejects_unrelated_authority_or_pool(self):
+        from standard_compute_promotion import reconstruct_fixed
+        for patch in (dict(nodes=[]), dict(nodes=['unrelated']), dict(nodes=['next-host'] * 2),
+                      dict(apiVersion=CONTRACT), dict(compact={}), dict(region='other'), dict(bounds={}),
+                      dict(namespace='other'), dict(candidateSHA256='c'*64), dict(postgresVersion=18)):
+            args = self.birth()
+            args[1]['contract'].update(patch)
+            with self.assertRaises(ValueError):
+                reconstruct_fixed(*args)
+        public, values, entry, choice = self.birth()
+        for bad in (dict(id='different'), dict(postgresVersion=18)):
+            with self.assertRaises(ValueError):
+                reconstruct_fixed(public, values, dict(entry, **bad), choice)
+
+    def test_fixed_retains_every_previous_offer(self):
+        from standard_compute_promotion import _fixed_retained, reconstruct_fixed
+        from standard_compute_profiles import validate_additions
+        args = self.birth()
+        public = args[0]
+        base, retained = _fixed_retained(public)
+        self.assertEqual(len(retained), 1)
+        row = reconstruct_fixed(*args)
+        pg, flavor = identity(row)
+        retained[f'{pg}/{flavor}'] = canonical_sha(row)
+        binding = dict(retainedBaseSHA256=base, retainedRowsSHA256=retained)
+        result = deepcopy(public)
+        result['releases'].append(row)
+        validate_additions(binding, public, result)
+        for idx in (0, -2, -1):
+            bad = deepcopy(result)
+            bad['releases'][idx]['region'] = 'other'
+            with self.assertRaises(ValueError):
+                validate_additions(binding, public, bad)
+        with self.assertRaises(ValueError):
+            _fixed_retained(dict(public, releases=public['releases'] * 2))
+
+    def test_fixed_receipt_cannot_reuse_compact_evidence(self):
+        from standard_compute_acceptance import FIXED_CONTRACT, receipt_identity
+        from standard_compute_acceptance_test import inputs as receipt_inputs
+        _, values, accepted, _, _ = receipt_inputs()
+        contract = values['contract']
+        with self.assertRaises(ValueError):
+            receipt_identity(contract, accepted, fixed=True)
+        contract['apiVersion'] = FIXED_CONTRACT
+        with self.assertRaises(ValueError):
+            receipt_identity(contract, accepted, fixed=True)
+        del contract['compact']
+        with self.assertRaises(ValueError):
+            receipt_identity(contract, accepted)
+        self.assertEqual(receipt_identity(contract, accepted, fixed=True)['projectID'], accepted['project'])
+
+    def test_fixed_reader_requires_exact_case(self):
+        case = 'TestOriginalFixedComputeRelease'
+        trace = f'=== RUN   {case}\n--- PASS: {case} (0.01s)\nPASS\n'.encode()
+        self.assertTrue(_reader_passed(trace, case))
+        self.assertFalse(_reader_passed(trace, 'TestOriginalCompactComputeRelease'))
+        self.assertFalse(_reader_passed(b'PASS\n', case))
+
+
 class CompactChoice(unittest.TestCase):
     """Only data transformations. Private startup and SQL qualification stay mandatory."""
 

@@ -14,11 +14,12 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from standard_b3_release import bind_wiring
-from standard_compute_acceptance import business_checksum, verify_receipts
+from standard_compute_acceptance import FIXED_CONTRACT, business_checksum, verify_receipts
 from standard_compute_compact import CONTRACT, image, keys, positive, project, released, required_runner_memory
 from standard_compute_profiles import MIB, POOL, ROLES, canonical_sha, identity, valid_runner_memory
 from standard_release_profile import PLACEHOLDER, document, encode, pinned, require, require_document
 
+FIXED_SITE = 'neon-qualified-fixed-site/v1'
 MODE = 'neon-qualified-compact-compute/v1'
 CHOICES = 'neon-qualified-compact-compute/v2'
 TEMPLATE = 'runtime-catalog-template.json'
@@ -160,6 +161,51 @@ def reconstruct(template, public, values, entry, material):
     return portable, full
 
 
+def reconstruct_fixed(public, values, entry, selection):
+    """Reproduce the private fixed birth and return the same quota with full site placement."""
+    from standard_compute_candidate import trial_catalog
+
+    contract = values['contract']
+    require(contract['apiVersion'] == FIXED_CONTRACT and 'compact' not in contract
+            and (positive(entry['postgresVersion']), entry['id']) ==
+            (positive(selection['postgresVersion']), selection['id']) ==
+            (positive(contract['postgresVersion']), contract['flavor']), 'Unrelated fixed selection')
+    trial = trial_catalog(public, [selection])
+    row = trial['releases'][-1]
+    full = deepcopy(row)
+    vm = row['creation']['vm']
+    supply = vm['generic_guest']['supply']
+    nodes = contract['nodes']
+    allowed = vm['placement']['allowed_node_names']
+    leases = supply['host_leases']
+    by_name = {lease['name']: lease for lease in leases}
+    require(row['default_flavor'] is False and 'compute_sizing' not in row and 'compact_boot' not in vm
+            and contract['region'] == row['region'] and contract['namespace'] == row['creation']['namespace']
+            and canonical_sha(row['bounds']) == canonical_sha(contract['bounds'])
+            and type(nodes) is list and nodes and sorted(set(nodes)) == nodes and set(nodes) <= set(allowed)
+            and len(allowed) == len(set(allowed)) == len(leases) == len(by_name)
+            and set(by_name) == {'neon-dsga-host-'+n for n in allowed}
+            and all(v['namespace'] == contract['namespace'] for v in leases), 'Fixed shape or original pool differs')
+    vm['placement']['allowed_node_names'] = nodes
+    supply['host_leases'] = [by_name['neon-dsga-host-'+n] for n in nodes]
+    raw = values['candidateJSON'].encode()
+    require(digest(raw) == contract['candidateSHA256'] and
+            canonical_sha(json.loads(raw, object_pairs_hook=require_document)) == canonical_sha(trial),
+            'Fixed selection does not reproduce the accepted candidate')
+    return full
+
+
+def _fixed_retained(public):
+    rows = public['releases']
+    ids = [identity(r) for r in rows]
+    require(set(public) == {'protocol_version', 'releases'} and positive(public['protocol_version']) == 3 and
+            len(ids) == len(set(ids)) < 32 and STANDARD <= set(ids), 'Invalid existing qualification pool')
+    base = dict(public, releases=[r for r in rows if identity(r) in STANDARD])
+    extra = {f'{pg}/{name}': canonical_sha(row) for (pg, name), row in zip(ids, rows, strict=True)
+             if (pg, name) not in STANDARD}
+    return canonical_sha(base), extra
+
+
 def check_unique(seen, tags):
     require(all(type(v) is str and v for v in tags.values()) and
             not seen.intersection(tags.items()), 'Do not reuse an original for another profile')
@@ -255,8 +301,8 @@ def _reader_passed(output, case):
             and lines[-1:] == ['PASS'])
 
 
-def verify_control(api, folder, env, sources, all_rows, *, reader=None):
-    case = 'TestOriginalCompactComputeRelease'
+def verify_control(api, folder, env, sources, all_rows, *, reader=None, fixed=False):
+    case = 'TestOriginalFixedComputeRelease' if fixed else 'TestOriginalCompactComputeRelease'
     work = dict(env, NEON_COMPACT_PROOF_DIRECTORY=str(folder))
     for name, content in dict(sources, installed=encode(all_rows)).items():
         with (folder / (name + '.json')).open('xb') as fd:
@@ -279,7 +325,7 @@ def verify_control(api, folder, env, sources, all_rows, *, reader=None):
             == ['run', 'pass'], 'Control parser did not verify the original record')
 
 
-def _verified_profiles(lock, raw_lock, template, manifest, approval, api, env, verifier, reader, tmp):
+def _verified_profiles(lock, raw_lock, template, manifest, approval, api, env, verifier, reader, tmp, *, fixed_public=None):
     # One verifier for the package and the active site. Reusing measurements
     # requires their original authority, bytes and complete operation identity.
     release = lock['dualFlavorRelease']
@@ -288,14 +334,16 @@ def _verified_profiles(lock, raw_lock, template, manifest, approval, api, env, v
     entries = desc['profiles']
     parent = digest(raw_lock)
     version = desc['apiVersion']
-    require(version in (MODE, CHOICES) and desc['sourceLockSHA256'] == parent and
+    fixed = fixed_public is not None
+    require((version == FIXED_SITE and reader is not None if fixed else version in (MODE, CHOICES))
+            and desc['sourceLockSHA256'] == parent and
             desc['controlCommit'] == lock['controlPlaneCommit'] == release['source']['controlPlaneCommit']
             and type(entries) is list and 1 <= len(entries) <= 32-len(STANDARD), 'Wrong base or profile count')
     seen, rows, measured, validations = set(), [], [], []
     installed = None
     for index, item in enumerate(entries):
         keys(item, 'id postgresVersion sources')
-        keys(item['sources'], SOURCES)
+        keys(item['sources'], SOURCES.replace('material', 'selection') if fixed else SOURCES)
         proof = {k: original(manifest.parent, v) for k, v in item['sources'].items()}
         export_path, record, _ = proof['export']
         keys(record, 'apiVersion controlCommit profiles')
@@ -317,16 +365,22 @@ def _verified_profiles(lock, raw_lock, template, manifest, approval, api, env, v
                 image(contract['image'])[1] == image(release['workloadImages']['apiWorker'])[1] and
                 image(values['image'])[1] == image(lock['qualifiedComputePilot']['image'])[1],
                 'Wrong public catalog or pilot carrier')
-        pin = item['sources']['material']['sha256']
-        material = released(proof['material'][0], pin, dict(compactReleaseSHA256=pin, sourceLockSHA256=parent))
         check_outcome(item, contract, plan, docs['plan'][2], accepted, payload, proof['operation'][1], proof['sql'][1])
-        portable, full = reconstruct(template, public, values, item, material)
+        if fixed:
+            require(proof['public'][2] == fixed_public, 'Fixed profile used another public catalog')
+            full = reconstruct_fixed(public, values, item, proof['selection'][1])
+            # Site-only. No fixed row from this path may enter a fresh-install lock.
+            portable = None
+        else:
+            pin = item['sources']['material']['sha256']
+            material = released(proof['material'][0], pin, dict(compactReleaseSHA256=pin, sourceLockSHA256=parent))
+            portable, full = reconstruct(template, public, values, item, material)
         facts = json.loads(offline([str(verifier)], api, env, encode(dict(
             {k:v[1] for k,v in docs.items() if k != 'plan'}, nonce=entry['nonce']))), object_pairs_hook=require_document)
         check_facts(item, full, plan, facts)
         verify_receipts(contract, accepted, payload, proof['operation'][1], proof['sql'][1],
-                        docs['vm'][1], docs['pod'][1])
-        pg, name = identity(portable)
+                        docs['vm'][1], docs['pod'][1], fixed=fixed)
+        pg, name = identity(full)
         token = f'{pg}/{name}'
         if version == CHOICES:
             token += '/' + str(fixed_cpu(portable))
@@ -336,7 +390,7 @@ def _verified_profiles(lock, raw_lock, template, manifest, approval, api, env, v
                                 birth=entry['sources']['birth']['sha256'], cpu=entry['sources']['cpu']['sha256']))
         if installed is None:
             installed = deepcopy(public)
-        require(canonical_sha(public) == canonical_sha(dict(installed, releases=installed['releases'][:len(STANDARD)])),
+        require(canonical_sha(public) == canonical_sha(installed),
                 'Profiles refer to different original sites')
         measured.append(full)
         rows.append(dict(row=portable, qualificationSHA256=facts['qualificationSHA256'],
@@ -346,18 +400,26 @@ def _verified_profiles(lock, raw_lock, template, manifest, approval, api, env, v
         folder.mkdir(mode=0o700)
         validations.append((folder, dict(contract=encode(contract), candidate=values['candidateJSON'].encode(),
             public=proof['public'][2], plan=docs['plan'][2], payload=proof['payload'][2])))
-    approved = measured_rows(version, [e['row'] for e in rows])
-    actual = measured_rows(version, measured)
-    require(approved.keys() == actual.keys(), 'Site and portable selections differ')
+    if fixed:
+        # The request identity includes PG and flavor. Never infer an interval.
+        actual = {identity(row): row for row in measured}
+        require(len(actual) == len(measured) and len(actual) + len(installed['releases']) <= 32,
+                'Invalid fixed additions')
+        approved = {}
+    else:
+        approved = measured_rows(version, [e['row'] for e in rows])
+        actual = measured_rows(version, measured)
+        require(approved.keys() == actual.keys(), 'Site and portable selections differ')
     held_hashes = {}
     for (pg, name), full in actual.items():
-        standard, = [r for r in public['releases'] if identity(r) == (pg, 'standard')]
-        require(encode(site_profile(approved[pg, name], standard)) == encode(full),
-                'Qualified CPU interval changed during site binding')
+        if not fixed:
+            standard, = [r for r in public['releases'] if identity(r) == (pg, 'standard')]
+            require(encode(site_profile(approved[pg, name], standard)) == encode(full),
+                    'Qualified CPU interval changed during site binding')
         installed['releases'].append(full)
         held_hashes[f'{pg}/{name}'] = canonical_sha(full)
     for folder, inputs in validations:
-        verify_control(api, folder, env, inputs, installed, reader=reader)
+        verify_control(api, folder, env, inputs, installed, reader=reader, fixed=fixed)
 
     return desc, rows, approved, public, held_hashes, installed
 
@@ -411,21 +473,32 @@ def site_candidate(lock_path, manifest, public_raw, *, origin, approval, verifie
             and lock['qualifiedComputePilot']['image'] == origin['pilot']
             and lock['controlRelease']['qualifiedComputePilot'] == lock['qualifiedComputePilot'],
             'Different active control or qualification carrier')
-    public, template = _live_base(public_raw, origin['catalogSHA256'])
     original_manifest, _ = document(manifest, approval)
+    fixed = original_manifest['apiVersion'] == FIXED_SITE
+    if fixed:
+        require(pinned(origin['catalogSHA256']) and digest(public_raw) == origin['catalogSHA256'],
+                'Active fixed catalog changed')
+        public = json.loads(public_raw, object_pairs_hook=require_document)
+        template = None
+        base_hash, carried = _fixed_retained(public)
+    else:
+        public, template = _live_base(public_raw, origin['catalogSHA256'])
+        base_hash, carried = canonical_sha(public), {}
     proof = _proof_program(verifier, origin['proofSHA256'])
     controller = _proof_program(reader, origin['readerSHA256'])
     env = dict(LANG='C', HOME='/', TZ='UTC', GOMAXPROCS='2')
     with TemporaryDirectory() as tmp:
         observed = _verified_profiles(lock, raw, template, manifest, approval,
-                                      Path(tmp), env, proof, controller, tmp)
+                                      Path(tmp), env, proof, controller, tmp,
+                                      fixed_public=public_raw if fixed else None)
     _, _, _, retained, additions, candidate = observed
     require(canonical_sha(retained) == canonical_sha(public)
             and document(lock_path, origin['lockSHA256'])[1] == raw
             and document(manifest, approval)[0] == original_manifest,
             'Reviewed profile does not belong to the current site')
     from standard_compute_profiles import validate_additions
-    validate_additions(dict(retainedBaseSHA256=canonical_sha(public), retainedRowsSHA256=additions),
+    require(not (carried.keys() & additions.keys()), 'Existing qualified flavor must be preserved')
+    validate_additions(dict(retainedBaseSHA256=base_hash, retainedRowsSHA256={**carried, **additions}),
                        public, candidate)
     require(additions and len(candidate['releases']) == len(public['releases']) + len(additions),
             'Incomplete profile addition')

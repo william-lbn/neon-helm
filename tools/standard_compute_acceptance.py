@@ -35,18 +35,22 @@ def business_checksum():
     return pg_md5(",".join(pg_md5(str(i)) for i in range(1, 10001)))
 
 
-def receipt_identity(contract, accepted):
+FIXED_CONTRACT = "neon-compute-pilot/v1"
+
+
+def receipt_identity(contract, accepted, *, fixed=False):
     keys(accepted, "status project operation candidateSHA256 frozenPlanSHA256")
     scope = "POST:/organizations/" + contract["organization"] + "/projects"
     suffix = digest("\0".join((contract["actor"], scope, contract["requestKey"])).encode())[:16]
     project = "prj_" + suffix
-    require(contract["apiVersion"] == CONTRACT and accepted["status"] == "accepted"
+    require(contract["apiVersion"] == (FIXED_CONTRACT if fixed else CONTRACT)
+            and (not fixed or "compact" not in contract) and accepted["status"] == "accepted"
             and re.fullmatch(r"pilot-[a-f0-9]{32}", contract["requestKey"])
             and accepted["project"] == contract["project"] == project
             and re.fullmatch(r"op_[a-f0-9]{24}", accepted["operation"])
             and pinned(accepted["candidateSHA256"]) and pinned(accepted["frozenPlanSHA256"])
             and accepted["candidateSHA256"] == contract["candidateSHA256"]
-            and positive(contract["postgresVersion"]) in (17, 18), "Original Compact order required")
+            and positive(contract["postgresVersion"]) in (17, 18), "Original compute order required")
     return dict(projectID=project, operationID=accepted["operation"], endpointID="ep_"+suffix,
                 branchID="br_"+suffix, postgresVersion=contract["postgresVersion"],
                 candidateSHA256=contract["candidateSHA256"], frozenPlanSHA256=accepted["frozenPlanSHA256"])
@@ -168,9 +172,9 @@ def journal_state(operation, files):
     return dict(sql="PASS", confirmed=len(confirmed), sqlSHA256=digest(raw))
 
 
-def verify_receipts(contract, accepted, payload, operation, sql, vm, pod):
+def verify_receipts(contract, accepted, payload, operation, sql, vm, pod, *, fixed=False):
     """Join the API observation, SQL and independently captured first birth."""
-    order = receipt_identity(contract, accepted)
+    order = receipt_identity(contract, accepted, fixed=fixed)
     expected = dict(order, operationStatus="succeeded", vmName=vm["metadata"]["name"],
                     vmUID=vm["metadata"]["uid"], podName=pod["metadata"]["name"],
                     cpuMilli=positive(contract["bounds"]["min_cpu_milli"]),

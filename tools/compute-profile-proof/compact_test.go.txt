@@ -12,6 +12,15 @@ import (
 )
 
 func TestOriginalCompactComputeRelease(t *testing.T) {
+	verifyOriginalComputeRelease(t, compactPilotVersion)
+}
+
+func TestOriginalFixedComputeRelease(t *testing.T) {
+	verifyOriginalComputeRelease(t, "neon-compute-pilot/v1")
+}
+
+func verifyOriginalComputeRelease(t *testing.T, version string) {
+	t.Helper()
 	dir := os.Getenv("NEON_COMPACT_PROOF_DIRECTORY")
 	if !filepath.IsAbs(dir) {
 		t.Fatal("private evidence directory required")
@@ -27,7 +36,7 @@ func TestOriginalCompactComputeRelease(t *testing.T) {
 	var p computePilot
 	var plan dsgaCreationPlan
 	original := read("plan")
-	if decodeDSGAObject(read("contract"), &p) != nil || p.Version != compactPilotVersion ||
+	if decodeDSGAObject(read("contract"), &p) != nil || p.Version != version ||
 		decodeDSGAObject(original, &plan) != nil {
 		t.Fatal("unrecognized original selection or plan")
 	}
@@ -58,6 +67,9 @@ func TestOriginalCompactComputeRelease(t *testing.T) {
 	}
 	// Resolve the exact quota of this archived birth via the same path used
 	// by project and endpoint admission. Never change the trial's evidence.
+	if version != compactPilotVersion && selected.ComputeSizing != nil {
+		t.Fatal("one fixed birth cannot authorize an automatic range")
+	}
 	if selected.ComputeSizing != nil {
 		creation, err := selected.reserveComputeSelection(p.Bounds)
 		if err != nil {
@@ -67,6 +79,23 @@ func TestOriginalCompactComputeRelease(t *testing.T) {
 		selected.ComputeSizing = nil
 	}
 	base, err := selectDSGAFlavorPolicy(p.Namespace, p.PG, p.Region, "standard")
+	if version != compactPilotVersion {
+		// Verify the exact admitted row after restoring only the full site pool.
+		if err != nil || p.Compact != nil || selected.Creation.VM.Placement == nil ||
+			base.Creation.VM.Placement == nil || trial.Creation.VM.Placement == nil ||
+			base.Creation.VM.supply() == nil || trial.Creation.VM.supply() == nil {
+			t.Fatal("fixed placement is not reproducible")
+		}
+		trial.Creation.VM.Placement.AllowedNodeNames = base.Creation.VM.Placement.AllowedNodeNames
+		trial.Creation.VM.supply().HostLeases = base.Creation.VM.supply().HostLeases
+		if !sameOrdinaryPolicy(trial, selected) {
+			t.Fatal("published fixed profile changed the accepted shape or placement")
+		}
+		if _, err := p.pilotFrozen(selected); err != nil {
+			t.Fatal("published fixed profile is not bootable")
+		}
+		return
+	}
 	if err != nil || !p.compactProjection(base, selected) {
 		t.Fatal("packaged flavor differs from the reviewed material")
 	}

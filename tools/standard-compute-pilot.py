@@ -43,7 +43,7 @@ def fixed_vm_schema(crd):
             'The live VM API must retain the original fixed CPU contract across updates')
 
 
-def snapshot(config,install,kube,helm,*,ordinary=False):
+def snapshot(config,install,kube,helm,*,ordinary=False,raw_catalog=False):
     require(install['status']=='installed' and install['site']==config['name'],'Original installation receipt required')
     ns=config['namespaces']['workload']
     release=config['releases']['control']['release']
@@ -117,7 +117,32 @@ def snapshot(config,install,kube,helm,*,ordinary=False):
             and sec['metadata']['namespace']==ns and sec['metadata']['name']==ref['name'],
             'Original public catalog is not available')
     current['nodes']=nrows
-    return current,(raw if ordinary else base),pools
+    return current,(raw if ordinary or raw_catalog else base),pools
+
+
+def append_fixed_release(original, release):
+    """Keep issued policy bytes intact. Encode only the new fixed release."""
+    text = original.decode('utf-8')
+    decoder = json.JSONDecoder(object_pairs_hook=require_document)
+    # The complete document was already decoded and validated. Locate the
+    # top-level array using JSON boundaries, never by searching nested text.
+    pos = text.index('{') + 1
+    while True:
+        pos = re.compile(r'\s*').match(text, pos).end()
+        key, pos = decoder.raw_decode(text, pos)
+        pos = re.compile(r'\s*:\s*').match(text, pos).end()
+        value, pos = decoder.raw_decode(text, pos)
+        if key == 'releases':
+            require(isinstance(value, list) and value, 'Missing public releases')
+            break
+        pos = re.compile(r'\s*,').match(text, pos).end()
+
+    # The native projection copies the original through Go encoding/json.
+    # Its embedded RawMessage fields retain order and compact JSON escaping.
+    row = json.dumps(release, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+    for char in ('<', '>', '&', '\u2028', '\u2029'):
+        row = row.replace(char, '\\u%04x' % ord(char))
+    return (text[:pos-1] + ',' + row + text[pos-1:]).encode('utf-8')
 
 
 def values(current,base,request,*,compact=None):
@@ -151,7 +176,12 @@ def values(current,base,request,*,compact=None):
             current['nodes'][n]['uid']==bind['uid'] and current['nodes'][n]['leaseUID']==bind['leaseUID'] for n,bind in nodes.items()),
             'Original Host CPU placement or Lease identity changed')
     if compact is None:
-        result=trial_catalog(base,[source])
+        require(isinstance(base, bytes) and digest(base) == current['publicCatalog']['sha256'],
+                'Original public Catalog digest changed')
+        public = json.loads(base, object_pairs_hook=require_document)
+        require(set(public) == {'protocol_version', 'releases'} and public['protocol_version'] == 3 and
+                isinstance(public['releases'], list) and public['releases'], 'Expected installed v3 releases')
+        result=trial_catalog(public,[source])
     else:
         result, binding = compact_project(base, source, compact)
         require(result['releases'][-1]['creation']['namespace'] == current['namespace'],
@@ -161,7 +191,8 @@ def values(current,base,request,*,compact=None):
     ordered=sorted(nodes);vm['placement']['allowed_node_names']=ordered
     sup=vm['generic_guest']['supply'];allowed={l['name']:l for l in sup['host_leases']}
     sup['host_leases']=[allowed['neon-dsga-host-'+n] for n in ordered]
-    candidate=encode(result);scope='POST:/organizations/'+request['organization']+'/projects'
+    candidate = encode(result) if compact is not None else append_fixed_release(base, trial)
+    scope='POST:/organizations/'+request['organization']+'/projects'
     project='prj_'+digest(('\0'.join((request['actor'],scope,request['requestKey']))).encode())[:16]
     require(request['project']==project,'Trial organization, named actor and request key must identify one approved project')
     contract={k:current[k] for k in ('release','namespace','api','worker','image','publicCatalog')}
@@ -211,7 +242,8 @@ def main():
     require((compact and args.compact_release and pinned(args.compact_release_sha256)) or
             (not compact and args.compact_release is None and args.compact_release_sha256 is None),
             'Compact approval is exclusive to the Compact path')
-    state,base,pools=snapshot(config,install,kube,helm,ordinary=ordinary)
+    fixed = args.action in ('prepare', 'verify')
+    state,base,pools=snapshot(config,install,kube,helm,ordinary=ordinary,raw_catalog=fixed)
     artifact=state
     if compact or args.action in ('prepare','verify','prepare-ordinary','verify-ordinary'):
         require(args.request is not None and args.material is not None and args.package is not None,
@@ -276,7 +308,8 @@ def main():
               'ordinaryCPUReady':sum(v['ordinaryCPUReady'] for v in state['nodes'].values()),
               'clusterMutations':0,'orders':0,'qualified':False}))
         return
-    print(json.dumps({'status':args.action,'revision':state['revision'],'publicRows':len(base['releases']),
+    public = json.loads(base, object_pairs_hook=require_document) if fixed else base
+    print(json.dumps({'status':args.action,'revision':state['revision'],'publicRows':len(public['releases']),
           'fixedCPUNodes':sum(v['fixedCPUReady'] for v in state['nodes'].values()),'clusterMutations':0}))
 
 if __name__=='__main__':main()

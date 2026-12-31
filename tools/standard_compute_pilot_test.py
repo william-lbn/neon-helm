@@ -23,8 +23,43 @@ class SharedPilot(unittest.TestCase):
             'site':{k:self.current[k] for k in ('clusterUID','namespaceUID','revision','image','publicCatalog')},'credentialSecret':{'name':'private-owner','uid':'credential-original'},
             'requestKey':key,'expiresUnix':int(time.time())+1800,'nodes':{'node1':{'uid':'node-original','leaseUID':'lease-original'}},'organization':org,
             'actor':actor,'ownerKeyID':'key_original','project':project,'projectName':'Private test','pilotImage':'reg/neon/pilot@sha256:'+'9'*64}
+        self.raw = encode(self.catalog)
+        self.current['publicCatalog']['sha256'] = self.m.digest(self.raw)
+
+    def test_fixed_keeps_public_bytes_and_compacts_only_new_row(self):
+        for sort, indent in ((False, None), (True, 4)):
+            doc = copy.deepcopy(self.catalog)
+            doc['releases'][0]['creation']['vm']['generic_guest']['policy_templates'] = {
+                'marker': '汉字<&>\u2028', 'nested': {'releases': [']', 'x']}, 'n': 9007199254740993}
+            raw = (' \n' + json.dumps(doc, sort_keys=sort, indent=indent, ensure_ascii=False) + '\n').encode()
+            self.current['publicCatalog']['sha256'] = self.m.digest(raw)
+            result = self.m.values(self.current, raw, self.r)
+            candidate = result['candidateJSON']
+            releases = json.loads(candidate)['releases']
+            self.assertEqual(releases[:-1], doc['releases'])
+            self.assertEqual(len(releases), len(doc['releases']) + 1)
+            self.assertEqual(result['contract']['candidateSHA256'], self.m.digest(candidate.encode()))
+            close = raw.decode().rindex(']')
+            self.assertTrue(candidate.startswith(raw.decode()[:close] + ','))
+            self.assertTrue(candidate.endswith(raw.decode()[close:]))
+            trial = candidate[close+1:-len(raw.decode()[close:])]
+            self.assertIn(r'\u003c\u0026\u003e\u2028', trial)
+            self.assertIn('"n":9007199254740993', trial)
+            self.assertNotIn('\n', trial)
+
+    def test_fixed_rejects_public_bytes_different_from_snapshot(self):
+        with self.assertRaisesRegex(ValueError, 'public Catalog digest'):
+            self.m.values(self.current, self.raw + b' ', self.r)
+
+    def test_fixed_rejects_repeated_members_even_with_new_digest(self):
+        raw = self.raw.replace(b'"protocol_version":', b'"protocol_version":3,"protocol_version":', 1)
+        self.assertNotEqual(raw, self.raw)
+        self.current['publicCatalog']['sha256'] = self.m.digest(raw)
+        with self.assertRaisesRegex(ValueError, 'Repeated release descriptor key'):
+            self.m.values(self.current, raw, self.r)
+
     def test_one_private_row_with_original_public_catalog(self):
-        result=self.m.values(self.current,self.catalog,self.r)
+        result=self.m.values(self.current,self.raw,self.r)
         candidate=json.loads(result['candidateJSON'])
         self.assertEqual(candidate['releases'][:-1],self.catalog['releases']);self.assertEqual(result['contract']['project'],self.r['project'])
         self.assertEqual(candidate['releases'][-1]['creation']['vm']['placement']['allowed_node_names'],['node1'])
@@ -43,7 +78,7 @@ class SharedPilot(unittest.TestCase):
             if case=='window':r['expiresUnix']=1
             if case=='image':r['site']['image']='other'
             if case=='catalog':r['site']['publicCatalog']['uid']='other'
-            with self.subTest(case=case),self.assertRaises(ValueError):self.m.values(c,self.catalog,r)
+            with self.subTest(case=case),self.assertRaises(ValueError):self.m.values(c,self.raw,r)
     def test_material_verifies_current_control_and_exact_command(self):
         with tempfile.TemporaryDirectory() as d:
             d=Path(d);commit='a'*40

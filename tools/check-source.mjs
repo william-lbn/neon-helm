@@ -147,6 +147,8 @@ const allowedPython = new Set([
   'tools/standard_release_profile.py',
   'tools/standard_sql_publication_test.py',
   'tools/standard_sql_service_test.py',
+  'tools/standard_sql_wake_artifacts.py',
+  'tools/standard_sql_wake_artifacts_test.py',
   'tools/standard_storage_maintenance_test.py',
   'tools/standard_storage_material.py',
   'tools/standard_storage_observation.py',

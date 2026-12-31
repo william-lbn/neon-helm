@@ -25,6 +25,48 @@ def one(rows, message):
     return rows[0]
 
 
+def startup_capacity(runner, qualifier, *, control_image, profile, host, kube):
+    """Check a single ordinary-page birth against both independent ledgers.
+
+    runner is the pending Pod contract, not the user's current CPU quota.
+    qualifier comes from the same release as the controller that creates
+    the collector. It has to fit on this node while the Runner is live.
+    Never add its short-lived request to the VM's permanent limits.
+    """
+    def count(value, positive=False):
+        require(type(value) is int and (not positive or value > 0) and
+                -(1 << 63) < value < (1 << 63), 'Invalid startup resource count')
+        return value
+
+    def demand(row):
+        require(isinstance(row, dict), 'A measured Pod contract is required')
+        cpu, mem, cpu_limit, mem_limit = (count(row.get(k), True) for k in
+            ('cpuMilli', 'memoryBytes', 'cpuLimitMilli', 'memoryLimitBytes'))
+        require(cpu <= cpu_limit and mem <= mem_limit, 'Pod request exceeds limit')
+        return cpu, mem, cpu_limit, mem_limit
+
+    cpu, memory, _, hard = demand(runner)
+    qcpu, qmemory, _, qhard = demand(qualifier)
+    require(isinstance(control_image, str) and re.fullmatch(r'.+@sha256:[0-9a-f]{64}', control_image)
+            and qualifier.get('controlImage') == control_image, 'Collector and control image differ')
+    guest = count(runner.get('guestBytes'), True)
+    overhead = count(profile.get('vmOverheadBytes'), True)
+    pod = count(profile.get('podOverheadBytes'), True)
+    require(memory == hard and hard >= guest + overhead,
+            'Runner limit must cover guest and qualified host overhead')
+    # HostGuard charges the managed memory floor, and the full Pod limit
+    # plus the ordinary placement overhead for the co-located collector.
+    # The Kubernetes scheduler uses requests and needs two Pod slots.
+    peak = dict(hostMemoryBytes=max(guest + overhead, hard) + qhard + pod,
+                hostCpuMilli=cpu + qcpu, kubeMemoryBytes=memory + qmemory,
+                kubeCpuMilli=cpu + qcpu, pods=2, kvm=1, vhostNet=1)
+    available = dict(hostMemoryBytes=host.get('memoryBytes'), hostCpuMilli=host.get('cpuMilli'),
+                     kubeMemoryBytes=kube.get('memoryBytes'), kubeCpuMilli=kube.get('cpuMilli'),
+                     pods=kube.get('pods'), kvm=kube.get('kvm'), vhostNet=kube.get('vhostNet'))
+    gaps = {key:max(0, count(required, True) - count(available[key])) for key,required in peak.items()}
+    return dict(peak=peak, gaps=gaps, fits=not any(gaps.values()))
+
+
 def fixed_vm_schema(crd):
     """Read the API server's ability to preserve the fixed-CPU birth contract."""
     require(crd.get('metadata',{}).get('name')=='virtualmachines.vm.neon.tech' and

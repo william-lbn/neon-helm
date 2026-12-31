@@ -26,6 +26,53 @@ class SharedPilot(unittest.TestCase):
         self.raw = encode(self.catalog)
         self.current['publicCatalog']['sha256'] = self.m.digest(self.raw)
 
+    def startup_inputs(self):
+        image = 'registry/controller@sha256:' + '9'*64
+        return dict(control_image=image, profile=dict(vmOverheadBytes=80, podOverheadBytes=9),
+                    runner=dict(cpuMilli=710, cpuLimitMilli=900, memoryBytes=900, memoryLimitBytes=900, guestBytes=800),
+                    qualifier=dict(controlImage=image, cpuMilli=40, cpuLimitMilli=60, memoryBytes=64, memoryLimitBytes=96),
+                    host=dict(memoryBytes=1005, cpuMilli=750),
+                    kube=dict(memoryBytes=964, cpuMilli=750, pods=2, kvm=1, vhostNet=1))
+
+    def test_startup_dual_exact_fit_without_mutating_runner(self):
+        inputs = self.startup_inputs()
+        before = copy.deepcopy(inputs)
+        self.assertTrue(self.m.startup_capacity(**inputs)['fits'])
+        self.assertEqual(inputs, before)
+
+    def test_startup_runner_only_room_excludes_qualification(self):
+        inputs = self.startup_inputs()
+        inputs['host']['memoryBytes'] = 932
+        result = self.m.startup_capacity(**inputs)
+        self.assertFalse(result['fits'])
+        self.assertEqual(result['gaps']['hostMemoryBytes'], 73)
+        self.assertEqual(result['gaps']['kubeMemoryBytes'], 0)
+
+    def test_startup_rechecks_each_ledger_and_device(self):
+        for group in ('host','kube'):
+            for key in self.startup_inputs()[group]:
+                inputs = self.startup_inputs()
+                inputs[group][key] -= 1
+                self.assertFalse(self.m.startup_capacity(**inputs)['fits'], (group,key))
+
+    def test_startup_independent_overheads_and_nondefault_selection(self):
+        inputs = self.startup_inputs()
+        inputs['runner'].update(cpuMilli=600, guestBytes=610, memoryBytes=700, memoryLimitBytes=700)
+        inputs['profile']['podOverheadBytes'] = 15
+        peak = self.m.startup_capacity(**inputs)['peak']
+        self.assertEqual((peak['hostMemoryBytes'],peak['kubeMemoryBytes']), (811,764))
+        self.assertEqual((peak['hostCpuMilli'],peak['kubeCpuMilli']), (640,640))
+
+    def test_startup_refuses_unattributed_or_inconsistent_budget(self):
+        for group,key,value in [('qualifier','controlImage','other'), ('qualifier','memoryBytes',None),
+                                ('qualifier','cpuMilli',True), ('qualifier','cpuLimitMilli',1),
+                                ('qualifier','memoryLimitBytes',1<<63), ('profile','vmOverheadBytes',101),
+                                ('host','cpuMilli',None), ('kube','pods','2')]:
+            inputs = self.startup_inputs()
+            inputs[group][key] = value
+            with self.assertRaises(ValueError):
+                self.m.startup_capacity(**inputs)
+
     def test_fixed_keeps_public_bytes_and_compacts_only_new_row(self):
         for sort, indent in ((False, None), (True, 4)):
             doc = copy.deepcopy(self.catalog)

@@ -143,6 +143,8 @@ const allowedPython = new Set([
   'tools/standard_object_tls.py',
   'tools/standard_object_tls_test.py',
   'tools/standard_pitr_test.py',
+  'tools/standard_functions.py',
+  'tools/standard_functions_test.py',
   'tools/standard_realtime.py',
   'tools/standard_realtime_test.py',
   'tools/standard_release_profile.py',

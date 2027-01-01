@@ -14,6 +14,7 @@ from standard_object_tls import bind_values as bind_object_tls,object_tls_mode
 from standard_object_entries import configure_control, entries_for_site
 from standard_compute_profiles import select_profiles
 from standard_realtime import configure as configure_realtime
+from standard_functions import configure as configure_functions
 
 
 def generate(settings, output, profile=None, qualification=None):
@@ -140,6 +141,9 @@ def generate(settings, output, profile=None, qualification=None):
     configure_compute_startup(settings, control_values)
     if "realtime" in settings:
         configure_realtime(control_values, config, template, settings["realtime"])
+    if "functions" in settings:
+        config["imageProject"] = project
+        configure_functions(control_values, config, settings["functions"])
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     try:
         for file in [profile / config['catalogTemplate']] + [profile / entry['values'] for entry in config['releases'].values()]:

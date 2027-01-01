@@ -12,6 +12,7 @@ from standard_object_entries import preflight_entries
 from standard_object_tls import object_tls_mode,prepare_credentials as prepare_object_credentials
 from standard_node_stop_access import authorize as authorize_node_stop
 from standard_realtime import validate_site as validate_realtime_site
+from standard_functions import validate_site as validate_function_site, install as install_functions
 
 
 def digest(data):return hashlib.sha256(data).hexdigest()
@@ -546,7 +547,7 @@ class Site:
    elif isinstance(value,str) and '@sha256:' in value:refs.add(value)
   collect(self.values);catalog=host_document((self.base/self.config['catalogTemplate']).read_bytes())
   validate_realtime_site(self,catalog)
-  collect(catalog);refs,deferred=preflight_image_references(self.config,self.values,catalog);self.report['nonSiteValueReferencesDeferredToRender']=deferred;self.checkImages(refs)
+  collect(catalog);refs,deferred=preflight_image_references(self.config,self.values,catalog);refs.update(validate_function_site(self));self.report['nonSiteValueReferencesDeferredToRender']=deferred;self.checkImages(refs)
   # 核验声明的入口和镜像后再核对已安装 CRD，仍须在任何新建资源前完成。
   from standard_neonvm_crd import supply,transition,VM
   package=pathlib.Path(__file__).resolve().parents[1]
@@ -980,6 +981,7 @@ class Site:
   ps=self.values['core']['storageController']['externalManagedPageserver'];ps['serviceUID']=self.kube('-n',self.ns['workload'],'get','service',ps['serviceName'])['metadata']['uid'];self.helmApply('core','core-pending-adapter',False);self.phase('bind-new-storage-identities',self.wireStorage);self.values['adapter']=json.loads((self.state/'adapter-bound-values.private.json').read_text());self.helmApply('adapter')
   for id in ('core','pageserver','gateway','metadata','neonvm'):self.phase('rollout-'+id,lambda id=id:self.rollout(id))
   self.phase('discover-and-bind-new-hosts',self.hosts);hosts=json.loads((self.state/'hosts.private.json').read_text());self.values.update(hosts);self.phase('private-owner-socket-directories',self.prepareSockets);self.helmApply('runtime-access');self.helmApply('autoscaler','autoscaler-agent-warmup');self.phase('agent-warmup-ready',lambda:self.rollout('autoscaler'));self.phase('freeze-first-host-cas',self.activateHosts);self.values['autoscaler']=json.loads((self.state/'host-activation-values.private.json').read_text());self.helmApply('autoscaler','autoscaler-host-activation');self.phase('confirm-original-host-cas',self.verifyHosts);self.phase('bind-new-runtime-catalog',self.catalog)
+  if 'functions' in self.config:self.phase('functions-runtime-trust',lambda:install_functions(self))
   control=self.values['control'];ready_control_policy(control,self.config);self.helmApply('control');self.phase('control-runtime-ready',lambda:self.rollout('control'))
   if control.get('branchRelayCertificates'):self.phase('branch-relay-issuer-ready',lambda:verify_branch_issuer(self))
   if self.config.get('sqlService',{}).get('type')=='NodePort':

@@ -1,0 +1,148 @@
+"""Bind private Functions object delivery to the installed site's services and trust."""
+
+import base64
+import hashlib
+import ipaddress
+import json
+import re
+import secrets
+
+from standard_branch_relay import DNS_LABEL, issue, service_dns
+from standard_realtime import trusted_control
+
+
+def request_for(config, request):
+    if not isinstance(request, dict) or set(request) != {'image', 'dnsService'}:
+        raise ValueError('Functions requires a digest-pinned VM image and the site DNS Service')
+    dns = request['dnsService']
+    if (not isinstance(dns, dict) or set(dns) != {'namespace', 'name'}
+            or not all(isinstance(item, str) and DNS_LABEL.fullmatch(item) for item in dns.values())):
+        raise ValueError('Specify the DNS Service by name and namespace')
+    image = request['image']
+    prefix = config['registry'] + '/' + config['imageProject'] + '/control-functions-vm@sha256:'
+    if (not isinstance(image, str) or not re.fullmatch(re.escape(prefix) + '[0-9a-f]{64}', image)
+            or not re.fullmatch('[a-z0-9][a-z0-9.:/_-]*@sha256:[0-9a-f]{64}', image)):
+        raise ValueError('Functions requires the site project control-functions-vm immutable digest')
+    return {'image': image, 'dnsService': dict(dns)}
+
+
+def service_names(control, config):
+    ns = config['namespaces']['workload']
+    release = config['releases']['control']['release']
+    name = (control.get('fullnameOverride') or release + '-control')[:50].removesuffix('-')
+    return (service_dns('proxy', ns, config['clusterDomain']),
+            service_dns(name + '-functions-artifact', ns, config['clusterDomain']))
+
+
+def bindings(control, config, policy):
+    trusted_control(control, config)
+    storage = control['objectStorage']
+    settings = control['functions']
+    if (config.get('objectStorageTransport') != 'site-tls'
+            or config.get('allowLabHTTPObjectStorage') is not False
+            or storage.get('enabled') is not True or not storage.get('existingSecret')
+            or not storage.get('internalTLS', {}).get('caSecret')):
+        raise ValueError('Private Functions require the product object store with site TLS')
+    if any(type(control[key].get('replicaCount')) is not int or control[key]['replicaCount'] != 1
+           for key in ('api', 'worker')):
+        raise ValueError('This Functions runtime requires one API and one separate Worker')
+    if (any(settings.get(key, {}).get('enabled') for key in ('edge', 'schedules', 'publicHTTP'))
+            or settings.get('publicHTTP', {}).get('origin')):
+        raise ValueError('Private triggers cannot enable public networking or schedules')
+    proxy, artifact = service_names(control, config)
+    identity = json.dumps([config['name'], proxy, artifact, policy], sort_keys=True).encode()
+    suffix = hashlib.sha256(identity).hexdigest()[:16]
+    return dict(enabled=True, existingConfigSecret='functions-common-' + suffix,
+                existingIssuerSecret='functions-issuer-' + suffix,
+                proxyCASecret=control['api']['pgCASecret'], proxyCAKey='ca.crt',
+                objectEvents=dict(enabled=True, privateOnly=True))
+
+
+def configure(control, config, request):
+    policy = request_for(config, request)
+    expected = bindings(control, config, policy)
+    config['functions'] = policy
+    control['functions'].update(expected)
+
+
+def validate_site(site):
+    config, control = site.config, site.values['control']
+    settings = control.get('functions', {})
+    if 'functions' not in config:
+        if settings.get('enabled') or settings.get('objectEvents', {}).get('enabled'):
+            raise ValueError('Functions requires a corresponding site request')
+        return set()
+    policy = request_for(config, config['functions'])
+    expected = bindings(control, config, policy)
+    if any(json.dumps(settings.get(k), sort_keys=True) != json.dumps(v, sort_keys=True)
+           for k, v in expected.items()):
+        raise ValueError('Functions values differ from the original private delivery bindings')
+    proxy, _ = service_names(control, config)
+    port = control['api']['proxyPort']
+    if (control['api']['proxyHost'] != proxy or type(port) is not int or not 1 <= port <= 65535
+            or port != site.values['core']['proxy']['service']['port']):
+        raise ValueError('Functions and the control API must use the same site SQL service')
+    return {policy['image']}
+
+
+def address(service, namespace, name, required, release=None):
+    meta, spec = service['metadata'], service['spec']
+    if (meta['namespace'] != namespace or meta['name'] != name or not meta.get('uid')
+            or meta.get('deletionTimestamp') or spec.get('type') == 'ExternalName'):
+        raise ValueError('Functions service identity unavailable')
+    if release:
+        annotations = meta.get('annotations', {})
+        if (annotations.get('meta.helm.sh/release-name') != release
+                or annotations.get('meta.helm.sh/release-namespace') != namespace
+                or spec.get('selector') != {'app': 'proxy'}):
+            raise ValueError('Functions requires the SQL proxy owned by this installation')
+    ports = {(p.get('protocol', 'TCP'), p['port']) for p in spec['ports']
+             if not release or p.get('name') == 'postgres'}
+    ip = ipaddress.IPv4Address(spec['clusterIP'])
+    # Match the Go netip.IsPrivate contract. Python is_private also accepts loopback and reserved ranges.
+    if not required <= ports or not any(ip in ipaddress.IPv4Network(block) for block in
+                                        ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')):
+        raise ValueError('Functions requires a private IPv4 ClusterIP with the expected service ports')
+    return str(ip)
+
+
+def platform_input(control, config, proxy_service, dns_service, version):
+    policy = config['functions']
+    ns = config['namespaces']['workload']
+    port = control['api']['proxyPort']
+    proxy, artifact = service_names(control, config)
+    sql = address(proxy_service, ns, 'proxy', {('TCP', port)}, config['releases']['core']['release'])
+    dns = address(dns_service, **policy['dnsService'], required={('UDP', 53), ('TCP', 53)})
+    return dict(version=1, key_version=version, vm_image=policy['image'], node_name='',
+                proxy_address=f'{sql}:{port}', proxy_hostname=proxy, dns_address=dns,
+                artifact_origin=f'https://{artifact}:8790', artifact_bind=':8790',
+                mac_key_file='/run/functions-common/backing-mac', guest_ca_file='/run/functions-common/guest-ca.crt',
+                proxy_ca_file='/run/functions-proxy/ca.crt', guest_key_file='/run/functions-issuer/guest-ca.key',
+                artifact_certificate_file='/run/functions-issuer/artifact-tls.crt',
+                artifact_key_file='/run/functions-issuer/artifact-tls.key')
+
+
+def install(site):
+    if not validate_site(site):
+        return
+    control, config = site.values['control'], site.config
+    settings = control['functions']
+    dns = config['functions']['dnsService']
+    proxy_service = site.kube('-n', site.ns['workload'], 'get', 'service', 'proxy')
+    dns_service = site.kube('-n', dns['namespace'], 'get', 'service', dns['name'])
+    runtime = platform_input(control, config, proxy_service, dns_service, secrets.token_hex(16))
+    _, host = service_names(control, config)
+    key, ca = site.rootCA('functions-root')
+    leaf = issue(site, ca.parent / 'functions-artifact', host, 'serverAuth', key, ca, 'Functions artifact')
+    # Never include the issuer or leaf private keys in the common volume or site report.
+    site.secret(settings['existingIssuerSecret'], {
+        'guest-ca.key': key.read_text(), 'artifact-tls.crt': leaf['tls.crt'], 'artifact-tls.key': leaf['tls.key']
+    }, immutable=True)
+    site.secret(settings['existingConfigSecret'], {
+        'config.json': json.dumps(runtime, sort_keys=True), 'guest-ca.crt': ca.read_text(),
+        'backing-mac': base64.b64encode(secrets.token_bytes(32)).decode('ascii')
+    }, immutable=True)
+    site.report['functionsTrust'] = dict(proxyServiceUID=proxy_service['metadata']['uid'],
+                                         dnsServiceUID=dns_service['metadata']['uid'],
+                                         guestCASHA256=hashlib.sha256(ca.read_bytes()).hexdigest(),
+                                         image=runtime['vm_image'])

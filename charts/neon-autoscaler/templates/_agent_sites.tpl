@@ -23,8 +23,11 @@
 {{- end -}}
 
 {{/* One read-only source must provide the originally configured public CA.
-     Accept native Secret and projected Secret volumes, never secret contents. */}}
+     Require the same Secret reference or the exact digest of the previous public mount. Never look up Secret payloads. */}}
 {{- define "neon-autoscaler.tenant.existingCA" -}}
+{{- $config := .config -}}
+{{- $tenant := .tenant -}}
+{{- $site := .site -}}
 {{- $pod := .pod -}}
 {{- $file := .file -}}
 {{- $matches := list -}}
@@ -45,7 +48,21 @@
 {{- range $v := $pod.volumes -}}
 {{- if eq $v.name $mount.name -}}
 {{- $sources := list -}}
-{{- if $v.secret -}}
+{{- if $v.configMap -}}
+{{- /* The previous chart projected the public PEM from the release's config volume.
+       Only transition that exact key to its content-addressed immutable Secret.
+       The installer creates and verifies the object before requesting the upgrade. */ -}}
+{{- $key := printf "%s.crt" $tenant -}}
+{{- if or (ne $v.configMap.name $config.metadata.name) $v.configMap.optional $v.configMap.items $mount.subPath (ne $mount.mountPath "/etc/autoscaler-agent-config") (ne $relative $key) -}}
+{{- fail "Existing tenant CA ConfigMap mount differs" -}}
+{{- end -}}
+{{- $pem := required "Missing original tenant public CA" (index $config.data $key) -}}
+{{- if not (regexMatch "^(-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+\n-----END CERTIFICATE-----(\n|$))+$" $pem) -}}
+{{- fail "Expected one public CA certificate in original tenant config" -}}
+{{- end -}}
+{{- $identity := printf "%s\n%s\n%s" $tenant $site.namespaceUID $pem | sha256sum -}}
+{{- $matches = append $matches (list (printf "dsga-ca-%s" (trunc 54 $identity)) "ca.crt") -}}
+{{- else if $v.secret -}}
 {{- $sources = append $sources (dict "name" $v.secret.secretName "items" $v.secret.items) -}}
 {{- else if $v.projected -}}
 {{- range $projection := $v.projected.sources -}}
@@ -136,7 +153,7 @@
 {{- $site := required "Existing tenant site cannot be dropped" (index (default dict $agent.tenantSites) $ns) -}}
 {{- $desired := pick $site "namespaceUID" "gatewayService" "runtimeSelectionNamespace" "prewarmOwnerPublicKey" -}}
 {{- if not (deepEqual (omit $entry "managementCAFile") $desired) -}}{{- fail "Original tenant site identity differs" -}}{{- end -}}
-{{- include "neon-autoscaler.tenant.existingCA" (dict "pod" $ds.spec.template.spec "file" $entry.managementCAFile "site" $site) -}}
+{{- include "neon-autoscaler.tenant.existingCA" (dict "pod" $ds.spec.template.spec "file" $entry.managementCAFile "site" $site "config" $cm "tenant" $ns) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

@@ -313,5 +313,145 @@ class TenantSitesRender(unittest.TestCase):
             self.render(cfg, 'cannot be dropped', chart, True)
 
 
+    def test_content_bound_public_map_upgrade(self):
+        import runpy
+        convert = runpy.run_path(str(Path(__file__).with_name('standard_agent_ca.py')))['plan']
+        args = prior_sites()
+        new, (secret,) = convert(*args)
+        cfg = values()
+        cfg['dsga']['agent'] = new
+        _, ds, _ = self.render(cfg)
+        cm, old = args[1:3]
+        spec = ds['spec']['template']['spec']
+        old['spec']['template']['spec'] = spec
+        spec['containers'][0]['volumeMounts'] = [m for m in spec['containers'][0]['volumeMounts']
+                                                if '2-project' not in m['mountPath']]
+        with tempfile.TemporaryDirectory() as folder:
+            chart = Path(folder) / 'chart'
+            shutil.copytree(CHART, chart)
+            path = chart / HELPER
+            source = path.read_text()
+            for call, obj in [(CM_LOOKUP, cm), (DS_LOOKUP, old)]:
+                source = source.replace(call, 'fromJson ' + json.dumps(json.dumps(obj)))
+            path.write_text(source)
+            self.render(cfg, chart=chart, upgrade=True)
+            site = cfg['dsga']['agent']['tenantSites']['2-project']
+            self.assertEqual(site['managementCASecret'], secret['metadata']['name'])
+            for field in ('managementCASecret', 'managementCAKey'):
+                changed = copy.deepcopy(cfg)
+                changed['dsga']['agent']['tenantSites']['2-project'][field] = 'other'
+                self.render(changed, 'CA source differs', chart, True)
+
+
+def public_ca():
+    # Read only public trust anchors already installed on the Linux builder.
+    import ssl
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_default_certs()
+    return ssl.DER_cert_to_PEM_cert(ctx.get_ca_certs(binary_form=True)[0])
+
+
+def prior_sites():
+    # Start with the same source bindings as the chart tests, retaining one native site.
+    a = values()['dsga']['agent']
+    ns = '2-project'
+    legacy = a['tenantSites'][ns]
+    del legacy['managementCASecret'], legacy['managementCAKey']
+    legacy['caPEM'] = public_ca()
+    sites = {}
+    for key, site in a['tenantSites'].items():
+        entry = {k: v for k, v in site.items() if k not in ('caPEM', 'managementCAKey', 'managementCASecret')}
+        entry['managementCAFile'] = ('/etc/autoscaler-agent-config/' + ns + '.crt'
+                                     if key == ns else '/etc/neon-dsga/tenant-ca/' + key + '/ca.crt')
+        sites[key] = entry
+    raw = json.dumps(dict(dsga=dict(legacySiteNamespace=a['legacySiteNamespace'], tenantSites=sites)))
+    binding = json.dumps(a['tenantSites'], sort_keys=True, separators=(',', ':'))
+    release = ['agent-example', 'control-example']
+
+    def meta(name):
+        return dict(uid='uid-' + name, name=name, namespace='kube-system',
+                    labels={'app.kubernetes.io/managed-by': 'Helm'},
+                    annotations={'meta.helm.sh/release-name': release[0],
+                                 'meta.helm.sh/release-namespace': release[1]})
+
+    cm = dict(kind='ConfigMap', metadata=meta('autoscaler-agent-config'),
+              data={'config.json': raw, ns + '.crt': legacy['caPEM']})
+    checks = {'checksum/runtime-config': hashlib.sha256(raw.encode()).hexdigest(),
+              'checksum/tenant-site-trust': hashlib.sha256(binding.encode()).hexdigest()}
+    conf = dict(name='config', configMap=dict(name=cm['metadata']['name']))
+    mount = dict(name='config', mountPath='/etc/autoscaler-agent-config', readOnly=True)
+    agent = dict(name='autoscaler-agent', volumeMounts=[mount])
+    template = dict(metadata=dict(annotations=checks), spec=dict(containers=[agent], volumes=[conf]))
+    ds = dict(kind='DaemonSet', metadata=meta('autoscaler-agent'), spec=dict(template=template))
+    return a, cm, ds, *release
+
+
+class PublicCAUpgrade(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import runpy
+        cls.lib = runpy.run_path(str(Path(__file__).with_name('standard_agent_ca.py')))
+
+    def test_bound_projection(self):
+        args = prior_sites()
+        before = copy.deepcopy(args)
+        upgraded, (secret,) = self.lib['plan'](*args)
+        self.assertEqual(args, before)
+        sites = upgraded['tenantSites']
+        self.assertEqual(sites['project-one'], args[0]['tenantSites']['project-one'])
+        trust = sites['2-project']
+        self.assertNotIn('caPEM', trust)
+        self.assertEqual(trust['managementCASecret'], secret['metadata']['name'])
+        self.assertEqual(base64.b64decode(secret['data'][trust['managementCAKey']]).decode(),
+                         args[1]['data']['2-project.crt'])
+        self.assertEqual(json.dumps(upgraded).count('BEGIN CERTIFICATE'), 0)
+        self.assertTrue(secret['immutable'])
+
+    def test_identity_scope(self):
+        pem = public_ca()
+        names = {self.lib['projection'](ns, uid, pem)['metadata']['name']
+                 for ns, uid in [('a', 'one'), ('b', 'one'), ('a', 'two')]}
+        self.assertEqual(len(names), 3)
+
+    def test_rejects_non_ca_or_trailing_material(self):
+        pem = public_ca()
+        for body in (pem + 'extra', pem + pem, '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n'):
+            with self.assertRaises(ValueError):
+                self.lib['projection']('ns', 'uid', body)
+
+    def test_immutable_exact_readback(self):
+        _, (secret,) = self.lib['plan'](*prior_sites())
+        live = copy.deepcopy(secret)
+        live['metadata']['uid'] = 'original'
+        self.assertEqual(self.lib['verify'](secret, live), 'original')
+        for changes in [dict(immutable=False), dict(data={}), dict(type='kubernetes.io/tls'),
+                        dict(data=dict(live['data'], other='')), dict(metadata=dict(live['metadata'], deletionTimestamp='now'))]:
+            with self.assertRaises(ValueError):
+                self.lib['verify'](secret, dict(live, **changes))
+
+    def test_binding_and_data_drift(self):
+        for field in ('namespaceUID', 'gatewayService', 'caPEM', 'managementCASecret'):
+            args = prior_sites()
+            args[0]['tenantSites']['2-project'][field] = 'other'
+            with self.assertRaises(ValueError):
+                self.lib['plan'](*args)
+        args = prior_sites()
+        args[1]['metadata']['annotations']['meta.helm.sh/release-name'] = 'foreign'
+        with self.assertRaises(ValueError):
+            self.lib['plan'](*args)
+
+    def test_source_aliases(self):
+        for changes in (dict(readOnly=False), dict(subPath='nested')):
+            args = prior_sites()
+            pod = args[2]['spec']['template']['spec']
+            pod['containers'][0]['volumeMounts'][0].update(changes)
+            with self.assertRaises(ValueError):
+                self.lib['plan'](*args)
+        args = prior_sites()
+        args[2]['spec']['template']['spec']['volumes'][0]['configMap']['optional'] = True
+        with self.assertRaises(ValueError):
+            self.lib['plan'](*args)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -7,9 +7,8 @@ import subprocess
 import tempfile
 import unittest
 
-import yaml
-from standard_storage_observation import lsn,verify_native
-from standard_storage_material import payloads
+from standard_storage_observation import lsn,verify_native,current_inventory
+from standard_storage_material import payloads,product_binding,secure_values
 from standard_storage_transition import bridge_config,digest
 
 spec=importlib.util.spec_from_file_location('storage_maintenance',pathlib.Path(__file__).with_name('standard-storage-maintenance.py'))
@@ -18,6 +17,94 @@ tx=importlib.util.module_from_spec(spec);spec.loader.exec_module(tx)
 
 def owner(rev,status='deployed',mark='original',manifest='old',values='old'):
     return dict(revision=rev,status=status,description=mark,manifest=manifest,values=values)
+
+
+class PrivateTransport(unittest.TestCase):
+    def setUp(self):
+        self.account='site-product'
+        self.control=dict(objectStorage=dict(enabled=False,existingSecret='',s3=dict(enabled=False)))
+        self.minio=dict(enabled=True,bucket='wal',existingSecret='root',
+                        productStorage=dict(enabled=True,existingSecret=self.account,bucket='product'))
+        self.target={'objects':{'mode':'unbound-private'}}
+
+    def bind(self):
+        return product_binding(self.target,self.control,self.minio)
+
+    def test_explicit_private_transport_keeps_control_unchanged(self):
+        self.assertEqual(self.bind(),(self.account,True))
+        site=object.__new__(tx.Site)
+        material={'unboundProduct':True}
+        site.record={'material':material}
+        self.assertEqual(site.steps(),tuple(s for s in tx.STEPS if not s.startswith('product')))
+        with self.assertRaises(ValueError):secure_values(self.control,'control',material,'product')
+        self.assertFalse(self.control['objectStorage']['enabled'])
+        self.assertEqual(self.control['objectStorage']['existingSecret'],'')
+
+    def test_active_product_still_requires_original_inventory(self):
+        self.control['objectStorage'].update(enabled=True,existingSecret=self.account)
+        self.control['objectStorage']['s3']['apiListenerEnabled']=True
+        with self.assertRaises(ValueError):self.bind()
+        self.target['objects']={}
+        with self.assertRaises(ValueError):self.bind()
+        self.target['objects']['inventories']=[{'path':'original'}]
+        self.assertEqual(self.bind(),(self.account,False))
+        self.target['objects']['mode']='unbound-private'
+        with self.assertRaises(ValueError):self.bind()
+
+    def test_mixed_access_and_early_consumers_are_refused(self):
+        for data,key,value in [(self.target['objects'],'originals',[]),(self.control,'objectEntrances',{'s3':{}}),
+                 (self.control,'functions',{'enabled':True}),(self.control['objectStorage'],'existingSecret',self.account),
+                 (self.control['objectStorage']['s3'],'origin','https://objects.example'),
+                 (self.control['objectStorage']['s3'],'gatewayService','storage'),
+                 (self.control['objectStorage']['s3'],'enabled',True)]:
+            before=dict(data)
+            data[key]=value
+            with self.assertRaises(ValueError):self.bind()
+            data.clear();data.update(before)
+
+    def test_rejects_shared_or_missing_account(self):
+        product=self.minio['productStorage']
+        for delta in (dict(bucket='wal'),dict(enabled=False),dict(existingSecret='root'),dict(existingSecret='')):
+            before=dict(product)
+            product.update(delta)
+            with self.assertRaises(ValueError):self.bind()
+            product.update(before)
+
+    def test_live_control_owner_and_mounts(self):
+        spec=dict(containers=[dict(name='api')])
+        workload=dict(metadata=dict(annotations={'meta.helm.sh/release-name':'control'}),spec=dict(template=dict(spec=spec)))
+        tx.check_unbound_consumers(workload,'control',self.account)
+        with self.assertRaises(ValueError):tx.check_unbound_consumers(workload,'other',self.account)
+        for volume in (dict(secret=dict(secretName=self.account)),dict(projected=dict(sources=[dict(secret=dict(name=self.account))]))):
+            spec['volumes']=[volume]
+            with self.assertRaises(ValueError):tx.check_unbound_consumers(workload,'control',self.account)
+        spec['volumes']=[]
+        spec['containers'][0]['env']=[dict(name='NEON_OBJECT_STORAGE_CONFIG_FILE')]
+        with self.assertRaises(ValueError):tx.check_unbound_consumers(workload,'control',self.account)
+
+    listing=(b'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+             b'<Name>product</Name><Prefix/><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys>'
+             b'<IsTruncated>false</IsTruncated></ListBucketResult>')
+
+    def test_listing_matches_every_transport(self):
+        proof=current_inventory(self.listing,'product')
+        self.assertEqual(proof['currentKeys'],0)
+        row=dict(inventory=proof,bucketSHA256=proof['bucketSHA256'])
+        self.assertEqual(tx.verified_unbound_inventory({'9000':row,'9443':row}),proof)
+        for evidence in ({},{'9443':row},{'9000':row,'9443':{}},{'9000':dict(row,bucketSHA256='other')}):
+            with self.assertRaises(ValueError):tx.verified_unbound_inventory(evidence)
+
+    def test_nonempty_or_filtered_listing_rejected(self):
+        for key in (b'<Contents/>',b'<CommonPrefixes/>',b'<Prefix>part</Prefix>',b'<KeyCount>1</KeyCount>',
+                    b'<StartAfter>existing</StartAfter>',b'<NextContinuationToken>x</NextContinuationToken>'):
+            with self.assertRaises(ValueError):current_inventory(self.listing.replace(b'<Prefix/>',key),'product')
+        with self.assertRaises(ValueError):current_inventory(self.listing.replace(b'false',b'true'),'product')
+
+    def test_invalid_listing_or_different_bucket_rejected(self):
+        for body in (b'',b'<!DOCTYPE bad>'+self.listing,self.listing+b' '*65536,self.listing[:-1],
+                     self.listing.replace(b'product',b'other'),self.listing.replace(b'MaxKeys',b'Max'),
+                     self.listing.replace(b'ListBucketResult',b'Error')):
+            with self.assertRaises(ValueError):current_inventory(body,'product')
 
 
 class Journal(unittest.TestCase):
@@ -127,6 +214,7 @@ class Ownership(unittest.TestCase):
         self.assertEqual(lsn('2/ABCDEF01'),0x2abcdef01)
 
     def test_renderer_binds_resource_input(self):
+        import yaml
         doc={'apiVersion':'v1','kind':'Service','metadata':{'name':'minio'}}
         raw=yaml.safe_dump(doc);row={'input':digest([doc]),'output':[doc],'namespace':'original'}
         self.assertEqual(list(yaml.safe_load_all(tx.render_record(row,raw))),[doc])

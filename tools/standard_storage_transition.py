@@ -4,7 +4,6 @@ import hashlib
 import json
 import re
 
-import yaml
 from standard_storage_observation import require
 
 
@@ -24,6 +23,7 @@ def digest(value):
 
 
 def indexed(raw, ns):
+    import yaml
     result={}
     for obj in yaml.safe_load_all(raw):
         if obj is None:continue

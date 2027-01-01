@@ -79,6 +79,29 @@ def check_pod_owner(site,pod,name):
             'Observation Pod does not belong to the original storage deployment')
 
 
+def current_inventory(body,bucket):
+    """Prove absence of current keys using only the account's ListBucket permission."""
+    from xml.etree import ElementTree as ET
+    require(0<len(body)<=65536 and b'<!' not in body and b'\0' not in body,'Invalid product listing')
+    try:
+        root=ET.fromstring(body.decode('utf-8'))
+    except (ET.ParseError,UnicodeError):
+        raise ValueError('Invalid product listing') from None
+    ns='{http://s3.amazonaws.com/doc/2006-03-01/}'
+    require(root.tag==ns+'ListBucketResult','Unexpected product listing type')
+    fields={}
+    for item in root:
+        tag=item.tag.removeprefix(ns)
+        require(item.tag==ns+tag and tag in ('Name','Prefix','KeyCount','MaxKeys','IsTruncated','Delimiter','EncodingType',
+                'StartAfter','ContinuationToken','NextContinuationToken') and tag not in fields and not len(item),
+                'Product listing includes objects, prefixes or unsupported metadata')
+        fields[tag]=item.text or ''
+    expected={'Name':bucket,'MaxKeys':'1','KeyCount':'0','IsTruncated':'false'}
+    require(all(fields.get(k)==v for k,v in expected.items()) and
+            not any(v for k,v in fields.items() if k not in expected),'Expected empty, complete, unfiltered current product listing')
+    return {'currentKeys':0,'bucketSHA256':hashlib.sha256(bucket.encode()).hexdigest()}
+
+
 def private_bucket(site,steps):
     """Read the original restricted bucket through each currently required MinIO transport."""
     material=site.record['material'];secret=site.kube('get','secret',material['originalProduct'])
@@ -93,6 +116,10 @@ def private_bucket(site,steps):
     ports=[(9000,native)]
     if 'bridge' in steps and 'close' not in steps:ports.append((9443,True))
     path='/'+urllib.parse.quote(cfg['bucket'],safe='')
+    dormant=material.get('unboundProduct',False)
+    require(cfg['bucket']==material['productBucket'] and cfg['bucket']!=material['walBucket'] and
+            re.fullmatch(r'[a-z0-9][a-z0-9.-]*[a-z0-9]',cfg['bucket']),'Unexpected product bucket')
+    method,query=('GET','list-type=2&max-keys=1') if dormant else ('HEAD','')
     evidence={}
     for upstream,tls in ports:
         with forward(site.namespace,pods[0]['metadata']['name'],upstream) as local:
@@ -106,17 +133,19 @@ def private_bucket(site,steps):
                 now=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
                 host=dns+':'+str(upstream);empty=hashlib.sha256(b'').hexdigest()
                 signed='host;x-amz-content-sha256;x-amz-date';headers='host:'+host+'\nx-amz-content-sha256:'+empty+'\nx-amz-date:'+now+'\n'
-                canonical='HEAD\n'+path+'\n\n'+headers+'\n'+signed+'\n'+empty
+                canonical=method+'\n'+path+'\n'+query+'\n'+headers+'\n'+signed+'\n'+empty
                 scope=now[:8]+'/'+cfg['region']+'/s3/aws4_request'
                 to_sign='AWS4-HMAC-SHA256\n'+now+'\n'+scope+'\n'+hashlib.sha256(canonical.encode()).hexdigest()
                 key=('AWS4'+cfg['secret_key']).encode()
                 for field in (now[:8],cfg['region'],'s3','aws4_request'):key=hmac.digest(key,field.encode(),'sha256')
                 signature=hmac.digest(key,to_sign.encode(),'sha256').hex()
                 auth='AWS4-HMAC-SHA256 Credential='+cfg['access_key']+'/'+scope+', SignedHeaders='+signed+', Signature='+signature
-                conn.request('HEAD',path,headers={'Host':host,'X-Amz-Date':now,'X-Amz-Content-Sha256':empty,'Authorization':auth})
+                conn.request(method,path+('?'+query if query else ''),headers={'Host':host,'X-Amz-Date':now,'X-Amz-Content-Sha256':empty,'Authorization':auth})
                 response=conn.getresponse()
-                require(response.status==200,'Signed HEAD on the original restricted bucket failed')
+                require(response.status==200,'Signed read of the original restricted bucket failed')
                 evidence[str(upstream)]={'verifiedTLS':tls,'bucketSHA256':hashlib.sha256(cfg['bucket'].encode()).hexdigest()}
+                if dormant:
+                    evidence[str(upstream)]['inventory']=current_inventory(response.read(65537),cfg['bucket'])
             finally:conn.close()
     return evidence
 

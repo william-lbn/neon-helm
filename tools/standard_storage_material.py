@@ -36,6 +36,7 @@ def payloads(site,material,old):
     for field,native in [('bridgeOriginal',False),('bridgeNative',True)]:
         out[material[field]]=('Opaque',{'nginx.conf':bridge_config(native,dns).encode()})
     for field,port in [('productBridge',9443),('productFinal',9000)]:
+        if field=='productBridge' and material.get('unboundProduct'):continue
         data=dict(original)
         data['config.json']=json.dumps(dict(cfg,endpoint='https://'+dns+':'+str(port),lab_http=False),separators=(',',':')).encode()
         out[material[field]]=('Opaque',data)
@@ -65,13 +66,32 @@ def create_material(site):
         entry['uid']=resource['metadata']['uid'];site.save()
 
 
+def product_binding(target,control,minio):
+    """An unused private bucket has no application inventory URL or public credential."""
+    store=control['objectStorage'];product=minio['productStorage'];s3=store['s3']
+    account=product.get('existingSecret')
+    require(product.get('enabled') is True and account and minio.get('existingSecret') and
+            account!=minio['existingSecret'] and product.get('bucket') and product['bucket']!=minio['bucket'],
+            'Original restricted product account and distinct bucket required')
+    access=target['objects']
+    if access=={'mode':'unbound-private'}:
+        require(store.get('enabled') is False and store.get('existingSecret')=='' and
+                s3.get('enabled') is False and not s3.get('gatewayService') and not s3.get('origin') and
+                not control.get('objectEntrances') and not control.get('functions',{}).get('enabled'),
+                'Unbound mode requires disabled product consumers and no object entrances')
+        return account,True
+    require('mode' not in access and access.get('inventories'),'Supply authenticated per-branch bucket and object inventories')
+    require(store['enabled'] is True and store['existingSecret']==account and not s3.get('gatewayService') and
+            s3['apiListenerEnabled'] is True,'Original in-process product storage required')
+    return account,False
+
+
 def bind_material(target,values,lock):
     core=values['core'];pages=values['pageserver'];control=values['control'];store=control['objectStorage']
-    require(store['enabled'] and not store['s3'].get('gatewayService') and store['s3']['apiListenerEnabled'] and
-            pages['config']['create'] and core['minio']['enabled'] and core['safekeeper']['replicas']==3 and
-            not core['minio'].get('internalTLS') and not store.get('internalTLS'),'Original in-process product storage and three WAL owners required')
-    require(store['existingSecret']==core['minio']['productStorage']['existingSecret'] and
-            pages['objectStoreSecret']==core['minio']['existingSecret'],'Control, Pageserver and MinIO reference different original credentials')
+    account,unbound=product_binding(target,control,core['minio'])
+    require(pages['config']['create'] and core['minio']['enabled'] and core['safekeeper']['replicas']==3 and
+            not core['minio'].get('internalTLS') and not store.get('internalTLS'),'Original MinIO and three WAL owners required')
+    require(pages['objectStoreSecret']==core['minio']['existingSecret'],'Pageserver and MinIO reference different original credentials')
     registry=target['registry'];prefix=target.get('registryProject','neon')
     require(re.fullmatch(r'[a-z0-9.-]+(?::[0-9]{1,5})?',registry) and re.fullmatch('[a-z0-9]+(?:[-._][a-z0-9]+)*',prefix),'Invalid site registry or project')
     def site_ref(pin):
@@ -85,8 +105,13 @@ def bind_material(target,values,lock):
     result={field:'objtls-'+stem+'-'+suffix for field,stem in [('ca','ca'),('minioLeaf','minio'),('productLeaf','product'),('bridgeNative','native'),
             ('bridgeOriginal','bridge'),('productBridge','cfgb'),('productFinal','cfgf')]}
     result.update(minioDNS=dns,s3DNS=cp+'-s3.'+target['namespace']+'.svc.'+target['clusterDomain'],webImage=web,controlName=cp,
-                  apiImage=site_ref(lock['objectStorageRelease']['newImagePins']['api']),originalProduct=store['existingSecret'],
+                  originalProduct=account,
                   originalRoot=core['minio']['existingSecret'],walBucket=core['minio']['bucket'],productBucket=core['minio']['productStorage']['bucket'])
+    if unbound:
+        result['unboundProduct']=True
+        del result['productBridge']
+    else:
+        result['apiImage']=site_ref(lock['objectStorageRelease']['newImagePins']['api'])
     require(set((result['originalProduct'],result['originalRoot']))<=set(target['secretUIDs']),'Both original Secret UIDs must be supplied')
     return result
 
@@ -100,6 +125,7 @@ def secure_values(values,which,material,step):
         result['objectStoreCASecret']=material['ca']
         result['config']['objectStoreEndpoint']='https://'+material['minioDNS']+':9000'
     else:
+        require(not material.get('unboundProduct'),'Unbound storage cannot alter the control release')
         result['objectStorage'].update(existingSecret=material['productBridge' if step=='product' else 'productFinal'],
             internalTLS={'caSecret':material['ca'],'minioDNS':material['minioDNS'],'s3DNS':material['s3DNS'],'s3ServerSecret':material['productLeaf']})
         result['api']['image']['reference']=material['apiImage']

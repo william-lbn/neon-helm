@@ -13,13 +13,37 @@ import sys
 import time
 import uuid
 
-import yaml
 from standard_contract import atomic_json, lock_state, private_state, safe_path
 from standard_storage_material import bind_material, create_material, secure_values
 from standard_storage_observation import native_state, object_readbacks, private_bucket, require, verify_native
 from standard_storage_transition import STEPS, build_step, digest, indexed, plain, role, select
 
 CHARTS={'core':'charts/neon-core','pageserver':'charts/neon-managed-pageserver','control':'control-plane-chart/neon-control-plane'}
+
+
+def check_unbound_consumers(workload,release,account):
+    meta=workload['metadata']
+    require(meta.get('annotations',{}).get('meta.helm.sh/release-name')==release,
+            'Unexpected control workload owner')
+    spec=workload['spec']['template']['spec']
+    for container in spec['containers']+spec.get('initContainers',[]):
+        names=[row['name'] for row in container.get('env',[])]
+        require(not any(name.startswith(('NEON_OBJECT_STORAGE_','NEON_S3_')) for name in names),
+                'A control workload already uses object storage')
+    for volume in spec.get('volumes',[]):
+        sources=volume.get('projected',{}).get('sources',[])
+        require(volume.get('secret',{}).get('secretName')!=account and
+                not any(source.get('secret',{}).get('name')==account for source in sources),
+                'A control workload already mounts the product account')
+
+
+def verified_unbound_inventory(transports):
+    require(transports and '9000' in transports,'Missing native product listing')
+    inventory=transports['9000'].get('inventory')
+    require(inventory and inventory.get('currentKeys')==0 and inventory.get('bucketSHA256') and
+            all(row.get('inventory')==inventory and row.get('bucketSHA256')==inventory['bucketSHA256']
+                for row in transports.values()),'Original product listings disagree')
+    return inventory
 
 
 def tools_identity():
@@ -48,6 +72,7 @@ def checked_inventory(root,expected):
 
 
 def render_record(row,raw):
+    import yaml
     require(digest(plain(indexed(raw,row['namespace'])))==row['input'],'Live Helm renderer differs from the approved candidate')
     return yaml.safe_dump_all(row['output'],explicit_start=True,sort_keys=False)
 
@@ -130,11 +155,23 @@ class Site:
                 require(sec['metadata']['uid']==row['uid'] and sec.get('immutable') and digest(sec['data'])==row['dataSHA256'],'Prepared identity changed')
         return dict(secrets=secrets,claims=claims,workloads=mounts,minioServiceUID=service['metadata']['uid'])
 
+    def steps(self):
+        # No API upgrade, rollout or public listener when the original release has no product store.
+        if self.record['material'].get('unboundProduct'):
+            return tuple(step for step in STEPS if role(step)!='control')
+        return STEPS
+
     def proof(self,steps=None):
-        result={'native':native_state(self),'objects':object_readbacks(self.target)}
-        if self.record.get('material'):
-            committed=steps if steps is not None else [r['step'] for r in self.record['history']]
-            result['minio']=private_bucket(self,committed)
+        committed=steps if steps is not None else [r['step'] for r in self.record['history']]
+        result={'native':native_state(self),'minio':private_bucket(self,committed)}
+        if self.record['material'].get('unboundProduct'):
+            material=self.record['material']
+            for component in ('api','worker'):
+                workload=self.kube('get','deployment',material['controlName']+'-'+component)
+                check_unbound_consumers(workload,self.target['releases']['control']['name'],material['originalProduct'])
+            result['objects']=verified_unbound_inventory(result['minio'])
+        else:
+            result['objects']=object_readbacks(self.target)
         if 'lastProof' in self.record:
             verify_native(result['native'],self.record['lastProof']['native'])
             require(result['objects']==self.record['lastProof']['objects'],'Original object receipt changed')
@@ -156,7 +193,6 @@ class Site:
         require(not self.record,'Use the existing plan and its SHA-256')
         t=self.target
         require(t['site'] and re.fullmatch('[a-z0-9.-]+',t['clusterDomain']),'Original site and cluster domain required')
-        require(t['objects'].get('inventories'),'Supply authenticated per-branch bucket and object inventories')
         checked_inventory(self.root,t['packageInventorySHA256'])
         lock=read(self.root/'standard-source-lock.json')
         identity=self.identities();owners={};settings={};manifests={}
@@ -188,7 +224,7 @@ class Site:
                      'identity':identity,'owners':owners,'material':material,'lastProof':proof,'version':version,'history':[],'toolsSHA256':tools_identity(),
                      'namespaceUID':t['namespaceUID'],'clusterUID':t['clusterUID'],'phase':'planned'}
         self.record['previews']={}
-        for step in STEPS:
+        for step in self.steps():
             _,_,candidate,_=self.inputs(step,role(step))
             self.record['previews'][step]=candidate
         self.archive_proof(proof)
@@ -223,8 +259,9 @@ class Site:
     def advance(self):
         require(not self.record.get('pending') and self.record['phase'] in ('prepared','progress'),'Observe or recover the outstanding phase first')
         self.verify_owners();self.record['lastProof']=self.proof();self.archive_proof(self.record['lastProof']);self.save()
-        pos=len(self.record['history']);require(pos<len(STEPS),'All steps finished; settle the operation')
-        step=STEPS[pos];which=role(step);old=self.record['owners'][which]
+        steps=self.steps()
+        pos=len(self.record['history']);require(pos<len(steps),'All steps finished; settle the operation')
+        step=steps[pos];which=role(step);old=self.record['owners'][which]
         mark='object-tls:'+self.record['planSHA256'][:12]+':'+uuid.uuid4().hex[:12]+':'+step
         args,env,expected,wrapper=self.inputs(step,which,mark)
         self.record['pending']=dict(action='advance',step=step,owner=which,previous=old,expected=expected,marker=mark,
@@ -309,7 +346,7 @@ class Site:
         elif op=='observe':
             self.verify_owners(skip=(self.record.get('pending') or {}).get('owner'));self.proof()
         elif op=='settle':
-            require(not self.record.get('pending') and (len(self.record['history'])==len(STEPS) or
+            require(not self.record.get('pending') and (tuple(r['step'] for r in self.record['history'])==self.steps() or
                     not self.record['history'] and self.record['phase'] in ('rolled-back','prepared','planned')),
                     'Complete or reverse every owned revision before settling')
             self.verify_owners();self.record['lastProof']=self.proof()

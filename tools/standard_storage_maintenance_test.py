@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
-from standard_storage_observation import lsn,verify_native,current_inventory
+from standard_storage_observation import pageserver_progress,lsn,verify_native,current_inventory
 from standard_storage_material import payloads,product_binding,secure_values
 from standard_storage_transition import bridge_config,digest
 
@@ -206,6 +206,71 @@ class Journal(unittest.TestCase):
 
 
 class Ownership(unittest.TestCase):
+    @staticmethod
+    def progress(projected,visible):
+        return pageserver_progress(dict(last_record_lsn='1/40',disk_consistent_lsn='1/30',
+                remote_consistent_lsn=projected,remote_consistent_lsn_visible=visible))
+
+    @staticmethod
+    def timeline(values):
+        row={f'safekeeper{i}':dict(id=i,term=1,flush=32,commit=32,backup=16) for i in range(1,4)}
+        row['pageserver-managed']=dict(active=True,pg=18,**values)
+        return {'timeline':row}
+
+    def test_remote_restart_uses_confirmed_index(self):
+        current=self.progress('0/0','1/30')
+        self.assertEqual(current['projected'],0)
+        self.assertEqual(current['remote'],lsn('1/30'))
+        legacy={k:current[k] for k in ('last','disk','remote')}
+        verify_native(self.timeline(current),self.timeline(legacy))
+        with self.assertRaises(ValueError):verify_native(self.timeline(self.progress('0/0','1/20')),self.timeline(legacy))
+
+    def test_remote_missing_or_inconsistent_visible(self):
+        for pair in [('0/0',''),('0/0','1/31'),('1/20','1/30'),('1/31','1/30'),('invalid','1/30')]:
+            with self.assertRaises(ValueError):self.progress(*pair)
+        with self.assertRaises(KeyError):pageserver_progress({'remote_consistent_lsn':'0/0'})
+
+    def test_remote_rejects_regression_across_generations(self):
+        before=self.timeline(self.progress('1/25','1/20'))
+        for a,b in [('0/0','0/0'),('0/0','1/24'),('1/30','1/19'),('1/21','1/20')]:
+            with self.assertRaises(ValueError):verify_native(self.timeline(self.progress(a,b)),before)
+        with self.assertRaises(ValueError):verify_native(self.timeline(dict(last=lsn('1/40'),remote=lsn('1/30'),disk=lsn('1/30'))),before)
+
+    def test_remote_distinct_watermarks(self):
+        current=self.progress('1/25','1/20')
+        self.assertEqual(current['visible'],lsn('1/20'))
+        self.assertEqual(current['remote'],lsn('1/25'))
+        verify_native(self.timeline(self.progress('1/30','1/20')),self.timeline(current))
+        verify_native(self.timeline(self.progress('0/0','1/25')),self.timeline(current))
+
+    @staticmethod
+    def recovery():
+        prior={'standard-storage-maintenance.py':'a','standard_storage_observation.py':'b','helm':'c'}
+        changes={'standard-storage-maintenance.py':'cli','standard_storage_observation.py':'observer'}
+        current={**prior,**changes}
+        pending=dict(action='advance',owner='pageserver',step='pages')
+        record=dict(planSHA256='plan',toolsSHA256=prior.copy(),phase='progress',pending=pending)
+        return record,dict(toolsSHA256=prior.copy()),prior,current,digest(changes)
+
+    def test_recovery_source_binding(self):
+        args=self.recovery()
+        before=copy.deepcopy(args)
+        result=tx.observer_transition(*args)
+        self.assertEqual(args,before)
+        self.assertEqual(result['previous'],args[2])
+        self.assertEqual(result['replacement'],args[3])
+        for field,value in [('owner','core'),('action','rollback'),('step','wal1')]:
+            args=self.recovery()
+            args[0]['pending'][field]=value
+            with self.assertRaises(ValueError):tx.observer_transition(*args)
+
+    def test_recovery_rejects_other_tools(self):
+        for i,key in [(0,'toolsSHA256'),(1,'toolsSHA256'),(2,'helm'),(3,'helm'),(3,'unexpected'),(3,'standard_storage_observation.py')]:
+            args=self.recovery()
+            args[i][key]='drift'
+            with self.assertRaises(ValueError):tx.observer_transition(*args)
+        with self.assertRaises(ValueError):tx.observer_transition(*self.recovery()[:-1],'unapproved')
+
     def test_product_identity_is_preserved_in_both_transport_configurations(self):
         site=object.__new__(tx.Site)
         site.state=pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))

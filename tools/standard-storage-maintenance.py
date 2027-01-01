@@ -57,8 +57,25 @@ def verified_unbound_inventory(transports):
     return inventory
 
 
-def tools_identity():
-    root=pathlib.Path(__file__).resolve().parent
+def observer_transition(record,planned,original,current,expected):
+    # Only an operator-pinned pair of tools may reconcile the exact outstanding
+    # Pageserver revision. Charts, renderers, material, binaries and inputs
+    # remain bound to the original immutable package and approved plan.
+    pending=record.get('pending') or {}
+    require(pending.get('action')=='advance' and pending.get('owner')=='pageserver'
+            and pending.get('step') in ('pages','pages-final') and record.get('phase')=='progress',
+            'Expected an outstanding Pageserver change')
+    require(planned['toolsSHA256']==record['toolsSHA256']==original and original.keys()==current.keys(),
+            'Original operator tools changed')
+    changed={k:v for k,v in current.items() if original[k]!=v}
+    require(set(changed)=={'standard_storage_observation.py','standard-storage-maintenance.py'}
+            and digest(changed)==expected,'Expected an explicitly approved observer update')
+    return dict(operation='recover',step=pending['step'],plan=record['planSHA256'],
+                previous=original,replacement=current,approval=expected)
+
+
+def tools_identity(root=None):
+    if root is None:root=pathlib.Path(__file__).resolve().parent
     files=[root/name for name in ('standard-storage-maintenance.py','standard_storage_observation.py','standard_storage_material.py',
                                   'standard_storage_transition.py','standard_contract.py','standard_branch_relay.py','standard_console.py')]
     files.extend(pathlib.Path(shutil.which(name) or '/missing/'+name).resolve() for name in ('helm','kubectl','openssl'))
@@ -342,10 +359,21 @@ class Site:
                      '--no-hooks','--wait','--timeout','8m','--history-max','64')
         self.recover()
 
-    def execute(self,op,expect):
+    def execute(self,op,expect,observer=None):
+        require(observer is None or op=='recover','Observer updates require exact revision recovery')
         if op=='plan':self.plan();return
         require(self.record and expect==self.record['planSHA256'],'Supply the original plan SHA-256')
         checked_inventory(self.root,self.target['packageInventorySHA256'])
+        if observer is not None:
+            transition=observer_transition(self.record,read(self.state/'plan.json'),tools_identity(self.root/'tools'),
+                                           tools_identity(),observer)
+            pending=self.record['pending']
+            row,_=self.current(pending['owner'])
+            require(row!=pending['previous'],'No new revision for observer recovery')
+            # Stage in memory. Only recover() persists the transition, together
+            # with a matched revision and the complete new proof.
+            self.record.setdefault('observerUpdates',[]).append(transition)
+            self.record['toolsSHA256']=transition['replacement']
         self.validate()
         if op=='prepare':
             require(self.record['phase'] in ('planned','prepared'),'Operation already advanced')
@@ -375,10 +403,11 @@ if __name__=='__main__':
         p=argparse.ArgumentParser(description=__doc__)
         p.add_argument('action',choices=['plan','observe','prepare','advance','recover','rollback','retry-rollback','settle'])
         p.add_argument('--target',required=True);p.add_argument('--state',required=True);p.add_argument('--expect')
+        p.add_argument('--expect-observer-sha256',help='Digest of the replacement observer and CLI, only for recovery')
         a=p.parse_args()
         try:
             with lock_state(private_state(a.state)) as owner_lock:
-                site=Site(a);site.lockfd=owner_lock.fileno();site.execute(a.action,a.expect)
+                site=Site(a);site.lockfd=owner_lock.fileno();site.execute(a.action,a.expect,a.expect_observer_sha256)
                 print(json.dumps({k:site.record[k] for k in ('site','planSHA256','phase')},ensure_ascii=False))
         except (ValueError,KeyError,RuntimeError,OSError,subprocess.TimeoutExpired) as err:
             sys.exit('Storage transaction stopped: '+str(err))

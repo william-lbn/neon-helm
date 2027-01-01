@@ -27,6 +27,20 @@ def lsn(raw):
     return (int(high,16)<<32)+int(low,16)
 
 
+def pageserver_progress(raw):
+    # A newly initialized upload queue has no completed upload task. The
+    # projected LSN is then serialized as zero, even for an existing remote
+    # index. The visible watermark is seeded by that index on attach.
+    projected=lsn(raw['remote_consistent_lsn'])
+    visible=lsn(raw['remote_consistent_lsn_visible'])
+    disk=lsn(raw['disk_consistent_lsn'])
+    last=lsn(raw['last_record_lsn'])
+    require(not projected or visible<=projected,'Visible position exceeds a nonempty projection')
+    remote=projected if projected else visible
+    require(last>=disk>=remote,'Inconsistent Pageserver progress')
+    return dict(last=last,disk=disk,remote=remote,projected=projected,visible=visible)
+
+
 def verify_native(current,prior):
     require(set(current)==set(prior),'Original timeline selection changed')
     for key,current_nodes in current.items():
@@ -37,6 +51,9 @@ def verify_native(current,prior):
             require(a['id']==b['id']==index and a['term']>=b['term'] and a['flush']>=a['commit']
                     and all(a[k]>=b[k] for k in ('flush','commit','backup')),'Original WAL identity or durable progress regressed')
         p=current_nodes['pageserver-managed'];q=old['pageserver-managed']
+        if 'visible' in p or 'visible' in q:
+            require('visible' in p and p['visible']>=q.get('visible',q['remote']),
+                    'Original Pageserver confirmed progress regressed')
         require(p['active'] and p['pg']==q['pg'] and p['remote']>=q['remote'] and p['disk']>=q['disk']
                 and p['last']>=q['last'] and p['last']>=p['remote'],'Original Pageserver timeline or remote progress regressed')
 
@@ -180,7 +197,7 @@ def native_state(site):
                     snap={'id':identity,'term':int(raw['acceptor_state']['term']),'flush':lsn(raw['flush_lsn']),'commit':lsn(raw['commit_lsn']),'backup':lsn(raw['backup_lsn'])}
                 else:
                     status=raw['state'];status=status.get('slug') if isinstance(status,dict) else status
-                    snap={'active':status=='Active','pg':int(raw['pg_version']),'last':lsn(raw['last_record_lsn']),'disk':lsn(raw['disk_consistent_lsn']),'remote':lsn(raw['remote_consistent_lsn'])}
+                    snap={'active':status=='Active','pg':int(raw['pg_version']),**pageserver_progress(raw)}
                     require(snap['pg']==row['pg'],'Original database major version changed')
                 state[key][name]=snap
     verify_native(state,state)

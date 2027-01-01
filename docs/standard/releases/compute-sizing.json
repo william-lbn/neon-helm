@@ -1,0 +1,391 @@
+{
+  "controlPlaneCommit": "63d75c461581b1a3bd322993c3963acf7eba506d",
+  "controlPlaneTree": "62f7857fb10b69197333f52e634555e96fb275ff",
+  "apiWorkerImage": "registry.invalid/neon/dsga403-control-api@sha256:1007530bef4960f0baba723e4b3eeaeb4e58dfc8f74b4cb535ef9d0812610dc7",
+  "templateSHA256": "381563f49a9b43ba1b32ce55e847d06762a100d29ea728f49da0ad1f20e6b666",
+  "apiVersion": "neon-standard-compute-sizing/v2",
+  "profiles": [
+    {
+      "automatic_cpu": {
+        "qualified_millicores": [
+          1000,
+          2000
+        ],
+        "step_millicores": 1000,
+        "valid_for_seconds": 3600
+      },
+      "candidate": {
+        "bounds": {
+          "max_cpu_milli": 2000,
+          "max_memory_mib": 8192,
+          "min_cpu_milli": 1000,
+          "min_memory_mib": 7168
+        },
+        "default_bounds": {
+          "max_cpu_milli": 2000,
+          "max_memory_mib": 8192,
+          "min_cpu_milli": 2000,
+          "min_memory_mib": 7168
+        },
+        "non_buffer_reserve_bytes": 6442450944,
+        "outside_upper_bytes": "6278873088",
+        "postgresVersion": 17,
+        "region": "configure-region",
+        "runner_ceiling": {
+          "cpu_limit_milli": 2000,
+          "cpu_request_milli": 2000,
+          "memory_limit_bytes": 11811160064,
+          "memory_request_bytes": 11811160064
+        },
+        "runner_floor": {
+          "cpu_limit_milli": 1000,
+          "cpu_request_milli": 1000,
+          "memory_limit_bytes": 10737418240,
+          "memory_request_bytes": 10737418240
+        },
+        "targets": [
+          {
+            "buffers": 256,
+            "normal_memory_max_bytes": "1077411840",
+            "vm_memory_bytes": "7516192768"
+          },
+          {
+            "buffers": 2048,
+            "normal_memory_max_bytes": "1127743488",
+            "vm_memory_bytes": "8589934592"
+          }
+        ]
+      },
+      "cases": [
+        {
+          "bounds": {
+            "max_cpu_milli": 1000,
+            "max_memory_mib": 8192,
+            "min_cpu_milli": 1000,
+            "min_memory_mib": 8192
+          },
+          "evidenceSHA256": "452d45fa073db827f7d81d8f12931b8ca8ea0c7d301376c93cd57b78181bb5bd",
+          "runner": {
+            "cpu_limit_milli": 1000,
+            "cpu_request_milli": 1000,
+            "memory_limit_bytes": 11811160064,
+            "memory_request_bytes": 11811160064
+          }
+        },
+        {
+          "bounds": {
+            "max_cpu_milli": 1000,
+            "max_memory_mib": 8192,
+            "min_cpu_milli": 1000,
+            "min_memory_mib": 7168
+          },
+          "evidenceSHA256": "452d45fa073db827f7d81d8f12931b8ca8ea0c7d301376c93cd57b78181bb5bd",
+          "runner": {
+            "cpu_limit_milli": 1000,
+            "cpu_request_milli": 1000,
+            "memory_limit_bytes": 11811160064,
+            "memory_request_bytes": 11811160064
+          }
+        },
+        {
+          "bounds": {
+            "max_cpu_milli": 2000,
+            "max_memory_mib": 8192,
+            "min_cpu_milli": 1000,
+            "min_memory_mib": 8192
+          },
+          "evidenceSHA256": "ca115f8c97f8a6ab0eed4bcf94473db33d28b76ff0b774c59bbb3e269da6e182",
+          "runner": {
+            "cpu_limit_milli": 2000,
+            "cpu_request_milli": 2000,
+            "memory_limit_bytes": 11811160064,
+            "memory_request_bytes": 11811160064
+          }
+        },
+        {
+          "bounds": {
+            "max_cpu_milli": 2000,
+            "max_memory_mib": 8192,
+            "min_cpu_milli": 2000,
+            "min_memory_mib": 8192
+          },
+          "evidenceSHA256": "ca115f8c97f8a6ab0eed4bcf94473db33d28b76ff0b774c59bbb3e269da6e182",
+          "runner": {
+            "cpu_limit_milli": 2000,
+            "cpu_request_milli": 2000,
+            "memory_limit_bytes": 11811160064,
+            "memory_request_bytes": 11811160064
+          }
+        },
+        {
+          "bounds": {
+            "max_cpu_milli": 2000,
+            "max_memory_mib": 8192,
+            "min_cpu_milli": 1000,
+            "min_memory_mib": 7168
+          },
+          "evidenceSHA256": "ca115f8c97f8a6ab0eed4bcf94473db33d28b76ff0b774c59bbb3e269da6e182",
+          "runner": {
+            "cpu_limit_milli": 2000,
+            "cpu_request_milli": 2000,
+            "memory_limit_bytes": 11811160064,
+            "memory_request_bytes": 11811160064
+          }
+        },
+        {
+          "bounds": {
+            "max_cpu_milli": 2000,
+            "max_memory_mib": 8192,
+            "min_cpu_milli": 2000,
+            "min_memory_mib": 7168
+          },
+          "evidenceSHA256": "ca115f8c97f8a6ab0eed4bcf94473db33d28b76ff0b774c59bbb3e269da6e182",
+          "runner": {
+            "cpu_limit_milli": 2000,
+            "cpu_request_milli": 2000,
+            "memory_limit_bytes": 11811160064,
+            "memory_request_bytes": 11811160064
+          }
+        },
+        {
+          "bounds": {
+            "max_cpu_milli": 1000,
+            "max_memory_mib": 7168,
+            "min_cpu_milli": 1000,
+            "min_memory_mib": 7168
+          },
+          "evidenceSHA256": "bb511ff453ae2d58e80c2a33c263205837129367070de209e81047a36c1a170a",
+          "runner": {
+            "cpu_limit_milli": 1000,
+            "cpu_request_milli": 1000,
+            "memory_limit_bytes": 10737418240,
+            "memory_request_bytes": 10737418240
+          }
+        },
+        {
+          "bounds": {
+            "max_cpu_milli": 2000,
+            "max_memory_mib": 7168,
+            "min_cpu_milli": 1000,
+            "min_memory_mib": 7168
+          },
+          "evidenceSHA256": "70b334ee0f70a0fa2d43fda7f6397c31339ebf2ae8710e3ed19675eec6a534ae",
+          "runner": {
+            "cpu_limit_milli": 2000,
+            "cpu_request_milli": 2000,
+            "memory_limit_bytes": 10737418240,
+            "memory_request_bytes": 10737418240
+          }
+        },
+        {
+          "bounds": {
+            "max_cpu_milli": 2000,
+            "max_memory_mib": 7168,
+            "min_cpu_milli": 2000,
+            "min_memory_mib": 7168
+          },
+          "evidenceSHA256": "70b334ee0f70a0fa2d43fda7f6397c31339ebf2ae8710e3ed19675eec6a534ae",
+          "runner": {
+            "cpu_limit_milli": 2000,
+            "cpu_request_milli": 2000,
+            "memory_limit_bytes": 10737418240,
+            "memory_request_bytes": 10737418240
+          }
+        }
+      ],
+      "postgresVersion": 17
+    },
+    {
+      "automatic_cpu": {
+        "qualified_millicores": [
+          1000,
+          2000
+        ],
+        "step_millicores": 1000,
+        "valid_for_seconds": 3600
+      },
+      "candidate": {
+        "bounds": {
+          "max_cpu_milli": 2000,
+          "max_memory_mib": 8192,
+          "min_cpu_milli": 1000,
+          "min_memory_mib": 7168
+        },
+        "default_bounds": {
+          "max_cpu_milli": 2000,
+          "max_memory_mib": 8192,
+          "min_cpu_milli": 2000,
+          "min_memory_mib": 7168
+        },
+        "non_buffer_reserve_bytes": 6442450944,
+        "outside_upper_bytes": "6278873088",
+        "postgresVersion": 18,
+        "region": "configure-region",
+        "runner_ceiling": {
+          "cpu_limit_milli": 2000,
+          "cpu_request_milli": 2000,
+          "memory_limit_bytes": 11811160064,
+          "memory_request_bytes": 11811160064
+        },
+        "runner_floor": {
+          "cpu_limit_milli": 1000,
+          "cpu_request_milli": 1000,
+          "memory_limit_bytes": 10737418240,
+          "memory_request_bytes": 10737418240
+        },
+        "targets": [
+          {
+            "buffers": 256,
+            "normal_memory_max_bytes": "1077411840",
+            "vm_memory_bytes": "7516192768"
+          },
+          {
+            "buffers": 2048,
+            "normal_memory_max_bytes": "1127743488",
+            "vm_memory_bytes": "8589934592"
+          }
+        ]
+      },
+      "cases": [
+        {
+          "bounds": {
+            "max_cpu_milli": 1000,
+            "max_memory_mib": 8192,
+            "min_cpu_milli": 1000,
+            "min_memory_mib": 8192
+          },
+          "evidenceSHA256": "dc22f091e74be96cb3e1fe97912e8c9d8058160b92097a6bed7550f28b8fef61",
+          "runner": {
+            "cpu_limit_milli": 1000,
+            "cpu_request_milli": 1000,
+            "memory_limit_bytes": 11811160064,
+            "memory_request_bytes": 11811160064
+          }
+        },
+        {
+          "bounds": {
+            "max_cpu_milli": 1000,
+            "max_memory_mib": 8192,
+            "min_cpu_milli": 1000,
+            "min_memory_mib": 7168
+          },
+          "evidenceSHA256": "dc22f091e74be96cb3e1fe97912e8c9d8058160b92097a6bed7550f28b8fef61",
+          "runner": {
+            "cpu_limit_milli": 1000,
+            "cpu_request_milli": 1000,
+            "memory_limit_bytes": 11811160064,
+            "memory_request_bytes": 11811160064
+          }
+        },
+        {
+          "bounds": {
+            "max_cpu_milli": 2000,
+            "max_memory_mib": 8192,
+            "min_cpu_milli": 1000,
+            "min_memory_mib": 8192
+          },
+          "evidenceSHA256": "e87c9025be25d8553db815eddac54a440350d43631d20edd25ce69e49c673343",
+          "runner": {
+            "cpu_limit_milli": 2000,
+            "cpu_request_milli": 2000,
+            "memory_limit_bytes": 11811160064,
+            "memory_request_bytes": 11811160064
+          }
+        },
+        {
+          "bounds": {
+            "max_cpu_milli": 2000,
+            "max_memory_mib": 8192,
+            "min_cpu_milli": 2000,
+            "min_memory_mib": 8192
+          },
+          "evidenceSHA256": "e87c9025be25d8553db815eddac54a440350d43631d20edd25ce69e49c673343",
+          "runner": {
+            "cpu_limit_milli": 2000,
+            "cpu_request_milli": 2000,
+            "memory_limit_bytes": 11811160064,
+            "memory_request_bytes": 11811160064
+          }
+        },
+        {
+          "bounds": {
+            "max_cpu_milli": 2000,
+            "max_memory_mib": 8192,
+            "min_cpu_milli": 1000,
+            "min_memory_mib": 7168
+          },
+          "evidenceSHA256": "e87c9025be25d8553db815eddac54a440350d43631d20edd25ce69e49c673343",
+          "runner": {
+            "cpu_limit_milli": 2000,
+            "cpu_request_milli": 2000,
+            "memory_limit_bytes": 11811160064,
+            "memory_request_bytes": 11811160064
+          }
+        },
+        {
+          "bounds": {
+            "max_cpu_milli": 2000,
+            "max_memory_mib": 8192,
+            "min_cpu_milli": 2000,
+            "min_memory_mib": 7168
+          },
+          "evidenceSHA256": "e87c9025be25d8553db815eddac54a440350d43631d20edd25ce69e49c673343",
+          "runner": {
+            "cpu_limit_milli": 2000,
+            "cpu_request_milli": 2000,
+            "memory_limit_bytes": 11811160064,
+            "memory_request_bytes": 11811160064
+          }
+        },
+        {
+          "bounds": {
+            "max_cpu_milli": 1000,
+            "max_memory_mib": 7168,
+            "min_cpu_milli": 1000,
+            "min_memory_mib": 7168
+          },
+          "evidenceSHA256": "805c609140392f5bae94ab7d9d1c62ca6be114f100d6d344ab5a2645280ad9ae",
+          "runner": {
+            "cpu_limit_milli": 1000,
+            "cpu_request_milli": 1000,
+            "memory_limit_bytes": 10737418240,
+            "memory_request_bytes": 10737418240
+          }
+        },
+        {
+          "bounds": {
+            "max_cpu_milli": 2000,
+            "max_memory_mib": 7168,
+            "min_cpu_milli": 1000,
+            "min_memory_mib": 7168
+          },
+          "evidenceSHA256": "a514192734ec1f08ce8ebd9e64e7d4904711e80ad8716273e0f32c8c4b658be3",
+          "runner": {
+            "cpu_limit_milli": 2000,
+            "cpu_request_milli": 2000,
+            "memory_limit_bytes": 10737418240,
+            "memory_request_bytes": 10737418240
+          }
+        },
+        {
+          "bounds": {
+            "max_cpu_milli": 2000,
+            "max_memory_mib": 7168,
+            "min_cpu_milli": 2000,
+            "min_memory_mib": 7168
+          },
+          "evidenceSHA256": "a514192734ec1f08ce8ebd9e64e7d4904711e80ad8716273e0f32c8c4b658be3",
+          "runner": {
+            "cpu_limit_milli": 2000,
+            "cpu_request_milli": 2000,
+            "memory_limit_bytes": 10737418240,
+            "memory_request_bytes": 10737418240
+          }
+        }
+      ],
+      "postgresVersion": 18
+    }
+  ],
+  "qualificationCatalogSHA256": "c03293afcfc1f030e0f87e0bd1fabd441fec9b2f2d8992c6d8f5e1ce6fd5cc9f",
+  "pilotImage": "registry.invalid/neon/dsga403-control-compute-pilot@sha256:50d9d44c2d294e6178a1b64e1e0e3637c4b8d90cfbb4889ab17c6dd4014739b1"
+}

@@ -20,6 +20,7 @@ const allowedPython = new Set([
   'tools/standard_guest_huge_pool_test.py',
   'tools/standard_partial.py',
   'tools/standard_partial_test.py',
+  'tools/standard_agent_ca.py',
   'tools/standard_agent_sites_test.py',
   'tools/standard_control_sdk.py',
   'tools/standard_control_sdk_test.py',

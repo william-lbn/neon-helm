@@ -66,12 +66,16 @@ def configure(control, config, request):
 
 
 def validate_site(site):
-    config, control = site.config, site.values['control']
+    config = site.config
+    # Read-only diagnostics may inspect the registry without control values.
+    control = site.values.get('control', {})
     settings = control.get('functions', {})
     if 'functions' not in config:
         if settings.get('enabled') or settings.get('objectEvents', {}).get('enabled'):
             raise ValueError('Functions requires a corresponding site request')
         return set()
+    if not control:
+        raise ValueError('Functions requires control values')
     policy = request_for(config, config['functions'])
     expected = bindings(control, config, policy)
     if any(json.dumps(settings.get(k), sort_keys=True) != json.dumps(v, sort_keys=True)

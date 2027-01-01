@@ -105,3 +105,13 @@ class FunctionSiteTest(unittest.TestCase):
         self.assertEqual(self.policy['dnsService']['name'], 'dns')
         with self.assertRaises(ValueError):
             validate_site(self.site)
+
+    def test_disabled_registry_diagnosis(self):
+        self.site.values = {}
+        self.assertEqual(validate_site(self.site), set())
+
+    def test_explicit_request_without_control(self):
+        self.site.values = {}
+        self.config['functions'] = self.policy
+        with self.assertRaisesRegex(ValueError, 'requires control values'):
+            validate_site(self.site)

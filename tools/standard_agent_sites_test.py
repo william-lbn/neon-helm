@@ -70,6 +70,39 @@ class TenantSitesSource(unittest.TestCase):
         self.assertIsNone(re.fullmatch(public['pattern'], signer(1)[:-1] + 'B'))
 
 
+    def test_cpu_policy_requires_all_fields_and_no_user_values(self):
+        schema = json.loads((CHART / 'values.schema.json').read_text())
+        props = schema['properties']['dsga']['properties']['agent']['properties']
+        inputs = dict(cpuActions=dict(enabled=False))
+        configure_cpu(inputs)
+        for group in ['cpuDemand', 'cpuSamplingBudget', 'cpuActions']:
+            rule = props[group]
+            self.assertFalse(rule['additionalProperties'])
+            self.assertEqual(set(rule['properties']), set(rule['required']))
+            self.assertEqual(set(rule['properties']), set(inputs[group]))
+            self.assertTrue(all('default' not in field for field in rule['properties'].values()))
+        self.assertEqual(props['cpuActions']['properties']['enabled'], {'type': 'boolean'})
+
+    def test_cpu_policy_only_propagates_declared_settings(self):
+        source = (CHART / 'templates/_dsga.tpl').read_text()
+        content = source.split('define "neon-autoscaler.dsga.agentConfig"', 1)[1].split('$config | toPrettyJson', 1)[0]
+        self.assertEqual(content.count('range $key := list "cpuDemand" "cpuSamplingBudget" "cpuActions"'), 1)
+        self.assertIn('if hasKey $a $key', content)
+        self.assertIn('set $dsga $key (index $a $key)', content)
+        self.assertNotIn('qualified_millicores', content)
+
+
+def configure_cpu(agent):
+    # Distinct values catch swapped fields and implicit site defaults.
+    agent.update(pollIntervalSeconds=3,
+                 cpuDemand=dict(sampleIntervalSeconds=6, maximumReadSeconds=4,
+                                maximumSampleGapSeconds=18, growWindowSeconds=10,
+                                shrinkWindowSeconds=32, cooldownSeconds=21,
+                                growThresholdPermille=790, shrinkThresholdPermille=175),
+                 cpuSamplingBudget=dict(businessReserveTokens=6, minStartIntervalSeconds=2,
+                                        maxConcurrent=2))
+
+
 class TenantSitesRender(unittest.TestCase):
     def render(self, cfg, fail=None, chart=CHART, upgrade=False):
         command = ['helm', 'template', 'agent-example', str(chart), '-n', 'control-example',
@@ -90,6 +123,76 @@ class TenantSitesRender(unittest.TestCase):
         cm = objects.pop(('ConfigMap', 'kube-system', 'autoscaler-agent-config'))
         ds = objects.pop(('DaemonSet', 'kube-system', 'autoscaler-agent'))
         return cm, ds, objects
+
+    def test_cpu_observation_and_owner_action_are_separate(self):
+        config = values()
+        agent = config['dsga']['agent']
+        agent['pollIntervalSeconds'] = 3
+        before, daemon, others = self.render(config)
+        initial = json.loads(before['data']['config.json'])
+        for name in ('cpuDemand', 'cpuSamplingBudget', 'cpuActions'):
+            self.assertNotIn(name, initial['dsga'])
+        configure_cpu(agent)
+        for enabled in (None, False, True):
+            if enabled is not None:
+                agent['cpuActions'] = dict(enabled=enabled)
+            cm, ds, resources = self.render(config)
+            self.assertEqual(others, resources)
+            expected = copy.deepcopy(initial)
+            for name in ('cpuDemand', 'cpuSamplingBudget', 'cpuActions'):
+                if name in agent:
+                    expected['dsga'][name] = agent[name]
+            raw = cm['data']['config.json']
+            self.assertEqual(expected, json.loads(raw))
+            self.assertEqual(
+                ds['spec']['template']['metadata']['annotations']['checksum/runtime-config'],
+                hashlib.sha256(raw.rstrip('\n').encode()).hexdigest())
+            self.assertEqual(ds['spec']['template']['spec'], daemon['spec']['template']['spec'])
+
+    def test_cpu_policy_requires_complete_owner_inputs(self):
+        config = values()
+        agent = config['dsga']['agent']
+        configure_cpu(agent)
+        agent['cpuActions'] = dict(enabled=True)
+        for key in ('cpuDemand', 'cpuSamplingBudget'):
+            changed = copy.deepcopy(config)
+            del changed['dsga']['agent'][key]
+            self.render(changed, 'CPU observation requires')
+        for section, patch, message in [
+            ('cpuDemand', dict(sampleIntervalSeconds=1), 'CPU interval'),
+            ('cpuDemand', dict(maximumSampleGapSeconds=14), 'CPU interval'),
+            ('cpuDemand', dict(shrinkWindowSeconds=8), 'CPU demand thresholds'),
+            ('cpuDemand', dict(cooldownSeconds=4), 'CPU demand thresholds'),
+            ('cpuDemand', dict(shrinkThresholdPermille=800), 'CPU demand thresholds'),
+            ('cpuSamplingBudget', dict(minStartIntervalSeconds=7), 'sampling concurrency'),
+            ('cpuSamplingBudget', dict(maxConcurrent=3), 'sampling concurrency'),
+            ('cpuDemand', dict(maximumReadSeconds=3), 'serial Owner check'),
+        ]:
+            changed = copy.deepcopy(config)
+            changed['dsga']['agent'][section].update(patch)
+            self.render(changed, message)
+        # Observation without dispatch can finish asynchronously.
+        agent['cpuDemand']['maximumReadSeconds'] = agent['pollIntervalSeconds']
+        agent['cpuSamplingBudget']['maxConcurrent'] = 1
+        agent['cpuActions']['enabled'] = False
+        self.render(config)
+
+    def test_cpu_policy_rejects_extra_grants(self):
+        for group, key, value in [
+            ('cpuDemand', 'growWindowSeconds', 0),
+            ('cpuDemand', 'maximumReadSeconds', 13),
+            ('cpuDemand', 'growThresholdPermille', 1001),
+            ('cpuSamplingBudget', 'businessReserveTokens', 0),
+            ('cpuActions', 'enabled', 'yes'),
+            ('cpuActions', 'maxCPU', 1200),
+            ('cpuDemand', 'instanceID', 'untrusted'),
+        ]:
+            config = values()
+            a = config['dsga']['agent']
+            configure_cpu(a)
+            a['cpuActions'] = dict(enabled=False)
+            a[group][key] = value
+            self.render(config, key)
 
     def test_dynamic_sites_and_no_new_permissions(self):
         cfg = values()

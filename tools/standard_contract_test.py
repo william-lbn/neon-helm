@@ -371,6 +371,63 @@ def load(name):
     return module
 
 
+class ProductVersion(unittest.TestCase):
+    def test_product_version_format(self):
+        from standard_contract import product_version
+
+        for value in ('v0.1', 'v0.1.0', 'v12.3.45'):
+            self.assertEqual(product_version(value), value)
+        for value in ('0.1', 'v0', 'v00.1', 'v0.01', 'v0.1.00', 'v0.1.0.1', 'v0.1-rc',
+                      'v0.1\n', 'v０.１', '', None, True, 1):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                product_version(value)
+
+    def test_product_successor_requires_explicit_version(self):
+        from standard_contract import product_receipt, set_product_version
+
+        lock = {'helmCommit': '1'*40, 'productVersion': 'v0.1'}
+        set_product_version(lock, None)
+        self.assertEqual(lock, {'helmCommit': '1'*40})
+        self.assertEqual(product_receipt(json.dumps(lock).encode()), {})
+        set_product_version(lock, 'v0.1.1')
+        raw = json.dumps(lock, indent=2).encode() + b'\n'
+        self.assertEqual(product_receipt(raw), {'productVersion': 'v0.1.1',
+                                                'sourceLockSHA256': hashlib.sha256(raw).hexdigest()})
+        with self.assertRaises(ValueError):
+            product_receipt(b'{"productVersion":"v0.1","productVersion":"v0.1.1"}')
+        with self.assertRaises(ValueError):
+            product_receipt(b'{"productVersion":null}')
+        with self.assertRaises(ValueError):
+            product_receipt(b'{"productVersion":"v0.1","controlRelease":{"productVersion":"v0.2"}}')
+
+    def test_product_install_and_resume(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = pathlib.Path(work).resolve()
+            tool = root / 'tools' / 'standard-site.py'
+            tool.parent.mkdir()
+            tool.write_bytes(b'')
+            site = root / 'site.json'
+            config = {'catalogTemplate': 'catalog.json', 'releases': {}}
+            site.write_text(json.dumps(config))
+            (root / 'catalog.json').write_bytes(b'{}')
+            raw = b'{"productVersion":"v0.1"}\n'
+            pin = hashlib.sha256(raw).hexdigest()
+            (root / 'standard-source-lock.json').write_bytes(raw)
+            sums = root / 'SHA256SUMS'
+            sums.write_text(pin + '  standard-source-lock.json\n')
+            receipt = {}
+            OperationContract(site, config, receipt, tool, fresh=True)
+            self.assertEqual(receipt['productVersion'], 'v0.1')
+            self.assertEqual(receipt['sourceLockSHA256'], pin)
+            OperationContract(site, config, receipt, tool)
+            for change in ({'productVersion': 'v0.2'}, {'sourceLockSHA256': 'a'*64}):
+                with self.subTest(change=change), self.assertRaises(RuntimeError):
+                    OperationContract(site, config, dict(receipt, **change), tool)
+            sums.write_text('0'*64 + '  standard-source-lock.json\n')
+            with self.assertRaisesRegex(RuntimeError, 'inventory'):
+                OperationContract(site, config, {}, tool, fresh=True)
+
+
 class InputContract(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

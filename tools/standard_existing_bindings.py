@@ -34,8 +34,19 @@ def _ordinary_sized(catalog):
 
 def _base_projection(template, held):
     """Rebuild the issuer's original rows, never strip arbitrary fields from a live row."""
-    require(_ordinary_sized(held) and len(held['releases']) == len(STANDARD)
-            and {identity(r) for r in held['releases']} == STANDARD, 'Retention needs the original four sized rows')
+    from standard_compute_promotion import _fixed_retained
+    _, extra = _fixed_retained(held)
+    require(_ordinary_sized(held), 'Retention needs an issued ordinary sizing policy')
+    if extra:
+        indices = [i for i, row in enumerate(held['releases']) if identity(row) in STANDARD]
+        core = dict(held, releases=[held['releases'][i] for i in indices])
+        restored = _base_projection(template, core)
+        base = deepcopy(held)
+        for i, row in zip(indices, restored['releases'], strict=True):
+            base['releases'][i] = row
+        # project_sizing subsequently pins this entire predecessor including
+        # all site-only flavors and reproduces the exact issued projection.
+        return base
     base = deepcopy(template)
     for i, (row, original) in enumerate(zip(template['releases'], held['releases'], strict=True)):
         require(identity(row) == identity(original), 'Original sizing rows reordered')
@@ -72,6 +83,8 @@ def validate_catalog(lock, original_raw, candidate_raw, uid_for, transition=None
     # Preserve the previous Guest material and storage checks on the verified
     # base. Non-Guest issuers additionally pin the precise previous encoding.
     raw = encode(base)
+    if len(base['releases']) > len(STANDARD):
+        return _validate_release_catalog(lock, raw, raw, uid_for, None, retained=_digest(raw))
     if 'guestRelease' not in lock:
         forms = {raw, canonical(base), json.dumps(base, separators=(',', ':'), allow_nan=False).encode()}
         matches = [v for v in forms if _digest(v) == release.get('siteCatalogSHA256')]

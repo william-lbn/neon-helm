@@ -1,4 +1,4 @@
-"""Prepare one private VM5 trial. No site mutation, order or publication."""
+"""Prepare a private ordinary-page trial from the original VM5 release."""
 from copy import deepcopy
 from hashlib import sha256
 import json
@@ -13,6 +13,8 @@ from standard_release_profile import encode, pinned, require, require_document
 
 REQUEST = 'neon-shared-ordinary-compute-pilot/v1'
 CONTRACT = 'neon-ordinary-compute-pilot/v1'
+COMMITTED_REQUEST = 'neon-shared-ordinary-compute-pilot/v2'
+COMMITTED_CONTRACT = 'neon-ordinary-compute-pilot/v2'
 SITE = ('clusterUID', 'namespaceUID', 'revision', 'namespace', 'release', 'image',
         'api', 'worker', 'publicCatalog', 'apiSecret', 'serviceAccount')
 OWNER = ('actor', 'ownerKeyID', 'organization', 'project', 'projectName', 'requestKey', 'expiresUnix')
@@ -52,10 +54,17 @@ def _budgets(row, sizes):
         before = buffers
 
 
-def ordinary_row(original, offer, selection):
+def trial_contract(version):
+    require(version in (REQUEST, COMMITTED_REQUEST), 'Unknown ordinary qualification contract')
+    return COMMITTED_CONTRACT if version == COMMITTED_REQUEST else CONTRACT
+
+
+def ordinary_row(original, offer, selection, *, contract=CONTRACT):
     """Return a copy with only the reviewed resource fields projected."""
     _keys(offer, 'postgresVersion region bounds default_bounds runner_floor runner_ceiling '
                  'non_buffer_reserve_bytes outside_upper_bytes targets')
+    require(contract in (CONTRACT, COMMITTED_CONTRACT), 'Unknown private CPU contract')
+    committed = contract == COMMITTED_CONTRACT
     row = deepcopy(original)
     c = row['creation']
     vm = c['vm']
@@ -69,8 +78,8 @@ def ordinary_row(original, offer, selection):
     _targets(row)
     lo, hi, low, high = _bounds(offer['bounds'])
     items = offer['targets']
-    require(lo < hi and low < high and type(items) is list and 2 <= len(items) <= 32,
-            'Private sizing needs a two-axis envelope and explicit tiers')
+    require((committed or lo < hi) and low < high and type(items) is list and 2 <= len(items) <= 32,
+            'Private sizing needs an eligible CPU envelope and explicit memory tiers')
     targets, policy = [], []
     for item in items:
         _keys(item, 'vm_memory_bytes normal_memory_max_bytes buffers')
@@ -96,7 +105,20 @@ def ordinary_row(original, offer, selection):
         a, b, m, n = _bounds(choice)
         require(lo <= a <= b <= hi and m in sizes and n in sizes, 'Selection outside private sizing')
     row['compute_sizing'] = {k: deepcopy(offer[k]) for k in ('default_bounds', 'runner_floor')}
-    require(any(row[k] != original.get(k) for k in ('bounds', 'compute_sizing')) or
+    if committed:
+        # Only a fresh, single-value measurement. The site cannot grant an
+        # automatic CPU range via a private request or upgrade a running VM.
+        # RuntimeMaximumMillicores is the common VM protocol limit.
+        require(top[0] == top[1] <= 64000 and floor[0] == floor[1] and
+                (lo < hi or top[0] == floor[0]) and
+                not ({'private_prewarm', 'runner_envelope', 'runtime_contract_version'} & vm.keys()) and
+                _bytes(vm['resource_limits']['system_memory_max_bytes']) < _bytes(offer['outside_upper_bytes']),
+                'VM6 requires guaranteed CPU and an ordinary Guest with outside headroom')
+        for choice in (offer['default_bounds'], selection):
+            left, right, _, _ = _bounds(choice)
+            require(left == right, 'A private VM6 trial cannot grant a CPU interval')
+        vm.update(protocol_version=6, runtime_contract_version=1)
+    require(committed or any(row[k] != original.get(k) for k in ('bounds', 'compute_sizing')) or
             c['budget'] != original['creation']['budget'] or
             any(vm[k] != original['creation']['vm'][k] for k in ('resource_limits', 'runner_pod_resources')) or
             targets != original['creation']['vm']['generic_guest']['supply']['targets'] or
@@ -176,7 +198,8 @@ def values(current, raw, request, now):
     """The caller must independently pin the request, release and publication receipt."""
     _keys(request, 'apiVersion site candidate selection nodes pilotImage pilotMaterialSHA256 sourceLockSHA256 '
                    'credentialSecret ' + ' '.join(OWNER))
-    require(request['apiVersion'] == REQUEST and current['createEnabled'] is True and
+    version = trial_contract(request['apiVersion'])
+    require(current['createEnabled'] is True and
             request['site'] == {k: current[k] for k in SITE} and
             pinned(request['sourceLockSHA256']) and pinned(request['pilotMaterialSHA256']) and
             sha256(raw).hexdigest() == current['publicCatalog']['sha256'], 'Approved public site differs')
@@ -198,11 +221,11 @@ def values(current, raw, request, now):
                and row['region'] == offer['region'] and row['creation']['namespace'] == current['namespace']]
     require(base['protocol_version'] == 3 and len(matches) == 1, 'Expected exactly one original standard row')
     slot, = matches
-    rows[slot] = row = ordinary_row(rows[slot], offer, request['selection'])
+    rows[slot] = row = ordinary_row(rows[slot], offer, request['selection'], contract=version)
     selected = _placement(row, request['nodes'], current['nodes'])
     candidate = encode(base)
     contract = {k: current[k] for k in ('release', 'namespace', 'api', 'worker', 'image', 'publicCatalog')}
-    contract.update({k: request[k] for k in OWNER}, apiVersion=CONTRACT, candidateSHA256=sha256(candidate).hexdigest(),
+    contract.update({k: request[k] for k in OWNER}, apiVersion=version, candidateSHA256=sha256(candidate).hexdigest(),
                     flavor='standard', postgresVersion=offer['postgresVersion'], region=row['region'],
                     bounds=request['selection'], nodes=selected)
     require(len(raw) <= 1 << 20 and len(encode(contract)) <= 32 << 10 and

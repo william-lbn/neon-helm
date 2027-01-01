@@ -3,6 +3,11 @@
 {{- if .Values.dsga.enabled -}}
 {{- $a := .Values.dsga.agent -}}
 {{- $dsga := dict "gatewayURL" $a.gatewayURL "managementCAFile" "/etc/neon-dsga/management/ca.crt" "projectedTokenFile" "/var/run/secrets/neon-dsga/token" "requestTimeoutSeconds" $a.requestTimeoutSeconds "computeTimeoutSeconds" $a.computeTimeoutSeconds "pollIntervalSeconds" $a.pollIntervalSeconds "prepareQualifications" $a.prepareQualifications "automaticMemory" $a.automaticMemory -}}
+{{- range $key := list "cpuDemand" "cpuSamplingBudget" "cpuActions" -}}
+{{- if hasKey $a $key -}}
+{{- $_ := set $dsga $key (index $a $key) -}}
+{{- end -}}
+{{- end -}}
 {{- include "neon-autoscaler.tenant.configure" (dict "agent" $a "config" $dsga) -}}
 {{- if $a.prewarmOwner.publicKey -}}
 {{- $_ := set $dsga "prewarmOwnerPublicKey" $a.prewarmOwner.publicKey -}}
@@ -94,7 +99,38 @@
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{/* CPU 观测和调额共用进程预算。站点只声明节奏，不声明用户的 CPU 档位。 */}}
+{{- define "neon-autoscaler.dsga.cpuGuard" -}}
+{{- $d := .Values.dsga -}}
+{{- $agent := $d.agent -}}
+{{- if or (hasKey $agent "cpuDemand") (hasKey $agent "cpuSamplingBudget") (hasKey $agent "cpuActions") -}}
+{{- if not (and $d.enabled $agent.runtimeSelectionNamespace $agent.resourceReadSocket.enabled $agent.cpuDemand $agent.cpuSamplingBudget) -}}
+{{- fail "CPU observation requires DSGA, platform runtime selection, a resource reader, demand and a shared budget" -}}
+{{- end -}}
+{{- $policy := $agent.cpuDemand -}}
+{{- $budget := $agent.cpuSamplingBudget -}}
+{{- $poll := int64 $agent.pollIntervalSeconds -}}
+{{- $interval := int64 $policy.sampleIntervalSeconds -}}
+{{- $read := int64 $policy.maximumReadSeconds -}}
+{{- $grow := int64 $policy.growWindowSeconds -}}
+{{- if or (gt $poll $interval) (lt (int64 $policy.maximumSampleGapSeconds) (add $interval (mul 2 $read) $poll)) -}}
+{{- fail "CPU interval cannot cover the polling cadence and both reads" -}}
+{{- end -}}
+{{- if or (lt $grow $interval) (le (int64 $policy.shrinkWindowSeconds) $grow) (lt (int64 $policy.cooldownSeconds) $interval) (ge (int64 $policy.shrinkThresholdPermille) (int64 $policy.growThresholdPermille)) -}}
+{{- fail "Inconsistent CPU demand thresholds or windows" -}}
+{{- end -}}
+{{- $start := int64 $budget.minStartIntervalSeconds -}}
+{{- if or (lt $start 1) (gt $start $interval) (gt (int64 $budget.maxConcurrent) (add 1 (div (sub $read 1) $start))) -}}
+{{- fail "CPU sampling concurrency or spacing exceeds the shared budget" -}}
+{{- end -}}
+{{- if and $agent.cpuActions $agent.cpuActions.enabled (le $read $poll) -}}
+{{- fail "CPU actions need time for the serial Owner check within the same read deadline" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "neon-autoscaler.dsga.guard" -}}
+{{- include "neon-autoscaler.dsga.cpuGuard" . -}}
 {{- include "neon-autoscaler.tenant.guard" . -}}
 {{- $d := .Values.dsga -}}
 {{- if ne (int $d.pgVersion) 17 -}}{{- fail "DSGA qualification is PG17 only" -}}{{- end -}}

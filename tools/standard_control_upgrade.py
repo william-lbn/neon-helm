@@ -143,12 +143,30 @@ def sizing_review(source_sha, approval_sha):
     return {'sourceLockSHA256': source_sha, 'approvalSHA256': approval_sha}
 
 
-def _retained_sizing(template, effective, original):
+def _retained_sizing(template, effective, original, *, qualification_catalog=None):
     """Localize the issuer's complete projection using only the original site wiring."""
     from standard_b3_release import bind_wiring
     from standard_compute_profiles import canonical_sha, identity
     from standard_compute_promotion import check_base, image, reference_paths, relocate
     from standard_release_profile import PLACEHOLDER
+
+    if qualification_catalog is not None:
+        from standard_compute_promotion import STANDARD, _fixed_retained
+        from standard_release_profile import pinned
+        require(pinned(qualification_catalog) and canonical_sha(original) == qualification_catalog,
+                'Current site differs from the catalog captured for CPU qualification')
+        _, extra = _fixed_retained(original)
+        if extra:
+            # The v2 approval pins the complete pre-trial catalog. Replace only
+            # existing ordinary rows in place and retain every other qualified ID.
+            indices = [i for i, row in enumerate(original['releases']) if identity(row) in STANDARD]
+            core = dict(original, releases=[original['releases'][i] for i in indices])
+            projected = _retained_sizing(template, effective, core)
+            result = copy.deepcopy(original)
+            for i, row in zip(indices, projected['releases'], strict=True):
+                result['releases'][i] = row
+            require(_fixed_retained(result)[1] == extra, 'A retained flavor changed')
+            return result
 
     # This proves the existing rows against the *unsized* release, including
     # their order, image digests and all non-site fields. No partial upgrades.
@@ -175,7 +193,7 @@ def _retained_sizing(template, effective, original):
 
 def project_sizing(package, original, review):
     from standard_contract import safe_path
-    from standard_compute_sizing import TEMPLATE, activated
+    from standard_compute_sizing import APPROVAL, COMMITTED, TEMPLATE, activated
     from standard_release_profile import document, encode, pinned
 
     require(type(review) is dict and review == sizing_review(review.get('sourceLockSHA256'),
@@ -198,7 +216,9 @@ def project_sizing(package, original, review):
     # Use the same versioned matrix verifier as a fresh installation. A new
     # protocol cannot gain support here before it is qualified by the issuer.
     effective = activated(package, lock, template, pin)
-    return _retained_sizing(template, effective, original)
+    approval, _ = document(package / APPROVAL, review['approvalSHA256'])
+    pin = approval['qualificationCatalogSHA256'] if approval['apiVersion'] == COMMITTED else None
+    return _retained_sizing(template, effective, original, qualification_catalog=pin)
 
 
 def _check_sizing_budget(projected, candidate_raw, policy):
@@ -219,27 +239,31 @@ def _check_sizing(lock, original_raw, candidate_raw, transition, package, review
     original = json.loads(original_raw, object_pairs_hook=require_document)
     require(transition['bytesSHA256'] == sha256(original_raw).hexdigest()
             and transition['canonicalSHA256'] == sha256(canonical(original)).hexdigest()
-            and transition['count'] == len(original['releases']) == 4,
-            'Sizing requires the four original Foundation rows')
+            and transition['count'] == len(original['releases']) >= 4,
+            'Sizing requires the complete original Foundation catalog')
     require(type(review) is dict and sha256(encode(lock)).hexdigest() == review.get('sourceLockSHA256')
             and images == site_images(lock, site['registry'], site['toolsImage']),
             'Sizing must use the reviewed, installed control images')
     projected = project_sizing(package, original, review)
     _check_sizing_budget(projected, candidate_raw, site['hostPolicy'])
+    # project_sizing only accepts retained extra profiles with the exact
+    # complete catalog digest signed into the v2 qualification.
+    if len(original['releases']) > 4:
+        return transition['bytesSHA256']
 
 
 def validate_catalog(lock, original_raw, candidate_raw, uid_for, transition=None, *,
                      sizing=None, package=None, site=None, images=None):
     if sizing is not None:
-        _check_sizing(lock, original_raw, candidate_raw, transition, package, sizing, site, images)
+        retained = _check_sizing(lock, original_raw, candidate_raw, transition, package, sizing, site, images)
         # The projected rows preserve every site and image binding. Recheck
-        # the original four-row admission, including live storage UIDs, without
+        # the original site admission, including live storage UIDs, without
         # granting any Guest or Foundation material transition in this step.
-        return _validate_release_catalog(lock, original_raw, original_raw, uid_for, None)
+        return _validate_release_catalog(lock, original_raw, original_raw, uid_for, None, retained=retained)
     return _validate_release_catalog(lock, original_raw, candidate_raw, uid_for, transition)
 
 
-def _validate_release_catalog(lock, original_raw, candidate_raw, uid_for, transition):
+def _validate_release_catalog(lock, original_raw, candidate_raw, uid_for, transition, *, retained=None):
     key, release = release_scope(lock)
     selected = json.loads(candidate_raw)
     require(selected.get('protocol_version') == 3, 'Expected runtime Catalog v3')
@@ -258,6 +282,11 @@ def _validate_release_catalog(lock, original_raw, candidate_raw, uid_for, transi
     if guest_successor:
         from standard_guest_successor import validate
         validate(lock,json.loads(original_raw),selected,transition,original_raw)
+    elif has_extra and retained is not None and 'qualifiedComputeProfiles' not in lock:
+        # In-place site additions are not portable pool grants. Only the
+        # pre-existing, independently pinned bytes may enter the wiring checks.
+        require(transition is None and original_raw == candidate_raw
+                and sha256(original_raw).hexdigest() == retained, 'Retained site catalog changed')
     elif has_extra:
         from standard_compute_profiles import pool_binding,validate_additions
         require('qualifiedComputeProfiles' in lock,
@@ -411,10 +440,10 @@ def control_changes(previous, candidate, namespace, release, old_chart, new_char
 
 def _check_pool_catalog(catalog, bindings, namespace):
     """Each retained flavor must name the full activated pool, exactly once."""
-    from standard_compute_promotion import STANDARD, identity
+    from standard_compute_promotion import _fixed_retained
+    _fixed_retained(catalog)
     rows = catalog['releases']
-    require(bindings and len(rows) == len(STANDARD) and {identity(r) for r in rows} == STANDARD,
-            'Expected the four retained releases and a bound scheduler pool')
+    require(bindings, 'Expected a bound scheduler pool')
     leases = sorted(b['lease_name'] for b in bindings.values())
     for row in rows:
         creation = row['creation']

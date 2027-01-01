@@ -301,6 +301,13 @@ class RetainedSizingPool(unittest.TestCase):
             vm['generic_guest']['supply']['host_leases'] = [
                 dict(namespace=ns, name=b['lease_name']) for b in bindings.values()]
         _check_pool_catalog(catalog, bindings, ns)
+        extra = deepcopy(catalog['releases'][0])
+        extra['creation']['flavor_id'] = 'retained-ordinary'
+        extra['default_flavor'] = False
+        catalog['releases'].append(extra)
+        _check_pool_catalog(catalog, bindings, ns)
+        with self.assertRaises(ValueError):
+            _check_pool_catalog(dict(catalog, releases=catalog['releases']+[deepcopy(extra)]), bindings, ns)
         for i, row in enumerate(catalog['releases']):
             for key in ('nodes', 'duplicate', 'leases', 'namespace', 'wrong'):
                 altered = deepcopy(catalog)
@@ -387,3 +394,149 @@ class RetainedSizingPool(unittest.TestCase):
                 model['holds'].append({})
             with self.subTest(key), self.assertRaises(ValueError):
                 _pool_progress(current, prior)
+
+
+def committed_matrix():
+    """Pure projection inputs derived from the release, never original site receipts."""
+    from standard_compute_ordinary_test import committed_offer
+    from standard_compute_sizing import COMMITTED, canonical_sha
+
+    base, approval, source = sample()
+    approval.update(apiVersion=COMMITTED, profiles=[], qualificationCatalogSHA256=canonical_sha(base),
+                    pilotImage='registry.invalid/example/pilot@sha256:'+'d'*64)
+    for row in base['releases']:
+        if row['creation']['flavor_id'] != 'standard':
+            continue
+        offer = committed_offer(row)
+        pg = offer['postgresVersion']
+        cpu = [offer['bounds'][key] for key in ('min_cpu_milli', 'max_cpu_milli')]
+        sizes = _targets(row)
+        grid = dict(step_millicores=QUANTUM, valid_for_seconds=60, qualified_millicores=cpu)
+        cases = []
+        for i, left in enumerate(cpu):
+            for right in cpu[i:]:
+                for j, start in enumerate(sizes):
+                    for end in sizes[j:]:
+                        bounds = dict(min_cpu_milli=left, max_cpu_milli=right, min_memory_mib=start, max_memory_mib=end)
+                        pod = dict(offer['runner_ceiling'], cpu_request_milli=right, cpu_limit_milli=right)
+                        key = f'{pg}/{right}/{end}'.encode()
+                        cases.append(dict(bounds=bounds, runner=pod, evidenceSHA256=sha256(key).hexdigest()))
+        approval['profiles'].append(dict(postgresVersion=pg, candidate=offer, automatic_cpu=grid, cases=cases))
+    return base, approval, source
+
+
+class CommittedSizing(unittest.TestCase):
+    def test_matrix_projects_each_measured_ceiling(self):
+        base, approval, source = committed_matrix()
+        before = deepcopy((base, approval))
+        projected, groups = project(base, approval, **source)
+        self.assertEqual(before, (base, approval))
+        self.assertEqual(sum(map(len, groups.values())), sum(len(p['cases']) for p in approval['profiles']))
+        for row, old in zip(projected['releases'], base['releases'], strict=True):
+            if old['creation']['flavor_id'] != 'standard':
+                self.assertEqual(row, old)
+                continue
+            profile, = [p for p in approval['profiles'] if p['postgresVersion'] == old['creation']['postgres_version']]
+            self.assertEqual(row['creation']['vm']['protocol_version'], 6)
+            self.assertEqual(row['compute_sizing']['automatic_cpu'], profile['automatic_cpu'])
+            row['compute_sizing']['automatic_cpu']['qualified_millicores'].clear()
+            self.assertTrue(profile['automatic_cpu']['qualified_millicores'])
+        for claims in groups.values():
+            fixed = [c for c in claims if c['bounds']['min_cpu_milli'] == c['bounds']['max_cpu_milli']
+                     and c['bounds']['min_memory_mib'] == c['bounds']['max_memory_mib']]
+            self.assertEqual(len(fixed), 1)
+            self.assertTrue(all(c['runner'] == fixed[0]['runner'] for c in claims))
+
+    def test_matrix_rejects_missing_and_reused_measurements(self):
+        base, approval, source = committed_matrix()
+        for change in ('missing', 'duplicate', 'shared', 'other_pg', 'ambiguous', 'budget', 'legacy'):
+            current = deepcopy(approval)
+            cases = current['profiles'][0]['cases']
+            if change == 'missing':
+                cases.pop(1)
+            elif change == 'duplicate':
+                cases[1] = cases[0]
+            elif change == 'shared':
+                cases[-1]['evidenceSHA256'] = cases[0]['evidenceSHA256']
+            elif change == 'other_pg':
+                current['profiles'][1]['cases'][0]['evidenceSHA256'] = cases[0]['evidenceSHA256']
+            elif change == 'ambiguous':
+                cases[-1]['evidenceSHA256'] = 'e'*64
+            elif change == 'budget':
+                cases[-1]['runner']['cpu_limit_milli'] += 1
+            else:
+                current['apiVersion'] = 'neon-standard-compute-sizing/v1'
+            with self.subTest(change), self.assertRaises(ValueError):
+                project(base, current, **source)
+
+    def test_matrix_rejects_bad_steps_or_policy_injection(self):
+        base, approval, source = committed_matrix()
+        targets = approval['profiles'][0]['automatic_cpu']['qualified_millicores']
+        for k, v in (('step_millicores', 0), ('step_millicores', 2*QUANTUM),
+                     ('valid_for_seconds', True), ('valid_for_seconds', 1 << 63),
+                     ('qualified_millicores', targets[:1]), ('qualified_millicores', targets[::-1]),
+                     ('qualified_millicores', targets+targets[-1:]), ('node', 'unapproved')):
+            current = deepcopy(approval)
+            current['profiles'][0]['automatic_cpu'][k] = v
+            with self.subTest(k=k, v=v), self.assertRaises(ValueError):
+                project(base, current, **source)
+
+    def test_matrix_rejects_stale_pilot(self):
+        from standard_compute_sizing import _pinned_pilot
+        _, approval, source = committed_matrix()
+        pilot = dict(image=approval['pilotImage'], source=source['commit'], sourceTree=source['tree'])
+        lock = dict(qualifiedComputePilot=pilot, controlRelease=dict(qualifiedComputePilot=deepcopy(pilot)))
+        _pinned_pilot(approval, lock)
+        for change in (dict(source='c'*40), dict(sourceTree='d'*40), dict(image=source['image'])):
+            changed = dict(pilot, **change)
+            for other in (pilot, changed):
+                with self.subTest(change), self.assertRaises(ValueError):
+                    _pinned_pilot(approval, dict(qualifiedComputePilot=changed,
+                                                  controlRelease=dict(qualifiedComputePilot=other)))
+
+    def test_matrix_checks_plan_against_issued_limits(self):
+        from standard_compute_sizing import _fixed_row
+        base, approval, source = committed_matrix()
+        result, _ = project(base, approval, **source)
+        row = result['releases'][0]
+        case = approval['profiles'][0]['cases'][-1]
+        vm = deepcopy(row['creation']['vm'])
+        supply = vm['generic_guest']['supply']
+        supply['targets'] = supply['targets'][-1:]
+        policy = supply['automatic']['targets'] = supply['automatic']['targets'][-1:]
+        vm['resource_limits']['memory_max_bytes'] = supply['targets'][0]['normal_memory_max_bytes']
+        plan = dict(vm=vm, budget=dict(row['creation']['budget'], bootstrap_buffer_bytes=policy[0]['buffers']*8192))
+        _fixed_row(row, case['bounds'], case['runner'], plan)
+        for name in ('runner_image', 'kernel_image', 'budget', 'target'):
+            changed = deepcopy(plan)
+            if name == 'budget':
+                changed['budget']['bootstrap_buffer_bytes'] += 8192
+            elif name == 'target':
+                changed['vm']['generic_guest']['supply']['targets'].clear()
+            else:
+                changed['vm'][name] = 'unapproved'
+            with self.subTest(name), self.assertRaises(ValueError):
+                _fixed_row(row, case['bounds'], case['runner'], changed)
+
+    def test_matrix_retains_pinned_site_additions_only(self):
+        from standard_compute_sizing import canonical_sha
+        from standard_control_upgrade import _retained_sizing
+        base, approval, source = committed_matrix()
+        projected, _ = project(base, approval, **source)
+        site = deepcopy(base)
+        held = deepcopy(site['releases'][0])
+        held['creation']['flavor_id'] = 'retained-ordinary'
+        held['default_flavor'] = False
+        site['releases'].insert(1, held)
+        pin = canonical_sha(site)
+        out = _retained_sizing(base, projected, site, qualification_catalog=pin)
+        self.assertEqual(out['releases'][1], held)
+        from standard_existing_bindings import _base_projection
+        self.assertEqual(_base_projection(base, out), site)
+        self.assertEqual(canonical_sha(_base_projection(base, out)), pin)
+        self.assertNotIn('compute_sizing', site['releases'][0])
+        with self.assertRaises(ValueError):
+            _retained_sizing(base, projected, site)
+        held['region'] = 'changed'
+        with self.assertRaises(ValueError):
+            _retained_sizing(base, projected, site, qualification_catalog=pin)

@@ -21,6 +21,55 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def product_version(value):
+    """The product label is distinct from each component's Helm chart version."""
+    if not isinstance(value, str) or not re.fullmatch(r'v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){1,2}', value):
+        raise ValueError('Expected a product version such as v0.1 or v0.1.1')
+    return value
+
+
+def set_product_version(lock, requested):
+    """Only an explicit choice can label the current build, including a successor."""
+    if requested is None:
+        lock.pop('productVersion', None)
+    else:
+        lock['productVersion'] = product_version(requested)
+
+
+def product_receipt(raw):
+    """Use the exact source lock bytes covered by the verified archive."""
+    from standard_release_profile import require_document
+
+    lock = json.loads(raw, object_pairs_hook=require_document)
+    if not isinstance(lock, dict):
+        raise ValueError('Expected a standard source lock object')
+    descriptor = lock.get('controlRelease')
+    if isinstance(descriptor, dict) and 'productVersion' in descriptor and (
+            product_version(descriptor['productVersion']) != lock.get('productVersion')):
+        raise ValueError('Control release and source lock declare different product versions')
+    if 'productVersion' not in lock:
+        return {}
+    return {'productVersion': product_version(lock['productVersion']), 'sourceLockSHA256': sha(raw)}
+
+
+def installed_product(files, tools):
+    """Bind the label to the same input snapshot and inventory as the installation."""
+    pin = files.get('release/standard-source-lock.json')
+    if pin is None:
+        return {}
+    root = pathlib.Path(tools or __file__).resolve().parents[1]
+    raw = safe_path(root / 'standard-source-lock.json').read_bytes()
+    if sha(raw) != pin:
+        raise RuntimeError('Source lock changed while reading the product version')
+    fields = product_receipt(raw)
+    if fields:
+        sums = safe_path(root / 'SHA256SUMS').read_bytes()
+        entries = [line for line in sums.splitlines() if line.endswith(b'  standard-source-lock.json')]
+        if sha(sums) != files.get('release/SHA256SUMS') or entries != [(pin + '  standard-source-lock.json').encode()]:
+            raise RuntimeError('Product version does not match the release inventory')
+    return fields
+
+
 def sql_certificate_san(host):
     """校验对客户端公布的 SQL 主机，并生成同一主机的证书 SAN。"""
     if not isinstance(host, str) or not host or len(host) > 253 or host.lower() == 'localhost':
@@ -375,6 +424,12 @@ class OperationContract:
             raise RuntimeError('历史收据没有完整输入锁，仅可只读检查；不能直接接续变更')
         if previous is not None and previous != current:
             raise RuntimeError('原发行输入已变化，禁止在原操作中混用新 Chart、values 或工具')
+        product = installed_product(current['files'], tools)
+        if (not fresh and product) or 'productVersion' in report:
+            recorded = {k: report[k] for k in ('productVersion', 'sourceLockSHA256') if k in report}
+            if recorded != product:
+                raise RuntimeError('Product receipt differs from the original release')
+        report.update(product)
         report['inputSet'] = current
 
     def check(self, cluster_uid):

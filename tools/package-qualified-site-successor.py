@@ -11,6 +11,7 @@ import tarfile
 
 from standard_contract import control_chart_sources, verify_packaged_control_charts, standard_archive_members, verify_standard_archive
 
+from standard_contract import product_version, set_product_version, product_receipt
 from standard_release_profile import document, encode, published_reference, require
 
 
@@ -1783,7 +1784,10 @@ def pack(args):
     if args.compute_sizing_sha256 is not None:
         from standard_compute_sizing import prepare
         descriptor['computeSizing'] = prepare(helm, root, base, evidence, args.foundations,
-                                               args.compute_sizing_sha256, release, commit, harbor['tree'], api)
+                                               args.compute_sizing_sha256, release, commit, harbor['tree'], api,
+                                               control=control)
+    requested_version = getattr(args, 'product_version', None)
+    set_product_version(descriptor, requested_version)
     prepared_recipe = encode(descriptor)
     if args.prepare:
         for name, content in profiles.items():
@@ -1814,6 +1818,7 @@ def pack(args):
     release['evidenceSHA256'].update({(prefix / name).as_posix(): value for name, value in evidence.sums.items()})
     lock.update(helmCommit=head, controlPlaneCommit=commit, controlRelease=descriptor, qualifiedComputePilot=pilot)
     verify_packaged_control_charts(root, base.git, helm, control, maintained_chart, chart)
+    set_product_version(lock, requested_version)
     source_lock = encode(lock)
     lock_path.write_bytes(source_lock)
     verify_migration_seal(root, prepared_recipe, descriptor)
@@ -1887,6 +1892,7 @@ def pack(args):
     if compact_approval is not None:
         result['qualifiedComputeProfiles'] = {k:compact_binding[k] for k in
             ('apiVersion','manifestSHA256','poolSHA256','count','parentLockSHA256')}
+    result.update(product_receipt(source_lock))
     (args.out / 'result.json').write_bytes(encode(result))
     print(encode(result).decode(), end='')
 
@@ -1906,6 +1912,7 @@ if __name__ == '__main__':
     cli.add_argument('--autoscaling', type=Path)
     cli.add_argument('--agent-native-sha256', help='Digest of independently verified r10 native evidence')
     cli.add_argument('--agent-build-sha256', help='Digest of independently verified Agent build evidence')
+    cli.add_argument('--product-version', type=product_version, help='Product release label for prepare and pack')
     cli.add_argument('--base-sha256', required=True)
     cli.add_argument('--scheduler-carrier', type=Path,
                      help='Pinned direct successor used only for Scheduler provenance. The active package stays --base.')

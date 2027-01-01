@@ -50,6 +50,11 @@ dsga:
     requestTimeoutSeconds: 10
     computeTimeoutSeconds: 100
     pollIntervalSeconds: 5
+    # CPU observation is opt-in. Set cpuDemand and cpuSamplingBudget together.
+    # Use a compatible Agent, dynamic runtime selection and the independent reader.
+    # Leave cpuActions unset for observation only. Enabling it also requires a read
+    # deadline longer than this poll interval. The Owner checks the user's signed
+    # range and qualification for each VM. Site values cannot set CPU sizes.
     # 专用平台配置命名空间；Agent 仅 get，租户/Agent 不拥有写入权限。
     runtimeSelectionNamespace: ''
     # 平台命名空间通常由站点入口预先创建；仅独占管理时设为true。

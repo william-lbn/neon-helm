@@ -7,6 +7,7 @@ import unittest
 
 from standard_cache_capacity import GRANULE
 from standard_compute_ordinary import ordinary_row, _placement, _chart_inputs, verify_carrier, verify_pilot_source
+from standard_compute_ordinary import REQUEST, CONTRACT, COMMITTED_REQUEST, COMMITTED_CONTRACT, trial_contract
 from standard_compute_sizing import QUANTUM
 
 
@@ -73,6 +74,70 @@ class PilotSource(unittest.TestCase):
                 inputs = dict(control=control, control_tree=tree, commit=control, tree=tree, parent=parent)
                 inputs[key] = value
                 verify_pilot_source(**inputs)
+
+
+def committed_offer(row):
+    offer = offer_from(row)
+    top = offer['runner_ceiling']
+    top['cpu_limit_milli'] = top['cpu_request_milli']
+    default = offer['default_bounds']
+    default['max_cpu_milli'] = default['min_cpu_milli']
+    return offer
+
+
+class OrdinaryCommittedTrial(unittest.TestCase):
+    def test_ordinary_trial_contract_is_explicit(self):
+        self.assertEqual(trial_contract(REQUEST), CONTRACT)
+        self.assertEqual(trial_contract(COMMITTED_REQUEST), COMMITTED_CONTRACT)
+        for version in (None, '', CONTRACT, COMMITTED_CONTRACT, REQUEST + ' '):
+            with self.assertRaises(ValueError):
+                trial_contract(version)
+
+    def test_ordinary_trial_keeps_authority_and_reservation_separate(self):
+        sources = [r for r in catalog() if r['creation']['flavor_id'] == 'standard']
+        self.assertEqual({r['creation']['postgres_version'] for r in sources}, {17, 18})
+        for source in sources:
+            offer = committed_offer(source)
+            before = deepcopy((source, offer))
+            for cpu in ('min_cpu_milli', 'max_cpu_milli'):
+                n = offer['bounds'][cpu]
+                selection = dict(offer['bounds'], min_cpu_milli=n, max_cpu_milli=n)
+                actual = ordinary_row(source, offer, selection, contract=COMMITTED_CONTRACT)
+                original = ordinary_row(source, offer, selection)
+                original['creation']['vm'].update(protocol_version=6, runtime_contract_version=1)
+                self.assertEqual(actual, original)
+                self.assertNotIn('automatic_cpu', actual['compute_sizing'])
+                self.assertEqual((source, offer), before)
+            # A single measured CPU is valid without inventing a second one.
+            offer['bounds']['min_cpu_milli'] = n
+            offer['runner_floor'].update(cpu_request_milli=n, cpu_limit_milli=n)
+            offer['default_bounds'].update(min_cpu_milli=n, max_cpu_milli=n)
+            self.assertEqual(ordinary_row(source, offer, selection, contract=COMMITTED_CONTRACT)['bounds'],
+                             selection)
+            with self.assertRaises(ValueError):
+                ordinary_row(source, offer, selection)
+
+    def test_ordinary_trial_denies_implicit_cpu_grants(self):
+        source = next(r for r in catalog() if r['creation']['flavor_id'] == 'standard')
+        offer = committed_offer(source)
+        choice = offer['default_bounds']
+        for section in ('runner_floor', 'runner_ceiling'):
+            burst = deepcopy(offer)
+            burst[section]['cpu_limit_milli'] += QUANTUM
+            with self.assertRaises(ValueError):
+                ordinary_row(source, burst, choice, contract=COMMITTED_CONTRACT)
+        for request, selected in [(offer, offer['bounds']), (dict(offer, default_bounds=offer['bounds']), choice)]:
+            with self.assertRaisesRegex(ValueError, 'CPU interval'):
+                ordinary_row(source, request, selected, contract=COMMITTED_CONTRACT)
+        with self.assertRaises(ValueError):
+            ordinary_row(source, dict(offer, automatic_cpu={}), choice, contract=COMMITTED_CONTRACT)
+        with self.assertRaises(ValueError):
+            ordinary_row(source, offer, choice, contract='unknown')
+        for key in ('runner_envelope', 'private_prewarm'):
+            modified = deepcopy(source)
+            modified['creation']['vm'][key] = {}
+            with self.assertRaisesRegex(ValueError, 'guaranteed CPU'):
+                ordinary_row(modified, offer, choice, contract=COMMITTED_CONTRACT)
 
 
 class OrdinaryTrial(unittest.TestCase):

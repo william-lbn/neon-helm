@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """从已提交源码和明确的Linux工具组装可核对的标准站点包，不收集运行凭据。"""
 import argparse,gzip,hashlib,io,json,pathlib,shutil,subprocess,tarfile
-p=argparse.ArgumentParser();p.add_argument('--control-plane-source',required=True);p.add_argument('--runtime-bin',required=True);p.add_argument('--host-proof',required=True);p.add_argument('--out',required=True);release=p.add_mutually_exclusive_group();release.add_argument('--c1-release',type=pathlib.Path);release.add_argument('--dual-release',type=pathlib.Path)
+from standard_contract import product_version, set_product_version, product_receipt
+
+p=argparse.ArgumentParser()
+p.add_argument('--product-version', type=product_version, help='Product release label, for example v0.1')
+p.add_argument('--control-plane-source',required=True);p.add_argument('--runtime-bin',required=True);p.add_argument('--host-proof',required=True);p.add_argument('--out',required=True);release=p.add_mutually_exclusive_group();release.add_argument('--c1-release',type=pathlib.Path);release.add_argument('--dual-release',type=pathlib.Path)
 p.add_argument('--qualified-compute',type=pathlib.Path,help='Pinned original fixed-shape qualification manifest')
 a=p.parse_args();repo=pathlib.Path(__file__).resolve().parents[1];cp=pathlib.Path(a.control_plane_source).resolve();bins=pathlib.Path(a.runtime_bin).resolve();out=pathlib.Path(a.out).resolve()
 if a.qualified_compute is not None and a.dual_release is None:
@@ -58,6 +62,7 @@ def committed_control_chart(source, commit):
 verify_packaged_control_charts(bundle, git, repo, cp,
     committed_control_chart(repo, lock['helmCommit']), committed_control_chart(cp, lock['controlPlaneCommit']))
 verify_sources()
+set_product_version(lock, a.product_version)
 source_lock = (json.dumps(lock, indent=2) + '\n').encode()
 (bundle/'standard-source-lock.json').write_bytes(source_lock)
 files = sorted(p for p in bundle.rglob('*') if p.is_file())
@@ -79,4 +84,6 @@ with archive.open('rb') as final:
  if hashlib.file_digest(final, 'sha256').hexdigest() != archive_digest:
   raise RuntimeError('Verified standard archive changed before receipt')
  archive_size = final.seek(0, 2)
-result={'status':'bundled','archive':str(archive),'sha256':archive_digest,'bytes':archive_size,'source':lock};(out/'receipt.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps(result))
+result={'status':'bundled','archive':str(archive),'sha256':archive_digest,'bytes':archive_size,'source':lock}
+result.update(product_receipt(source_lock))
+(out/'receipt.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps(result))

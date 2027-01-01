@@ -205,6 +205,100 @@
               "minimum": 1,
               "maximum": 60
             },
+            "cpuDemand": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "sampleIntervalSeconds",
+                "maximumSampleGapSeconds",
+                "maximumReadSeconds",
+                "growWindowSeconds",
+                "shrinkWindowSeconds",
+                "cooldownSeconds",
+                "growThresholdPermille",
+                "shrinkThresholdPermille"
+              ],
+              "properties": {
+                "sampleIntervalSeconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 60
+                },
+                "maximumSampleGapSeconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 300
+                },
+                "maximumReadSeconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 12
+                },
+                "growWindowSeconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 3600
+                },
+                "shrinkWindowSeconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 86400
+                },
+                "cooldownSeconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 86400
+                },
+                "growThresholdPermille": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1000
+                },
+                "shrinkThresholdPermille": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 999
+                }
+              }
+            },
+            "cpuSamplingBudget": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "businessReserveTokens",
+                "maxConcurrent",
+                "minStartIntervalSeconds"
+              ],
+              "properties": {
+                "businessReserveTokens": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2147483647
+                },
+                "maxConcurrent": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 12
+                },
+                "minStartIntervalSeconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 60
+                }
+              }
+            },
+            "cpuActions": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "enabled"
+              ],
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                }
+              }
+            },
             "prepareQualifications": {
               "type": "object",
               "maxProperties": 128,

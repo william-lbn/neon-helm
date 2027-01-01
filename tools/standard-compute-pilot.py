@@ -357,10 +357,16 @@ def main():
     if compact or args.action in ('prepare','verify','prepare-ordinary','verify-ordinary'):
         require(args.request is not None and args.material is not None and args.package is not None,
                 'Private request, release and pilot material required')
-        if not ordinary:
-            fixed_vm_schema(kube('get','customresourcedefinition','virtualmachines.vm.neon.tech'))
         request,_=document(args.request,args.request_sha256)
         auto = 'placementSHA256' in request
+        committed = False
+        if ordinary:
+            from standard_compute_ordinary import COMMITTED_CONTRACT, trial_contract
+            committed = trial_contract(request['apiVersion']) == COMMITTED_CONTRACT
+            require(not committed or (auto and 'nodes' not in request),
+                    'VM6 qualification needs the live placement pool')
+        if not ordinary or committed:
+            fixed_vm_schema(kube('get','customresourcedefinition','virtualmachines.vm.neon.tech'))
         require((compact and auto and 'nodes' not in request) or
                 (not compact and 'compactReleaseSHA256' not in request),
                 'Compact requires the approved dynamic pool, never explicit nodes')

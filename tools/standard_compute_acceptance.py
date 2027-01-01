@@ -39,13 +39,18 @@ def business_checksum():
 FIXED_CONTRACT = "neon-compute-pilot/v1"
 
 
-def receipt_identity(contract, accepted, *, fixed=False):
+def receipt_identity(contract, accepted, *, fixed=False, ordinary=False):
     keys(accepted, "status project operation candidateSHA256 frozenPlanSHA256")
     scope = "POST:/organizations/" + contract["organization"] + "/projects"
     suffix = digest("\0".join((contract["actor"], scope, contract["requestKey"])).encode())[:16]
     project = "prj_" + suffix
-    require(contract["apiVersion"] == (FIXED_CONTRACT if fixed else CONTRACT)
-            and (not fixed or "compact" not in contract) and accepted["status"] == "accepted"
+    version = FIXED_CONTRACT if fixed else CONTRACT
+    if ordinary:
+        from standard_compute_ordinary import COMMITTED_CONTRACT
+        require(not fixed and contract["flavor"] == "standard", "Expected ordinary CPU trial")
+        version = COMMITTED_CONTRACT
+    require(contract["apiVersion"] == version
+            and (not (fixed or ordinary) or "compact" not in contract) and accepted["status"] == "accepted"
             and re.fullmatch(r"pilot-[a-f0-9]{32}", contract["requestKey"])
             and accepted["project"] == contract["project"] == project
             and re.fullmatch(r"op_[a-f0-9]{24}", accepted["operation"])
@@ -178,9 +183,9 @@ def _record_bytes(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
-def verify_receipts(contract, accepted, payload, operation, sql, vm, pod, *, fixed=False):
+def verify_receipts(contract, accepted, payload, operation, sql, vm, pod, *, fixed=False, ordinary=False):
     """Join the API observation, SQL and independently captured first birth."""
-    order = receipt_identity(contract, accepted, fixed=fixed)
+    order = receipt_identity(contract, accepted, fixed=fixed, ordinary=ordinary)
     expected = dict(order, operationStatus="succeeded", vmName=vm["metadata"]["name"],
                     vmUID=vm["metadata"]["uid"], podName=pod["metadata"]["name"],
                     cpuMilli=positive(contract["bounds"]["min_cpu_milli"]),

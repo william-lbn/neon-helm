@@ -109,6 +109,7 @@ def bind_material(target,values,lock):
                   originalRoot=core['minio']['existingSecret'],walBucket=core['minio']['bucket'],productBucket=core['minio']['productStorage']['bucket'])
     if unbound:
         result['unboundProduct']=True
+        result['listenerPreference']=store['s3'].get('apiListenerEnabled')
         del result['productBridge']
     else:
         result['apiImage']=site_ref(lock['objectStorageRelease']['newImagePins']['api'])

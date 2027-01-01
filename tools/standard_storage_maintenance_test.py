@@ -82,6 +82,28 @@ class PrivateTransport(unittest.TestCase):
         spec['containers'][0]['env']=[dict(name='NEON_OBJECT_STORAGE_CONFIG_FILE')]
         with self.assertRaises(ValueError):tx.check_unbound_consumers(workload,'control',self.account)
 
+    def test_listener_preference_is_not_a_binding(self):
+        flag='NEON_S3_LISTENER_ENABLED'
+        for enabled in (False,True):
+            env=[dict(name=flag,value=str(enabled).lower())]
+            spec=dict(containers=[dict(name='api',env=env)])
+            workload=dict(metadata=dict(annotations={'meta.helm.sh/release-name':'control'}),spec=dict(template=dict(spec=spec)))
+            tx.check_unbound_consumers(workload,'control',self.account,enabled)
+            for actual in (None,not enabled,'true'):
+                with self.assertRaises(ValueError):tx.check_unbound_consumers(workload,'control',self.account,actual)
+            for name in ('NEON_S3_BIND','NEON_S3_REGION','NEON_S3_PUBLIC_ORIGIN','NEON_STORAGE_BUFFER_DIR',
+                         'NEON_STORAGE_LISTENER_TLS_DIR','NEON_OBJECT_STORAGE_CONFIG_FILE'):
+                spec['containers'][0]['env']=env+[dict(name=name,value='configured')]
+                with self.assertRaises(ValueError):tx.check_unbound_consumers(workload,'control',self.account,enabled)
+
+    def test_listener_rejects_duplicate_or_indirect_configuration(self):
+        flag='NEON_S3_LISTENER_ENABLED'
+        spec=dict(containers=[dict(name='api')])
+        workload=dict(metadata=dict(annotations={'meta.helm.sh/release-name':'control'}),spec=dict(template=dict(spec=spec)))
+        for env in ([dict(name=flag,value='true')]*2,[dict(name=flag,valueFrom={'fieldRef':{}})]):
+            spec['containers'][0]['env']=env
+            with self.assertRaises(ValueError):tx.check_unbound_consumers(workload,'control',self.account,True)
+
     listing=(b'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
              b'<Name>product</Name><Prefix/><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys>'
              b'<IsTruncated>false</IsTruncated></ListBucketResult>')

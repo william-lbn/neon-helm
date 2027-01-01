@@ -21,15 +21,26 @@ from standard_storage_transition import STEPS, build_step, digest, indexed, plai
 CHARTS={'core':'charts/neon-core','pageserver':'charts/neon-managed-pageserver','control':'control-plane-chart/neon-control-plane'}
 
 
-def check_unbound_consumers(workload,release,account):
+def check_unbound_consumers(workload,release,account,listener=None):
     meta=workload['metadata']
     require(meta.get('annotations',{}).get('meta.helm.sh/release-name')==release,
             'Unexpected control workload owner')
     spec=workload['spec']['template']['spec']
     for container in spec['containers']+spec.get('initContainers',[]):
-        names=[row['name'] for row in container.get('env',[])]
-        require(not any(name.startswith(('NEON_OBJECT_STORAGE_','NEON_S3_')) for name in names),
-                'A control workload already uses object storage')
+        # The API chart always emits this preference. Without storage wiring it
+        # cannot create a listener. Permit only the exact original literal.
+        policy=[]
+        for row in container.get('env',[]):
+            name=row['name']
+            if name=='NEON_S3_LISTENER_ENABLED':
+                policy.append(row)
+                continue
+            require(not name.startswith(('NEON_OBJECT_STORAGE_','NEON_S3_')) and
+                    name not in ('NEON_STORAGE_BUFFER_DIR','NEON_STORAGE_LISTENER_TLS_DIR'),
+                    'A control workload already uses object storage')
+        if policy:
+            require(type(listener) is bool and policy==[dict(name='NEON_S3_LISTENER_ENABLED',value=str(listener).lower())],
+                    'S3 listener preference differs from the original control release')
     for volume in spec.get('volumes',[]):
         sources=volume.get('projected',{}).get('sources',[])
         require(volume.get('secret',{}).get('secretName')!=account and
@@ -168,7 +179,8 @@ class Site:
             material=self.record['material']
             for component in ('api','worker'):
                 workload=self.kube('get','deployment',material['controlName']+'-'+component)
-                check_unbound_consumers(workload,self.target['releases']['control']['name'],material['originalProduct'])
+                check_unbound_consumers(workload,self.target['releases']['control']['name'],material['originalProduct'],
+                                         material.get('listenerPreference') if component=='api' else None)
             result['objects']=verified_unbound_inventory(result['minio'])
         else:
             result['objects']=object_readbacks(self.target)

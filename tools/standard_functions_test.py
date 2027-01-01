@@ -1,10 +1,12 @@
 """Pure site contract checks. Runtime qualification must use actual site evidence."""
 import copy
+import hashlib
 import unittest
 from types import SimpleNamespace
 
 from standard_console import console_identity
-from standard_functions import address, configure, platform_input, validate_site
+from standard_storage_transition import digest
+from standard_functions import address, configure, configure_retained, platform_input, validate_site
 
 
 class FunctionSiteTest(unittest.TestCase):
@@ -172,3 +174,81 @@ class FunctionSiteTest(unittest.TestCase):
             configure(self.control, self.config, self.policy, self.core)
         self.assertEqual(self.control, before)
         self.assertNotIn('functions', self.config)
+
+    def retained(self):
+        self.config.update(allowLabHTTPObjectStorage=True, objectStorageTransport='private')
+        self.control['objectStorage'] = dict(enabled=False, existingSecret='', s3=dict(enabled=False, apiListenerEnabled=True))
+        self.core['minio'].update(bucket='wal')
+        self.core['minio']['internalTLS']['serverSecret'] = 'native'
+        self.ids = dict(clusterUID='cluster', namespaceUID='tenant')
+        self.target = dict(self.ids, site='test', namespace='apps', clusterDomain='site.internal',
+                           releases={'control': dict(name='tenant'), 'core': dict(name='core')},
+                           objects=dict(mode='unbound-private'))
+        material = dict(unboundProduct=True, ca='ca', minioLeaf='native', productLeaf='product',
+                        productFinal='private', originalProduct='old', originalRoot='administrator',
+                        productBucket='products', walBucket='wal', minioDNS='minio.apps.svc.site.internal',
+                        s3DNS='tenant-control-s3.apps.svc.site.internal', listenerPreference=True)
+        keys = dict(currentKeys=0, bucketSHA256=hashlib.sha256(b'products').hexdigest())
+        proof = dict(native={'branch': {}}, objects=keys,
+                     minio={'9000': dict(verifiedTLS=True, inventory=keys, bucketSHA256=keys['bucketSHA256'])})
+        self.receipt = dict(self.ids, site='test', namespace='apps', phase='settled-tls', material=material,
+                            preparedSecrets={n: dict(uid=n) for n in ('private', 'product', 'native', 'ca')},
+                            lastProof=proof, settlementProofSHA256=digest(proof), targetSHA256=digest(self.target))
+
+    def activate(self):
+        configure_retained(self.control, self.config, self.policy, self.core, self.target, self.receipt, self.ids)
+
+    def test_activate_after_native_settlement(self):
+        self.retained()
+        original = copy.deepcopy(self.core)
+        self.activate()
+        self.assertEqual(self.core, original)
+        self.assertEqual(self.control['objectStorage']['existingSecret'], 'private')
+        self.assertEqual(self.control['objectStorage']['internalTLS']['s3ServerSecret'], 'product')
+        self.assertEqual(self.control['objectStorage']['s3'], dict(enabled=False, apiListenerEnabled=True))
+        self.assertEqual(validate_site(self.site), {self.policy['image']})
+        with self.assertRaises(ValueError):
+            self.activate()
+
+    def test_reject_wrong_site_or_incomplete_settlement(self):
+        for delta in (dict(clusterUID='other'), dict(namespaceUID='other'), dict(phase='planned'),
+                      dict(phase='settled-original'), dict(pending={'step':'close'}), dict(site='other'),
+                      dict(targetSHA256=''), dict(settlementProofSHA256=''), dict(preparedSecrets={})):
+            with self.subTest(delta=delta), self.assertRaises(ValueError):
+                self.retained()
+                self.receipt.update(delta)
+                self.activate()
+
+    def test_reject_unverified_native_inventory(self):
+        for field, value in (('verifiedTLS', False), ('bucketSHA256', 'wrong'), ('inventory', {}),
+                             ('inventory', {'currentKeys': 1}), ('inventory', {'currentKeys': False})):
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                self.retained()
+                proof = self.receipt['lastProof']
+                proof['minio']['9000'][field] = value
+                self.receipt['settlementProofSHA256'] = digest(proof)
+                self.activate()
+
+    def test_reject_product_account_or_tls_drift(self):
+        for delta in (dict(productFinal='administrator'), dict(productBucket='wal'), dict(minioLeaf='changed'),
+                      dict(productLeaf='ca'), dict(minioDNS='other'), dict(s3DNS='foreign'), dict(walBucket='unknown')):
+            with self.subTest(delta=delta), self.assertRaises(ValueError):
+                self.retained()
+                self.receipt['material'].update(delta)
+                self.activate()
+
+    def test_keep_private_entrance_unchanged(self):
+        for delta in (dict(enabled=True), dict(apiListenerEnabled=False), dict(origin='https://other'),
+                      dict(gatewayService='external')):
+            with self.subTest(delta=delta), self.assertRaises(ValueError):
+                self.retained()
+                self.control['objectStorage']['s3'].update(delta)
+                self.activate()
+
+    def test_failed_activation_does_not_rewire_storage(self):
+        self.retained()
+        self.control['functions']['publicHTTP'] = dict(enabled=True)
+        before = copy.deepcopy((self.control, self.config, self.core))
+        with self.assertRaises(ValueError):
+            self.activate()
+        self.assertEqual(before, (self.control, self.config, self.core))

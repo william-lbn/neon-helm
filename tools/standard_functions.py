@@ -88,6 +88,66 @@ def configure(control, config, request, core):
     control['functions'].update(expected)
 
 
+def configure_retained(control, config, request, core, target, settlement, identity):
+    """First private consumer of a settled store. Use observed IDs, never a bridge or an admin key."""
+    from standard_storage_transition import digest
+
+    ns = config['namespaces']['workload']
+    release = config['releases']['control']['release']
+    if (settlement.get('phase') != 'settled-tls' or settlement.get('pending') is not None
+            or settlement.get('targetSHA256') != digest(target)
+            or target.get('objects') != {'mode': 'unbound-private'}
+            or target.get('clusterDomain') != config['clusterDomain']
+            or target['releases']['control']['name'] != release
+            or target['releases']['core']['name'] != config['releases']['core']['release']
+            or settlement.get('site') != config['name'] or target.get('site') != config['name']
+            or settlement.get('namespace') != ns or target.get('namespace') != ns
+            or any(not identity.get(k) or identity[k] != settlement.get(k) or identity[k] != target.get(k)
+                   for k in ('clusterUID', 'namespaceUID'))):
+        raise ValueError('Private delivery must use the settled native TLS site and its original releases')
+
+    material = settlement['material']
+    last = settlement['lastProof']
+    minio = core['minio']
+    product = minio['productStorage']
+    bucket = product['bucket']
+    inventory = dict(currentKeys=0, bucketSHA256=hashlib.sha256(bucket.encode()).hexdigest())
+    native = last.get('minio', {}).get('9000', {})
+    if (material.get('unboundProduct') is not True or not last.get('native')
+            or digest(last) != settlement.get('settlementProofSHA256')
+            or set(last.get('minio', {})) != {'9000'} or native.get('verifiedTLS') is not True
+            or native.get('bucketSHA256') != inventory['bucketSHA256']
+            or native.get('inventory') != inventory or last.get('objects') != inventory
+            or type(last['objects']['currentKeys']) is not int or type(native['inventory']['currentKeys']) is not int
+            or bucket != material['productBucket'] or bucket == minio['bucket']
+            or minio['bucket'] != material['walBucket'] or minio['existingSecret'] != material['originalRoot']
+            or product.get('existingSecret') != material['productFinal']
+            or product.get('existingSecret') in (material['originalProduct'], material['originalRoot'])
+            or minio['internalTLS'].get('serverSecret') != material['minioLeaf']):
+        raise ValueError('The installed product account or its restricted TLS inventory changed')
+
+    storage = control['objectStorage']
+    s3 = storage['s3']
+    name = (control.get('fullnameOverride') or release + '-control')[:50].rstrip('-')
+    if (storage.get('enabled') is not False or storage.get('existingSecret') != '' or storage.get('internalTLS')
+            or control['functions'].get('enabled') or control.get('objectEntrances')
+            or s3.get('enabled') is not False or s3.get('gatewayService') or s3.get('origin')
+            or s3.get('apiListenerEnabled') is not material['listenerPreference']
+            or material['s3DNS'] != service_dns(name + '-s3', ns, config['clusterDomain'])):
+        raise ValueError('A private first binding cannot replace consumers or open an S3 entrance')
+    names = [material[k] for k in ('productFinal', 'productLeaf', 'minioLeaf', 'ca')]
+    if len(set(names)) != len(names) or any(not settlement['preparedSecrets'].get(n, {}).get('uid') for n in names):
+        raise ValueError('Incomplete private storage credential inventory')
+
+    trust = dict(caSecret=material['ca'], minioDNS=material['minioDNS'],
+                 s3DNS=material['s3DNS'], s3ServerSecret=material['productLeaf'])
+    candidate = dict(control, objectStorage=dict(storage, internalTLS=trust), functions=dict(control['functions']))
+    site = dict(config, objectStorageTransport='site-tls', allowLabHTTPObjectStorage=False)
+    configure(candidate, site, request, core)
+    control.update(objectStorage=candidate['objectStorage'], functions=candidate['functions'])
+    config.update(functions=site['functions'], objectStorageTransport='site-tls', allowLabHTTPObjectStorage=False)
+
+
 def validate_site(site):
     config = site.config
     # Read-only diagnostics may inspect the registry without control values.

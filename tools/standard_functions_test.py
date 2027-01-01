@@ -20,10 +20,15 @@ class FunctionSiteTest(unittest.TestCase):
                             api=dict(cookieSecure=True, replicaCount=1, pgTLSMode='verify-full',
                                      pgCASecret='proxy-ca', proxyHost='proxy.apps.svc.site.internal', proxyPort=5440),
                             worker=dict(enabled=True, replicaCount=1),
-                            objectStorage=dict(enabled=True, existingSecret='private', internalTLS=dict(caSecret='ca')),
+                            objectStorage=dict(enabled=True, existingSecret='private',
+                                               internalTLS=dict(caSecret='ca', minioDNS='minio.apps.svc.site.internal')),
                             functions=dict(enabled=False))
         self.site = SimpleNamespace(config=self.config, values=dict(
             control=self.control, core=dict(proxy=dict(service=dict(port=5440)))))
+        self.core = self.site.values['core']
+        self.core['minio'] = dict(existingSecret='administrator',
+                                  productStorage=dict(enabled=True, existingSecret='private', bucket='products'),
+                                  internalTLS=dict(caSecret='ca', serverDNS='minio.apps.svc.site.internal'))
         self.policy = dict(image='registry.invalid:5000/site/project/control-functions-vm@sha256:' + 'a'*64,
                            dnsService=dict(namespace='infrastructure', name='dns'))
         self.proxy = dict(metadata=dict(name='proxy', namespace='apps', uid='p', annotations={
@@ -34,7 +39,7 @@ class FunctionSiteTest(unittest.TestCase):
 
     def test_opt_in_and_trust_separation(self):
         self.assertEqual(validate_site(self.site), set())
-        configure(self.control, self.config, self.policy)
+        configure(self.control, self.config, self.policy, self.core)
         self.assertEqual(validate_site(self.site), {self.policy['image']})
         settings = self.control['functions']
         self.assertEqual(settings['objectEvents'], dict(enabled=True, privateOnly=True))
@@ -45,7 +50,7 @@ class FunctionSiteTest(unittest.TestCase):
             validate_site(self.site)
 
     def test_runtime_uses_bound_services(self):
-        configure(self.control, self.config, self.policy)
+        configure(self.control, self.config, self.policy, self.core)
         runtime = platform_input(self.control, self.config, self.proxy, self.dns, 'test')
         self.assertEqual(runtime['vm_image'], self.policy['image'])
         self.assertEqual(runtime['node_name'], '')
@@ -62,7 +67,7 @@ class FunctionSiteTest(unittest.TestCase):
                         dict(image=self.policy['image'].replace('control-functions-vm', 'control-api')),
                         dict(image=self.policy['image'].split('@')[0] + ':latest')):
             with self.assertRaises(ValueError):
-                configure(self.control, self.config, dict(self.policy, **changes))
+                configure(self.control, self.config, dict(self.policy, **changes), self.core)
         self.assertNotIn('functions', self.config)
 
     def test_reject_insecure_or_unfenced_policy(self):
@@ -73,11 +78,11 @@ class FunctionSiteTest(unittest.TestCase):
             control = copy.deepcopy(self.control)
             control[group][field] = value
             with self.assertRaises(ValueError):
-                configure(control, self.config, self.policy)
+                configure(control, self.config, self.policy, self.core)
         self.assertNotIn('functions', self.config)
 
     def test_proxy_identity_and_ports(self):
-        configure(self.control, self.config, self.policy)
+        configure(self.control, self.config, self.policy, self.core)
         for section, field, value in [('metadata','annotations', {}), ('metadata','deletionTimestamp','now'),
                                       ('spec','selector',{}), ('spec','ports',[dict(port=5440, name='metrics')])]:
             changed = copy.deepcopy(self.proxy)
@@ -100,7 +105,7 @@ class FunctionSiteTest(unittest.TestCase):
             address(self.dns, 'infrastructure', 'dns', required)
 
     def test_binding_drift(self):
-        configure(self.control, self.config, self.policy)
+        configure(self.control, self.config, self.policy, self.core)
         self.config['functions']['dnsService']['name'] = 'replacement'
         self.assertEqual(self.policy['dnsService']['name'], 'dns')
         with self.assertRaises(ValueError):
@@ -115,3 +120,55 @@ class FunctionSiteTest(unittest.TestCase):
         self.config['functions'] = self.policy
         with self.assertRaisesRegex(ValueError, 'requires control values'):
             validate_site(self.site)
+
+    def test_private_store_without_s3_entrance(self):
+        storage = self.control['objectStorage']
+        storage.update(enabled=False, existingSecret='', s3=dict(enabled=False, origin=''))
+        before = copy.deepcopy(storage['s3'])
+        configure(self.control, self.config, self.policy, self.core)
+        self.assertEqual(validate_site(self.site), {self.policy['image']})
+        bound = self.control['objectStorage']
+        self.assertTrue(bound['enabled'])
+        self.assertEqual(bound['existingSecret'], self.core['minio']['productStorage']['existingSecret'])
+        self.assertEqual(bound['s3'], before)
+        self.assertNotIn('objectEntrances', self.control)
+
+    def test_private_store_keeps_existing_entry(self):
+        s3 = dict(enabled=True, origin='https://storage.example.invalid')
+        self.control['objectStorage']['s3'] = dict(s3)
+        configure(self.control, self.config, self.policy, self.core)
+        self.assertEqual(self.control['objectStorage']['s3'], s3)
+        self.assertEqual(validate_site(self.site), {self.policy['image']})
+
+    def test_private_store_rejects_root_or_disabled_product(self):
+        for changes in (dict(existingSecret='administrator'), dict(enabled=False), dict(bucket=''), dict(existingSecret='')):
+            core = copy.deepcopy(self.core)
+            core['minio']['productStorage'].update(changes)
+            with self.assertRaises(ValueError):
+                configure(self.control, self.config, self.policy, core)
+        self.assertNotIn('functions', self.config)
+
+    def test_private_store_requires_matching_tls_identity(self):
+        for changes in (dict(caSecret='foreign'), dict(serverDNS='somewhere.invalid')):
+            core = copy.deepcopy(self.core)
+            core['minio']['internalTLS'].update(changes)
+            with self.assertRaises(ValueError):
+                configure(self.control, self.config, self.policy, core)
+        self.assertNotIn('functions', self.config)
+
+    def test_private_store_rejects_drift(self):
+        configure(self.control, self.config, self.policy, self.core)
+        self.control['objectStorage']['existingSecret'] = 'other'
+        with self.assertRaises(ValueError):
+            validate_site(self.site)
+        with self.assertRaises(ValueError):
+            configure(self.control, self.config, self.policy, self.core)
+
+    def test_private_store_rejected_policy_is_atomic(self):
+        self.control['objectStorage'].update(enabled=False, existingSecret='')
+        self.control['functions']['schedules'] = dict(enabled=True)
+        before = copy.deepcopy(self.control)
+        with self.assertRaises(ValueError):
+            configure(self.control, self.config, self.policy, self.core)
+        self.assertEqual(self.control, before)
+        self.assertNotIn('functions', self.config)

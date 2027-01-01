@@ -143,7 +143,7 @@ def generate(settings, output, profile=None, qualification=None):
         configure_realtime(control_values, config, template, settings["realtime"])
     if "functions" in settings:
         config["imageProject"] = project
-        configure_functions(control_values, config, settings["functions"])
+        configure_functions(control_values, config, settings["functions"], core_values)
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     try:
         for file in [profile / config['catalogTemplate']] + [profile / entry['values'] for entry in config['releases'].values()]:

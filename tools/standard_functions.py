@@ -58,9 +58,32 @@ def bindings(control, config, policy):
                 objectEvents=dict(enabled=True, privateOnly=True))
 
 
-def configure(control, config, request):
+def product_store(control, config, core):
+    """Use the site's restricted account even when S3 has no public entrance."""
+    minio = core.get('minio', {})
+    product = minio.get('productStorage', {})
+    name = product.get('existingSecret')
+    storage = control['objectStorage']
+    trust = storage.get('internalTLS', {})
+    origin = minio.get('internalTLS', {})
+    server = service_dns('minio', config['namespaces']['workload'], config['clusterDomain'])
+    if (product.get('enabled') is not True or not isinstance(name, str) or not name
+            or name == minio.get('existingSecret') or not product.get('bucket')
+            or not trust.get('caSecret') or trust['caSecret'] != origin.get('caSecret')
+            or server != trust.get('minioDNS') or server != origin.get('serverDNS')):
+        raise ValueError('Private Functions require the restricted site product store and matching MinIO trust')
+    if (storage.get('existingSecret', '') not in ('', name)
+            or (storage.get('enabled') is True and storage.get('existingSecret') != name)):
+        raise ValueError('Object Storage credential differs from the installed product account')
+    return dict(storage, enabled=True, existingSecret=name)
+
+
+def configure(control, config, request, core):
     policy = request_for(config, request)
-    expected = bindings(control, config, policy)
+    storage = product_store(control, config, core)
+    expected = bindings(dict(control, objectStorage=storage), config, policy)
+    # Do not change the S3 listener, ingress, origin or credentials of MinIO.
+    control['objectStorage'] = storage
     config['functions'] = policy
     control['functions'].update(expected)
 
@@ -77,6 +100,7 @@ def validate_site(site):
     if not control:
         raise ValueError('Functions requires control values')
     policy = request_for(config, config['functions'])
+    product_store(control, config, site.values.get('core', {}))
     expected = bindings(control, config, policy)
     if any(json.dumps(settings.get(k), sort_keys=True) != json.dumps(v, sort_keys=True)
            for k, v in expected.items()):

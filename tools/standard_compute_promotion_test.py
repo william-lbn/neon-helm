@@ -422,6 +422,43 @@ class LiveProfileInput(unittest.TestCase):
         return public, candidate, [dict(postgresVersion=pg, id=identity(row)[1], trial='measured',
                                         previousSHA256=canonical_sha(row))]
 
+    def test_renew_allows_serialized_object_order(self):
+        from standard_compute_promotion import _renew_compact
+        for pg in (17, 18):
+            public, measured, changes = self.successor(pg)
+            # Site Secrets may be sorted. The issuer builds a fresh tree in schema order.
+            site = json.loads(json.dumps(public, sort_keys=True))
+            measured = json.loads(json.dumps(measured, sort_keys=True))
+            fresh = measured['releases'][-1]['creation']
+            fresh['vm'] = dict(reversed(list(fresh['vm'].items())))
+            self.assertGreater(len(fresh['vm']), 1)
+            result = _renew_compact(site, measured, changes)
+            self.assertEqual(result, _renew_compact(public, measured, changes))
+            self.assertEqual(encode(result['releases'][:-1]), encode(site['releases'][:-1]))
+            self.assertEqual(list(result['releases'][-1]['creation']['vm']), sorted(fresh['vm']))
+            self.assertEqual(result['releases'][-1]['creation']['image'], fresh['image'])
+
+    def test_renew_rejects_boolean_as_number(self):
+        from standard_compute_promotion import _renew_compact
+        site, verified, changes = self.successor()
+        verified['releases'][-1]['default_flavor'] = 0
+        with self.assertRaisesRegex(ValueError, 'user contract'):
+            _renew_compact(site, verified, changes)
+
+    def test_renew_rejects_changed_array_order(self):
+        from standard_compute_promotion import _renew_compact
+        site, verified, changes = self.successor()
+        verified['releases'][:-1] = reversed(verified['releases'][:-1])
+        self.assertGreater(len(site['releases']), 1)
+        with self.assertRaisesRegex(ValueError, 'extend the original site'):
+            _renew_compact(site, verified, changes)
+
+    def test_renew_rejects_nonfinite_numbers(self):
+        from standard_compute_promotion import _contract_json
+        for value in (float('inf'), float('-inf'), float('nan')):
+            with self.assertRaises(ValueError):
+                _contract_json(dict(value=value))
+
     def test_renew_keeps_order_and_user_identity(self):
         from standard_compute_promotion import _renew_compact
         for pg in (17, 18):

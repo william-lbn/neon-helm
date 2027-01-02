@@ -562,13 +562,18 @@ def site_candidate(lock_path, manifest, public_raw, *, origin, approval, verifie
     return candidate
 
 
+def _contract_json(value):
+    """Ignore object member order but preserve array order, types and finite numbers."""
+    return json.dumps(value, sort_keys=True, allow_nan=False, separators=(',', ':'))
+
+
 def _renew_compact(public, verified, changes):
     """Keep the public identity and wiring. Consume only fresh private qualifications."""
     from standard_guest_successor import native
 
     count = len(public['releases'])
     require(type(changes) is list and changes and
-            encode(dict(verified, releases=verified['releases'][:count])) == encode(public),
+            _contract_json(dict(verified, releases=verified['releases'][:count])) == _contract_json(public),
             'The measured catalog must extend the original site')
     fresh = verified['releases'][count:]
     slots = {identity(row): i for i, row in enumerate(public['releases'])}
@@ -601,7 +606,7 @@ def _renew_compact(public, verified, changes):
         new['flavor_id'] = item['id']
         old['image'] = new['image']
         before['build_manifest_sha256'] = after['build_manifest_sha256']
-        require(encode(current) == encode(qualified), 'Guest refresh cannot alter the user contract')
+        require(_contract_json(current) == _contract_json(qualified), 'Guest refresh cannot alter the user contract')
     return result
 
 

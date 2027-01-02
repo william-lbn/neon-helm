@@ -266,7 +266,7 @@ def command_container(role, image, arguments, *, user, database=None, timeout=No
         _require(database is None and timeout is None and actor is None)
         _require(type(socket_name) is str and re.fullmatch(r"[A-Za-z0-9_][-A-Za-z0-9_.]*", socket_name))
         socket = "/run/owner/" + socket_name
-        _require(len(socket) < 108)
+        _require(len(socket) <= 100)
         _require(arguments == ("plan",) or
                  len(arguments) == 2 and arguments[0] in ("apply", "inspect"))
         if len(arguments) == 2:
@@ -303,3 +303,104 @@ def command_container(role, image, arguments, *, user, database=None, timeout=No
     return dict(name=role, image=image, command=["/usr/bin/" + role], args=list(arguments),
                 securityContext=security, env=env, volumeMounts=mounts,
                 stdin=True, stdinOnce=True, tty=False)
+
+
+def _cluster_name(text):
+    _require(isinstance(text, str) and len(text) <= 253 and all(_component(s) for s in text.split(".")))
+    return text
+
+
+def _private_storage(name, claim, path, writable):
+    # Only a dedicated, pre-provisioned per-operation directory may be mounted.
+    # The commands verify its ownership and private mode inside the container.
+    _cluster_name(claim)
+    _require(type(path) is str and path and not path.startswith("/") and
+             all(_component(s) for s in path.split("/")))
+    return dict(name=name, persistentVolumeClaim=dict(claimName=claim, readOnly=not writable))
+
+
+def _agent_socket(agent, reference, socket):
+    # Resolve the live Agent's declared command channel. Never mount its host
+    # directory, an arbitrary socket or the narrower resource-observation port.
+    from pathlib import PurePosixPath
+    _fields(reference, ("namespace", "uid", "node", "container", "controlSocketPath", "hostDirectory"))
+    _component(reference["namespace"])
+    _component(reference["container"])
+    _id(reference["uid"])
+    meta, spec = agent["metadata"], agent["spec"]
+    _require(agent["status"]["phase"] == "Running" and not meta.get("deletionTimestamp")
+             and meta["uid"] == reference["uid"] and meta["namespace"] == reference["namespace"]
+             and spec["nodeName"] == _cluster_name(reference["node"]))
+    container, = [c for c in spec["containers"] if c["name"] == reference["container"]]
+    # The site resolves the path from the running Agent's release-bound
+    # config.json (dsga.controlSocketPath), not from the command's environment.
+    path = PurePosixPath(reference["controlSocketPath"])
+    _require(path.root == "/" and path.as_posix() == reference["controlSocketPath"]
+             and ".." not in path.parts and path.parent.name and path.name == socket)
+    mount, = [v for v in container["volumeMounts"] if v["mountPath"] == str(path.parent)]
+    _require(mount["name"] == "dsga-owner-control")
+    _require(not any(k in mount for k in ("subPath", "subPathExpr", "mountPropagation")))
+    volume, = [v for v in spec["volumes"] if v["name"] == mount["name"]]
+    host = volume["hostPath"]
+    directory = PurePosixPath(host["path"])
+    _require(host.get("type") == "Directory" and host["path"] == reference["hostDirectory"] and directory.root == "/"
+             and str(directory) == host["path"] and ".." not in directory.parts and directory.name)
+    return dict(name="owner-control", hostPath=dict(type="Socket", path=str(directory / socket)))
+
+
+def recovery_pod(name, namespace, role, image, args, *, user, resources, deadline, account=None,
+                 database=None, timeout=None, actor=None, agent=None, owner=None, socket_name=None, storage=None):
+    """Render a one-shot Pod. The installer provides the reviewed site inputs.
+
+    Use a private per-operation volume, a serving API service account for the
+    transition command only, and the original Lease holder for the Owner.
+    No input payload or journal bytes may be placed in the Pod manifest.
+    """
+    _component(name)
+    _component(namespace)
+    _require(type(deadline) is int and 0 < deadline < 1 << 63 and
+             (timeout is None or type(timeout) is int and timeout < deadline))
+    _fields(resources, ("requests", "limits"))
+    for entry in resources.values():
+        _fields(entry, ("cpu", "memory"))
+        _require(all(type(s) is str and s and s == s.strip() for s in entry.values()))
+    command = command_container(role, image, args, user=user, database=database,
+                                timeout=timeout, actor=actor, socket_name=socket_name)
+    command["resources"] = {key: dict(value) for key, value in resources.items()}
+    volumes = []
+    spec = dict(containers=[command], restartPolicy="Never", activeDeadlineSeconds=deadline,
+                automountServiceAccountToken=False, enableServiceLinks=False, volumes=volumes)
+    if role == _OWNER:
+        _require(type(agent) is dict and type(owner) is dict and account is None and
+                 owner.get("namespace") == namespace)
+        try:
+            volumes.append(_agent_socket(agent, owner, socket_name))
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("original Owner channel unavailable") from None
+        # A scheduler-enforced match keeps taints, resources and admission in effect.
+        spec["affinity"] = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
+            "nodeSelectorTerms": [{"matchFields": [
+                dict(key="metadata.name", operator="In", values=[owner["node"]])]}]}}}
+    else:
+        _require(agent is None and owner is None)
+    if role == _CONTROL:
+        spec["serviceAccountName"] = _cluster_name(account)
+        volumes.append(dict(name="control-identity", projected=dict(sources=[
+            dict(serviceAccountToken=dict(path="token")),
+            dict(configMap=dict(name="kube-root-ca.crt", items=[dict(key="ca.crt", path="ca.crt")]))
+        ])))
+    else:
+        _require(account is None)
+    persistent = [m for m in command["volumeMounts"] if m["name"] in ("control-archive", "owner-evidence")]
+    if persistent:
+        path, = persistent
+        _fields(storage, ("claim", "directory"))
+        volumes.append(_private_storage(path["name"], storage["claim"], storage["directory"], not path["readOnly"]))
+        path["subPath"] = storage["directory"]
+    else:
+        _require(storage is None)
+    for mount in command["volumeMounts"]:
+        if mount["name"] == "owner-control":
+            mount["mountPath"] += "/" + socket_name
+    _require({v["name"] for v in volumes} == {m["name"] for m in command["volumeMounts"]})
+    return dict(apiVersion="v1", kind="Pod", metadata=dict(name=name, namespace=namespace), spec=spec)

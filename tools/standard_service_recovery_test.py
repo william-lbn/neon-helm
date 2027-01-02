@@ -260,3 +260,87 @@ class HandoffTest(unittest.TestCase):
         for image in ("local:latest", "reg/repo:canary", "reg/repo@sha256:55", "reg/repo@sha256:" + "X"*64):
             self.assertRaises(ValueError, handoff.command_container, "dsga-service-recovery", image,
                               ("plan",), user=0, socket_name="test.sock")
+
+    def pod(self, name, args, **kwargs):
+        limit = dict(cpu="100m", memory="64Mi")
+        return handoff.recovery_pod("observe", "ops", name,
+            "registry.example.org/neon/" + name + "@sha256:" + "c"*64,
+            args, resources=dict(requests=limit, limits=limit), deadline=70, **kwargs)["spec"]
+
+    def location(self):
+        ref = dict(namespace="ops", uid="prior", node="worker.example", container="agent",
+                   controlSocketPath="/control/agent.sock", hostDirectory="/host/control")
+        mount = dict(name="dsga-owner-control", mountPath="/control")
+        volume = dict(name=mount["name"], hostPath=dict(type="Directory", path=ref["hostDirectory"]))
+        agent = dict(metadata=dict(namespace="ops", uid="prior"), status=dict(phase="Running"),
+                     spec=dict(nodeName=ref["node"], volumes=[volume],
+                               containers=[dict(name="agent", volumeMounts=[mount])]))
+        return dict(user=0, agent=agent, owner=ref, socket_name="agent.sock")
+
+    def test_pod_original_socket_only(self):
+        spec = self.pod("dsga-service-recovery", ("plan",), **self.location())
+        self.assertFalse(spec["automountServiceAccountToken"])
+        self.assertFalse(spec["enableServiceLinks"])
+        self.assertNotIn("nodeName", spec)
+        self.assertEqual(spec["restartPolicy"], "Never")
+        self.assertEqual(spec["volumes"], [dict(name="owner-control", hostPath=dict(
+            type="Socket", path="/host/control/agent.sock"))])
+        term, = spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+        self.assertEqual(term["matchFields"][0]["values"], ["worker.example"])
+        command, = spec["containers"]
+        self.assertEqual(command["volumeMounts"][0]["mountPath"], "/run/owner/agent.sock")
+        self.assertTrue(command["volumeMounts"][0]["readOnly"] and command["stdinOnce"])
+
+    def test_pod_refuses_changed_owner(self):
+        for field in ("namespace", "uid", "node", "container", "controlSocketPath", "hostDirectory"):
+            loc = self.location()
+            loc["owner"][field] += "x"
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.pod("dsga-service-recovery", ("plan",), **loc)
+
+    def test_pod_refuses_other_channels(self):
+        for extra in [dict(subPath="other"), dict(mountPropagation="HostToContainer"),
+                      dict(name="dsga-resource-read"), dict(subPathExpr="$(POD_NAME)")]:
+            loc = self.location()
+            loc["agent"]["spec"]["containers"][0]["volumeMounts"][0].update(extra)
+            with self.assertRaises(ValueError):
+                self.pod("dsga-service-recovery", ("plan",), **loc)
+        loc = self.location()
+        loc["agent"]["metadata"]["deletionTimestamp"] = "now"
+        self.assertRaises(ValueError, self.pod, "dsga-service-recovery", ("plan",), **loc)
+
+    def test_pod_private_evidence_per_command(self):
+        for stage in ("apply", "inspect"):
+            spec = self.pod("dsga-service-recovery", (stage, self.plan), **self.location(),
+                            storage=dict(claim="proof.data", directory="actions/attempt-1"))
+            evidence, = [v for v in spec["volumes"] if "persistentVolumeClaim" in v]
+            self.assertEqual(evidence["persistentVolumeClaim"]["readOnly"], stage == "inspect")
+            mounts = spec["containers"][0]["volumeMounts"]
+            self.assertEqual([v.get("subPath") for v in mounts if "subPath" in v], ["actions/attempt-1"])
+        for path in ("", "../a", "/a", "a//b", "a/../b", "a/."):
+            self.assertRaises(ValueError, self.pod, "dsga-service-recovery", ("apply", self.plan),
+                              **self.location(), storage=dict(claim="proof", directory=path))
+
+    def test_pod_role_scoped_identity(self):
+        env = dict(user=405, timeout=20, database=("metadata.db", "dsn"))
+        spec = self.pod("control-recovery-inspect", (), **env)
+        self.assertEqual(spec["volumes"], [])
+        self.assertNotIn("serviceAccountName", spec)
+        self.assertRaises(ValueError, self.pod, "control-recovery-inspect", (), **env, account="api")
+        spec = self.pod("control-recovery-transition", ("reserve",), **env, account="api",
+                        actor="operator", storage=dict(claim="vault", directory="archive"))
+        self.assertEqual(spec["serviceAccountName"], "api")
+        self.assertEqual([v["name"] for v in spec["volumes"]], ["control-identity", "control-archive"])
+        self.assertTrue(spec["volumes"][1]["persistentVolumeClaim"]["readOnly"])
+        self.assertFalse(spec["automountServiceAccountToken"])
+
+    def test_pod_socket_and_deadline_boundaries(self):
+        for size in (100, 101):
+            name = "a" * (size-len("/run/owner/"))
+            if size == 100:
+                self.command("dsga-service-recovery", ("plan",), user=0, socket_name=name)
+            else:
+                self.assertRaises(ValueError, self.command, "dsga-service-recovery", ("plan",),
+                                  user=0, socket_name=name)
+        self.assertRaises(ValueError, self.pod, "control-recovery-inspect", (), user=405,
+                          timeout=70, database=("metadata.db", "dsn"))

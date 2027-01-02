@@ -1,0 +1,179 @@
+"""Private handoff between control-recovery-transition and dsga-service-recovery.
+
+The site runner transports bytes between independently authenticated jobs. It
+must use the original archive, not fields copied out of a command log. Nothing
+here grants authority, opens a socket, submits a retry, or authorizes SQL.
+"""
+import base64
+import hashlib
+import json
+import re
+
+_GENERATION = ("project_id", "branch_id", "endpoint_id", "runtime_operation_id",
+               "namespace", "vm_uid", "compute_instance_id", "config_uid", "incarnation")
+_TARGET = ("vm_uid", "compute_id", "pg_boot_id", "owner_epoch", "holder_sha256",
+           "sequence", "journal_sha256")
+_OWNERSHIP = ("lease_uid", "agent_uid", "runner_uid", "selection_uid")
+_REPORT = ("status", "plan_sha256", "journal_sha256", "sequence")
+_ORIGINAL = ("generation", "archive", "operation_id", "request_id", "selector_sha256", "plan_sha256")
+_LIMIT = 4 * 4096  # RecoveryTransitionMaxBytes
+_JOURNAL = 1 << 20  # journal.MaxRawBytes
+
+
+def _require(ok):
+    if not ok:
+        raise ValueError("inspect original recovery operation")
+
+
+def _digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _wire(fields):
+    # control uses Go struct order and JSON HTML escaping. All identifiers
+    # have already been limited to the printable ASCII wire grammar.
+    text = json.dumps(fields, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026").encode()
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        _require(key not in result)
+        result[key] = value
+    return result
+
+
+def _fields(value, keys):
+    _require(type(value) is dict and value.keys() == set(keys))
+    return {k: value[k] for k in keys}
+
+
+def _load(raw, keys, limit=_LIMIT):
+    _require(type(raw) is bytes and 0 < len(raw) <= limit)
+    try:
+        obj = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    except (ValueError, RecursionError):
+        raise ValueError("invalid recovery envelope") from None
+    return _fields(obj, keys)
+
+
+def _id(text):
+    _require(isinstance(text, str) and re.fullmatch(r"[!-~]{1,128}", text))
+
+
+def _hash(text):
+    _require(isinstance(text, str) and re.fullmatch("[0-9a-f]{64}", text))
+
+
+def _positive(text):
+    _require(isinstance(text, str) and re.fullmatch("[1-9][0-9]{0,19}", text)
+             and int(text) < 1 << 64)
+    return int(text)
+
+
+def _target(obj):
+    target = _fields(obj, _TARGET)
+    for key in ("vm_uid", "compute_id"):
+        _id(target[key])
+    for key in ("pg_boot_id", "owner_epoch", "sequence"):
+        _positive(target[key])
+    for key in ("holder_sha256", "journal_sha256"):
+        _hash(target[key])
+    return target
+
+
+def _original(capture, transition):
+    requested = _load(capture, ("generation", "operation_id", "request_id"))
+    item = _load(transition, _ORIGINAL)
+    _require(all(item[key] == val for key, val in requested.items()))
+    generation = _fields(item["generation"], _GENERATION)
+    for text in (*generation.values(), item["operation_id"], item["request_id"]):
+        _id(text)
+    namespace = generation["namespace"]
+    _require(len(namespace) <= 63 and re.fullmatch("[a-z0-9]([-a-z0-9]*[a-z0-9])?", namespace))
+    _require(re.fullmatch("[0-9a-f]{32}", generation["incarnation"])
+             and generation["incarnation"] != "0" * 32)
+    _require(generation["runtime_operation_id"] != item["operation_id"])
+    index = _fields(item["archive"], ("generation_sha256", "original", *_OWNERSHIP, "selection_sha256"))
+    _require(index["generation_sha256"] == _digest(_wire(generation)))
+    for key in _OWNERSHIP:
+        _id(index[key])
+    _hash(index["selection_sha256"])
+    _hash(item["selector_sha256"])
+    target = _target(index["original"])
+    _require(target["vm_uid"] == generation["vm_uid"] and target["compute_id"] == generation["compute_instance_id"])
+    intent = dict(target=target, action="recover_service_lifecycle", selector=item["selector_sha256"])
+    _require(_digest(_wire(intent)) == item["plan_sha256"])
+    return item, target
+
+
+def _report(raw, expected, plan, target):
+    row = _load(raw, _REPORT, 4096)
+    _require(row == dict(status=expected, plan_sha256=plan,
+                         journal_sha256=target["journal_sha256"], sequence=target["sequence"]))
+    return row
+
+
+def _status(raw, expected, sent):
+    _require(_load(raw, ("status", "input_sha256"), 4096) ==
+             dict(status=expected, input_sha256=_digest(sent)))
+
+
+def prepare_reservation(capture, archived, transition, original, planned):
+    """Return the exact archived bytes for reserve, never a re-encoded plan."""
+    _status(archived, "archived", capture)
+    item, target = _original(capture, transition)
+    _require(_target(_load(original, _TARGET, 4096)) == target)
+    _report(planned, "plan", item["plan_sha256"], target)
+    return transition
+
+
+def owner_dispatch(capture, transition, reserved, claimed):
+    """Used once after the control plane durably consumes its claim."""
+    item, target = _original(capture, transition)
+    _status(reserved, "reserved", transition)
+    _status(claimed, "claimed_once", transition)
+    return item["plan_sha256"], _wire(target)
+
+
+def _inspection(capture, transition, prepared, inspector_input):
+    """Read-only reconciliation works even if the apply response was lost."""
+    _status(prepared, "inspection_prepared", transition)
+    item, target = _original(capture, transition)
+    reading = _load(inspector_input, ("original", "current", "before_base64"),
+                    (_JOURNAL + 2) // 3 * 4 + 2 * 4096 + 256)
+    _require(_target(reading["original"]) == target)
+    current = _target(reading["current"])
+    _require(int(current["sequence"]) > int(target["sequence"]) and
+             current["journal_sha256"] != target["journal_sha256"] and
+             all(current[k] == target[k] for k in _TARGET if k not in ("journal_sha256", "sequence")))
+    data = reading["before_base64"]
+    _require(isinstance(data, str) and data.isascii())
+    try:
+        before = base64.b64decode(data, validate=True)
+    except ValueError:
+        raise ValueError("invalid recovery evidence") from None
+    _require(0 < len(before) <= _JOURNAL and base64.b64encode(before).decode() == data
+             and _digest(before) == target["journal_sha256"])
+    return item, current
+
+
+def inspection_request(capture, transition, prepared, inspector_input):
+    """Return the original private payload only after matching the preimage."""
+    item, _ = _inspection(capture, transition, prepared, inspector_input)
+    return item["plan_sha256"], inspector_input
+
+
+def settlement(capture, transition, prepared, inspector_input, inspected):
+    """Supply only an independent inspector result to settle or recorded."""
+    item, current = _inspection(capture, transition, prepared, inspector_input)
+    item["inspection"] = _report(inspected, "original_confirmed", item["plan_sha256"], current)
+    payload = _wire(item)
+    _require(len(payload) <= _LIMIT)
+    return payload
+
+
+def check_recorded(payload, response):
+    """Metadata settlement alone does not demonstrate SQL availability."""
+    _status(response, "original_recorded", payload)

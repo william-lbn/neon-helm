@@ -22,6 +22,7 @@ from standard_release_profile import PLACEHOLDER, document, encode, pinned, requ
 FIXED_SITE = 'neon-qualified-fixed-site/v1'
 MODE = 'neon-qualified-compact-compute/v1'
 CHOICES = 'neon-qualified-compact-compute/v2'
+BANDWIDTH = 'neon-qualified-compact-compute/v3'
 TEMPLATE = 'runtime-catalog-template.json'
 TOOLS = Path(__file__).resolve().parent
 SOURCES = 'export material public values accepted payload operation sql'
@@ -242,18 +243,38 @@ def fixed_cpu(row):
     return n
 
 
-def measured_rows(version, rows):
+def _bandwidth(version, policies):
+    # A series of successful fixed orders does not authorize automatic changes.
+    # Only a reviewed manifest can pair a complete grid and its lifetime with
+    # the Runner digest. No site names, bounds or instance defaults are inferred.
+    if version != BANDWIDTH:
+        require(policies is None, 'Legacy profiles cannot grant CPU changes')
+        return {}
+    require(type(policies) is list and 0 < len(policies) <= 32-len(STANDARD),
+            'Missing or oversized CPU policy set')
+    grants = {}
+    for item in policies:
+        keys(item, 'postgresVersion id runnerDigest automatic_cpu')
+        pg, name = positive(item['postgresVersion']), item['id']
+        require(type(name) is str and name and (pg, name) not in grants
+                and pinned(item['runnerDigest']), 'Missing or duplicated CPU authority')
+        grants[pg, name] = item
+    return grants
+
+
+def measured_rows(version, rows, policies=None):
     """Fold only independently verified, contiguous fixed CPU measurements.
 
     A single row is never broadened. The earlier format retains its original
     one-measurement-per-ID contract, even when several IDs share a kernel.
     """
     from standard_compute_sizing import QUANTUM
-    require(version in (MODE, CHOICES) and rows, 'Missing compute measurements')
+    require(version in (MODE, CHOICES, BANDWIDTH) and rows, 'Missing compute measurements')
+    grants = _bandwidth(version, policies)
     grouped = {}
     for row in rows:
         key = identity(row)
-        require(key not in STANDARD and (version == CHOICES or key not in grouped),
+        require(key not in STANDARD and (version in (CHOICES, BANDWIDTH) or key not in grouped),
                 'Unexpected or duplicate compute identity')
         grouped.setdefault(key, []).append(row)
     out = {}
@@ -267,9 +288,20 @@ def measured_rows(version, rows):
         by_cpu = {fixed_cpu(r): r for r in group}
         cpus = sorted(by_cpu)
         lo, hi = cpus[0], cpus[-1]
-        require(len(group) == len(cpus) == (hi-lo)//QUANTUM+1,
-                'Missing or repeated fixed CPU qualification')
+        require(len(group) == len(cpus), 'Repeated fixed CPU qualification')
         offer = deepcopy(by_cpu[hi])
+        grant = grants.pop(key, None)
+        if grant is None:
+            require(len(cpus) == (hi-lo)//QUANTUM+1, 'Missing fixed CPU qualification')
+        else:
+            from standard_compute_compact import compact_cpu
+            from standard_compute_sizing import _cpu_steps
+            runner = offer['creation']['vm']['runner_image']
+            measured = dict(offer['bounds'], min_cpu_milli=lo)
+            steps = _cpu_steps(grant['automatic_cpu'], measured)
+            require(image(runner)[1] == 'sha256:'+grant['runnerDigest'] and
+                    tuple(cpus) == steps and all(compact_cpu(n) for n in steps),
+                    'CPU grid does not match measured Runner births')
         for n, measured in by_cpu.items():
             # Prove equality of every non-CPU field, including memory,
             # kernel, bootstrap budget, image digests and placement policy.
@@ -284,7 +316,10 @@ def measured_rows(version, rows):
             floor = by_cpu[lo]
             offer['compute_sizing'] = dict(default_bounds=deepcopy(floor['bounds']),
                 runner_floor=deepcopy(floor['creation']['vm']['runner_pod_resources']))
+        if grant is not None:
+            offer['compute_sizing']['automatic_cpu'] = deepcopy(grant['automatic_cpu'])
         out[key] = offer
+    require(not grants, 'CPU policy has no matching measured profile')
     return out
 
 
@@ -330,12 +365,13 @@ def _verified_profiles(lock, raw_lock, template, manifest, approval, api, env, v
     # requires their original authority, bytes and complete operation identity.
     release = lock['dualFlavorRelease']
     desc, _ = document(manifest, approval)
-    keys(desc, 'apiVersion sourceLockSHA256 controlCommit profiles')
+    fields = 'apiVersion sourceLockSHA256 controlCommit profiles'
+    keys(desc, fields + (' cpuPolicies' if desc.get('apiVersion') == BANDWIDTH else ''))
     entries = desc['profiles']
     parent = digest(raw_lock)
     version = desc['apiVersion']
     fixed = fixed_public is not None
-    require((version == FIXED_SITE and reader is not None if fixed else version in (MODE, CHOICES))
+    require((version == FIXED_SITE and reader is not None if fixed else version in (MODE, CHOICES, BANDWIDTH))
             and desc['sourceLockSHA256'] == parent and
             desc['controlCommit'] == lock['controlPlaneCommit'] == release['source']['controlPlaneCommit']
             and type(entries) is list and 1 <= len(entries) <= 32-len(STANDARD), 'Wrong base or profile count')
@@ -382,7 +418,7 @@ def _verified_profiles(lock, raw_lock, template, manifest, approval, api, env, v
                         docs['vm'][1], docs['pod'][1], fixed=fixed)
         pg, name = identity(full)
         token = f'{pg}/{name}'
-        if version == CHOICES:
+        if version in (CHOICES, BANDWIDTH):
             token += '/' + str(fixed_cpu(portable))
         check_unique(seen, dict(profile=token, plan=plan['operation_uuid'], compute=facts['compute'],
                                 project=accepted['project'], operation=accepted['operation'], nonce=entry['nonce'],
@@ -407,8 +443,9 @@ def _verified_profiles(lock, raw_lock, template, manifest, approval, api, env, v
                 'Invalid fixed additions')
         approved = {}
     else:
-        approved = measured_rows(version, [e['row'] for e in rows])
-        actual = measured_rows(version, measured)
+        policies = desc.get('cpuPolicies')
+        approved = measured_rows(version, [e['row'] for e in rows], policies)
+        actual = measured_rows(version, measured, policies)
         require(approved.keys() == actual.keys(), 'Site and portable selections differ')
     held_hashes = {}
     for (pg, name), full in actual.items():
@@ -533,7 +570,10 @@ def prepare(root, control, manifest, approval):
     catalog = release['profileSHA256']['profiles/standard-site/'+TEMPLATE]
     require(pinned(catalog) and digest((profile / TEMPLATE).read_bytes()) == catalog,
             'Base template changed during packaging')
-    data = encode(dict(apiVersion=version, baseSHA256=catalog, profiles=rows))
+    pool = dict(apiVersion=version, baseSHA256=catalog, profiles=rows)
+    if version == BANDWIDTH:
+        pool['cpuPolicies'] = desc['cpuPolicies']
+    data = encode(pool)
     with (profile / POOL).open('xb') as fd:
         fd.write(data)
     lock['qualifiedComputeProfiles'] = dict(apiVersion=version, parentLockSHA256=parent, poolSHA256=digest(data),
@@ -548,7 +588,7 @@ def bind_pool(lock, binding, catalog, pool):
     """Re-compute all identities after reopening, including optional sizing."""
     parent = {k:v for k,v in lock.items() if k != 'qualifiedComputeProfiles'}
     version = binding['apiVersion']
-    require(version == pool['apiVersion'] and version in (MODE, CHOICES) and pinned(binding['manifestSHA256'])
+    require(version == pool['apiVersion'] and version in (MODE, CHOICES, BANDWIDTH) and pinned(binding['manifestSHA256'])
             and digest(encode(pool)) == binding['poolSHA256']
             and digest(encode(parent)) == binding['parentLockSHA256']
             and binding['effectiveCatalogSHA256'] == canonical_sha(catalog)
@@ -568,12 +608,13 @@ def bind_pool(lock, binding, catalog, pool):
                 and not row['default_flavor'] and row['creation']['vm']['compact_boot']
                 and 'compute_sizing' not in row, 'Unqualified or repeated Compact row')
         claims = dict(profile=token)
-        if version == CHOICES:
+        if version in (CHOICES, BANDWIDTH):
             claims.update(profile=token+'/'+str(fixed_cpu(row)),
                           **{k:entry['originals'][k] for k in ('plan','vm','pod','birth','cpu')},
                           **{k:entry['sources'][k] for k in ('accepted','operation','sql')})
         check_unique(found, claims)
-    approved = measured_rows(version, [e['row'] for e in pool['profiles']])
+    require(('cpuPolicies' in pool) == (version == BANDWIDTH), 'Unexpected CPU authority')
+    approved = measured_rows(version, [e['row'] for e in pool['profiles']], pool.get('cpuPolicies'))
     require(len(approved) == binding['count'], 'Missing published profile')
     return approved
 

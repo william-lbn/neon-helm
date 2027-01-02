@@ -502,9 +502,9 @@ def fresh_catalog(profile, name, settings, qualification):
                 'Do not mix a sizing release and a qualification request')
         if settings.get('computeProfiles'):
             # A legacy pool covers only the original, unsized catalog.
-            from standard_compute_promotion import CHOICES, MODE
+            from standard_compute_promotion import BANDWIDTH, CHOICES, MODE
             binding = lock.get('qualifiedComputeProfiles', {})
-            require(binding.get('apiVersion') in (MODE, CHOICES) and
+            require(binding.get('apiVersion') in (MODE, CHOICES, BANDWIDTH) and
                     binding.get('effectiveCatalogSHA256') == canonical_sha(effective),
                     'Profile pool does not cover the active sizing approval')
     return effective

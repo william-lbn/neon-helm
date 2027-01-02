@@ -10,7 +10,7 @@ from standard_compute_compact_test import inputs
 from standard_compute_profiles import POOL, ROLES, canonical_sha, identity, select_profiles, site_row
 from standard_compute_promotion import (
     MODE, SOURCES, TEMPLATE, bind_pool, business_checksum, check_facts, check_outcome, check_unique, digest,
-    original, reconstruct, verify_package, CHOICES, measured_rows, _live_base, _reader_passed,
+    original, reconstruct, verify_package, BANDWIDTH, CHOICES, measured_rows, _live_base, _reader_passed,
 )
 from standard_release_profile import PLACEHOLDER, encode
 
@@ -194,6 +194,94 @@ class CompactChoice(unittest.TestCase):
     def row(cpu, pg=17, memory=1024):
         catalog, selected, material = inputs(pg, cpu, memory)
         return project(catalog, selected, material)[0]['releases'][-1]
+
+    @staticmethod
+    def grant(rows, step=250):
+        pg, name = identity(rows[0])
+        runner = rows[0]['creation']['vm']['runner_image'].split('@sha256:')[1]
+        cpus = sorted(r['bounds']['min_cpu_milli'] for r in rows)
+        return dict(postgresVersion=pg, id=name, runnerDigest=runner,
+                    automatic_cpu=dict(step_millicores=step, qualified_millicores=cpus, valid_for_seconds=7200))
+
+    def test_bandwidth_both_versions_and_user_default(self):
+        for pg in (17, 18):
+            rows = [self.row(n, pg) for n in (1000, 500, 750)]
+            grant = self.grant(rows)
+            key = identity(rows[0])
+            before = encode(rows)
+            fixed = measured_rows(CHOICES, rows)[key]
+            self.assertNotIn('automatic_cpu', fixed['compute_sizing'])
+            offer = measured_rows(BANDWIDTH, rows, [grant])[key]
+            grid = offer['compute_sizing'].pop('automatic_cpu')
+            self.assertEqual(grid, grant['automatic_cpu'])
+            self.assertEqual(offer, fixed)
+            grid['qualified_millicores'].clear()
+            self.assertEqual(encode(rows), before)
+            self.assertEqual(grant['automatic_cpu']['qualified_millicores'], [500, 750, 1000])
+
+    def test_bandwidth_release_step_is_explicit(self):
+        rows = [self.row(500), self.row(1000)]
+        grant = self.grant(rows, 500)
+        row = measured_rows(BANDWIDTH, rows, [grant])[identity(rows[0])]
+        self.assertEqual(row['compute_sizing']['automatic_cpu']['step_millicores'], 500)
+        with self.assertRaises(ValueError):
+            measured_rows(BANDWIDTH, rows, [self.grant(rows)])
+
+    def test_bandwidth_reject_missing_duplicate_and_wrong_authority(self):
+        rows = [self.row(500), self.row(750)]
+        grant = self.grant(rows)
+        for invalid in ([], [grant, grant], [dict(grant, postgresVersion=18)],
+                        [dict(grant, id='other')], [dict(grant, runnerDigest='a'*32+'b'*32)]):
+            with self.assertRaises(ValueError):
+                measured_rows(BANDWIDTH, rows, invalid)
+        for version in (MODE, CHOICES):
+            with self.assertRaises(ValueError):
+                measured_rows(version, rows, [grant])
+
+    def test_bandwidth_no_single_or_unmeasured_grant(self):
+        rows = [self.row(n) for n in (500, 750, 1000)]
+        grant = self.grant(rows)
+        for incomplete in (rows[:1], rows[1:], rows[::2], rows + rows[:1]):
+            with self.assertRaises(ValueError):
+                measured_rows(BANDWIDTH, incomplete, [grant])
+        for change in (dict(valid_for_seconds=0), dict(valid_for_seconds=True),
+                       dict(qualified_millicores=[500, 1000]), dict(step_millicores=0)):
+            invalid = dict(grant, automatic_cpu=dict(grant['automatic_cpu'], **change))
+            with self.assertRaises(ValueError):
+                measured_rows(BANDWIDTH, rows, [invalid])
+
+    def test_bandwidth_no_mixed_memory_or_carriers(self):
+        rows = [self.row(500), self.row(750)]
+        grant = self.grant(rows)
+        for field in ('kernel_image', 'runner_image'):
+            changed = deepcopy(rows)
+            changed[0]['creation']['vm'][field] += 'a'
+            with self.assertRaises(ValueError):
+                measured_rows(BANDWIDTH, changed, [grant])
+        rows[0]['bounds']['max_memory_mib'] += 1
+        with self.assertRaises(ValueError):
+            measured_rows(BANDWIDTH, rows, [grant])
+
+    def test_bandwidth_reopen_preserves_grid_and_approval(self):
+        template, _, _ = inputs()
+        lock = dict(controlPlaneCommit='a'*40, dualFlavorRelease=dict(
+            source=dict(controlPlaneCommit='a'*40), workloadImages=dict(apiWorker='api@sha256:'+'6'*64)))
+        rows = [self.row(500), self.row(750)]
+        approval, pool = binding(lock, template, rows[0])
+        approval['apiVersion'] = pool['apiVersion'] = BANDWIDTH
+        extra = deepcopy(pool['profiles'][0])
+        extra['row'] = rows[1]
+        for table in ('sources', 'originals'):
+            extra[table] = {k:digest(k.encode()) for k in extra[table]}
+        pool['profiles'].append(extra)
+        grant = self.grant(rows)
+        pool['cpuPolicies'] = [grant]
+        approval['poolSHA256'] = digest(encode(pool))
+        result = bind_pool(lock, approval, template, pool)[identity(rows[0])]
+        self.assertEqual(result['compute_sizing']['automatic_cpu'], grant['automatic_cpu'])
+        grant['automatic_cpu']['valid_for_seconds'] += 1
+        with self.assertRaises(ValueError):
+            bind_pool(lock, approval, template, pool)
 
     def test_contiguous_measured_values_only(self):
         for pg in (17, 18):

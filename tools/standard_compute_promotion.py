@@ -562,6 +562,59 @@ def site_candidate(lock_path, manifest, public_raw, *, origin, approval, verifie
     return candidate
 
 
+def _renew_compact(public, verified, changes):
+    """Keep the public identity and wiring. Consume only fresh private qualifications."""
+    from standard_guest_successor import native
+
+    count = len(public['releases'])
+    require(type(changes) is list and changes and
+            encode(dict(verified, releases=verified['releases'][:count])) == encode(public),
+            'The measured catalog must extend the original site')
+    fresh = verified['releases'][count:]
+    slots = {identity(row): i for i, row in enumerate(public['releases'])}
+    trials = {identity(row): row for row in fresh}
+    require(len(slots) == count and len(trials) == len(fresh) == len(changes)
+            and not slots.keys() & trials.keys(), 'Ambiguous Guest replacement')
+    result = deepcopy(public)
+    used = set()
+    for item in changes:
+        keys(item, 'postgresVersion id trial previousSHA256')
+        pg = positive(item['postgresVersion'])
+        target, source = (pg, item['id']), (pg, item['trial'])
+        require(target in slots and target not in STANDARD and target not in used and source in trials,
+                'Missing or duplicate Guest qualification')
+        used.add(target)
+        current = result['releases'][slots[target]]
+        qualified = deepcopy(trials.pop(source))
+        old, new = current['creation'], qualified['creation']
+        require(current['default_flavor'] is False and old['vm'].get('compact_boot')
+                and 'runner_envelope' not in old['vm']
+                and pinned(item['previousSHA256']) and canonical_sha(current) == item['previousSHA256'],
+                'Expected the reviewed Compact profile without an image-bound Runner envelope')
+        before, after = native(current), native(qualified)
+        require(image(old['image'])[0] == image(new['image'])[0] and old['image'] != new['image']
+                and before['pg_major'] == after['pg_major'] == pg
+                and all(pinned(v['build_manifest_sha256']) for v in (before, after)),
+                'Invalid Guest predecessor or measured image')
+        # Compare the full wire projection, including all policy ceilings, sizing,
+        # init helpers, kernel, Runner, qualifier, lease pool and credentials.
+        new['flavor_id'] = item['id']
+        old['image'] = new['image']
+        before['build_manifest_sha256'] = after['build_manifest_sha256']
+        require(encode(current) == encode(qualified), 'Guest refresh cannot alter the user contract')
+    return result
+
+
+def renew_site_guests(lock_path, manifest, public_raw, *, origin, approval, verifier, reader, changes):
+    """Refresh an approved set of existing profiles after ordinary site admission."""
+    require(document(manifest, approval)[0]['apiVersion'] == BANDWIDTH,
+            'Expected measured Compact CPU policies')
+    verified = site_candidate(lock_path, manifest, public_raw, origin=origin, approval=approval,
+                              verifier=verifier, reader=reader)
+    public = json.loads(public_raw, object_pairs_hook=require_document)
+    return _renew_compact(public, verified, changes)
+
+
 def prepare(root, control, manifest, approval):
     """Bind an independently pinned, private manifest to the unmodified source lock."""
     lock_path = root / 'standard-source-lock.json'

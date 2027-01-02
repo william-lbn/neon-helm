@@ -407,6 +407,68 @@ class LiveProfileInput(unittest.TestCase):
         values['contract']['candidateSHA256'] = digest(binary)
         return public, values, choice, material
 
+    def successor(self, pg=17):
+        from standard_guest_successor import native
+        public, *_ = self.expanded(pg)
+        row = public['releases'][-1]
+        candidate = deepcopy(public)
+        measured = deepcopy(row)
+        c = measured['creation']
+        c['flavor_id'] = 'measured'
+        old = c['image']
+        c['image'] = old[:-64] + ('a' if old[-1] != 'a' else 'b') * 64
+        native(measured)['build_manifest_sha256'] = 'f' * 64
+        candidate['releases'].append(measured)
+        return public, candidate, [dict(postgresVersion=pg, id=identity(row)[1], trial='measured',
+                                        previousSHA256=canonical_sha(row))]
+
+    def test_renew_keeps_order_and_user_identity(self):
+        from standard_compute_promotion import _renew_compact
+        for pg in (17, 18):
+            site, measured, changes = self.successor(pg)
+            original = encode([site, measured])
+            result = _renew_compact(site, measured, changes)
+            self.assertEqual(original, encode([site, measured]))
+            self.assertEqual(result['releases'][:-1], site['releases'][:-1])
+            self.assertEqual(identity(result['releases'][-1]), identity(site['releases'][-1]))
+            self.assertEqual(result['releases'][-1]['creation']['image'],
+                             measured['releases'][-1]['creation']['image'])
+
+    def test_renew_rejects_stale_or_wrong_identity(self):
+        from standard_compute_promotion import _renew_compact
+        site, verified, changes = self.successor()
+        for update in [dict(previousSHA256='0'*64), dict(postgresVersion=18), dict(id='standard'),
+                       dict(trial='prior-fixed'), dict(id='missing')]:
+            with self.assertRaises(ValueError):
+                _renew_compact(site, verified, [dict(changes[0], **update)])
+
+    def test_renew_rejects_budget_wiring_and_runtime_changes(self):
+        from standard_compute_promotion import _renew_compact
+        for field in ('placement', 'runner_image', 'kernel_image', 'compact_boot', 'runner_pod_resources'):
+            site, verified, changes = self.successor()
+            del verified['releases'][-1]['creation']['vm'][field]
+            with self.assertRaises(ValueError):
+                _renew_compact(site, verified, changes)
+
+    def test_renew_rejects_unreviewed_profiles(self):
+        from standard_compute_promotion import _renew_compact
+        site, verified, changes = self.successor()
+        rows = verified['releases']
+        for delta in ([], rows[-1:]*2, [site['releases'][-1]]):
+            with self.assertRaises(ValueError):
+                _renew_compact(site, dict(verified, releases=rows[:-1]+delta), changes)
+        with self.assertRaises(ValueError):
+            _renew_compact(site, verified, changes * 2)
+
+    def test_renew_rejects_foreign_repository_and_noop(self):
+        from standard_compute_promotion import _renew_compact
+        site, verified, changes = self.successor()
+        for image in (site['releases'][-1]['creation']['image'],
+                      'other.invalid/' + verified['releases'][-1]['creation']['image']):
+            verified['releases'][-1]['creation']['image'] = image
+            with self.assertRaises(ValueError):
+                _renew_compact(site, verified, changes)
+
     def test_grid_keeps_coexisting_fixed_options(self):
         from standard_compute_profiles import validate_additions
         from standard_compute_promotion import _fixed_retained

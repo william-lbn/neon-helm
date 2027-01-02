@@ -111,3 +111,89 @@ class HandoffTest(unittest.TestCase):
     def test_recorded_keeps_the_supplied_receipt(self):
         self.assertRaises(ValueError, handoff.check_recorded, self.transition, result("original_recorded", self.capture))
         self.assertRaises(ValueError, handoff.check_recorded, self.transition, result("claimed_once", self.transition))
+
+    def run_dispatch(self, calls, stop=None):
+        def control(mode, data):
+            calls.append(mode)
+            self.assertEqual(data, self.transition)
+            if mode == stop:
+                return result("reserved", self.capture)
+            return result({"reserve": "reserved", "claim": "claimed_once"}[mode], data)
+
+        def owner(args, data):
+            calls.append(args[0])
+            self.assertEqual(json.loads(data), self.old)
+            if args == ("plan",):
+                return self.report("plan", self.old)
+            self.assertEqual(args, ("apply", self.plan))
+            if stop == "apply":
+                raise TimeoutError("private transport diagnostic")
+            return b""
+
+        return handoff.dispatch_once(self.capture, result("archived", self.capture),
+                                     self.transition, wire(**self.old), control=control, owner=owner)
+
+    def test_apply_does_not_settle(self):
+        calls = []
+        self.assertIsNone(self.run_dispatch(calls))
+        self.assertEqual(calls, ["plan", "reserve", "claim", "apply"])
+
+    def test_bad_reservation_stops_before_claim(self):
+        calls = []
+        self.assertRaises(ValueError, self.run_dispatch, calls, "reserve")
+        self.assertEqual(calls, ["plan", "reserve"])
+
+    def test_bad_claim_stops_before_apply(self):
+        calls = []
+        self.assertRaises(ValueError, self.run_dispatch, calls, "claim")
+        self.assertEqual(calls, ["plan", "reserve", "claim"])
+
+    def test_ambiguous_apply_stops_and_redacts(self):
+        calls = []
+        with self.assertRaises(handoff.RecoveryUnconfirmed) as exc:
+            self.run_dispatch(calls, "apply")
+        self.assertIsNone(exc.exception.__context__)
+        self.assertEqual(str(exc.exception), "apply")
+        self.assertEqual(calls, ["plan", "reserve", "claim", "apply"])
+
+    def test_inspection_can_only_read(self):
+        calls = []
+        observed = self.report("original_confirmed", self.next)
+
+        def owner(args, data):
+            calls.append((args, data))
+            return observed
+
+        result_bytes = handoff.inspect_original(self.capture, self.transition, self.prepared, self.request, owner=owner)
+        self.assertEqual(result_bytes, observed)
+        self.assertEqual(calls, [(("inspect", self.plan), self.request)])
+
+    def test_resume_never_reissues_settlement(self):
+        calls = []
+
+        def control(mode, payload):
+            calls.append(mode)
+            return result("original_recorded", payload)
+
+        handoff.record_original(self.capture, self.transition, self.prepared, self.request,
+                                self.report("original_confirmed", self.next), control=control, read_only=True)
+        self.assertEqual(calls, ["recorded"])
+
+    def test_no_settlement_from_immediate_reply(self):
+        calls = []
+        self.assertRaises(ValueError, handoff.record_original, self.capture, self.transition,
+                          self.prepared, self.request, self.report("owner_serving", self.next),
+                          control=lambda *args: calls.append(args), read_only=False)
+        self.assertEqual(calls, [])
+
+    def test_settlement_timeout_never_retries(self):
+        calls = []
+
+        def control(mode, payload):
+            calls.append(mode)
+            raise TimeoutError("private response")
+
+        self.assertRaises(handoff.RecoveryUnconfirmed, handoff.record_original, self.capture,
+                          self.transition, self.prepared, self.request, self.report("original_confirmed", self.next),
+                          control=control, read_only=False)
+        self.assertEqual(calls, ["settle"])

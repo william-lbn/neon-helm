@@ -177,3 +177,53 @@ def settlement(capture, transition, prepared, inspector_input, inspected):
 def check_recorded(payload, response):
     """Metadata settlement alone does not demonstrate SQL availability."""
     _status(response, "original_recorded", payload)
+
+
+class RecoveryUnconfirmed(RuntimeError):
+    """Restricted operation stage only. Never surface transport payloads."""
+
+
+def _invoke(stage, call, *args):
+    try:
+        return call(*args)
+    except Exception:
+        # The caller must use the original durable intent for reconciliation.
+        # Do not include a credential, journal, or exception chain in diagnostics.
+        pass
+    raise RecoveryUnconfirmed(stage)
+
+
+def dispatch_once(capture, archived, transition, original, *, control, owner):
+    """Submit only the original closed Owner intent, once per durable claim.
+
+    The site runner supplies authenticated, deadline-bound transports. It must
+    persist the original inputs and never retry a write after a lost reply.
+    """
+    _status(archived, "archived", capture)
+    item, target = _original(capture, transition)
+    _require(_target(_load(original, _TARGET, 4096)) == target)
+    planned = _invoke("plan", owner, ("plan",), original)
+    body = prepare_reservation(capture, archived, transition, original, planned)
+    reserved = _invoke("reserve", control, "reserve", body)
+    _status(reserved, "reserved", body)
+    claimed = _invoke("claim", control, "claim", body)
+    plan, request = owner_dispatch(capture, body, reserved, claimed)
+    _require(plan == item["plan_sha256"])
+    # Even an affirmative apply response is not evidence for settlement.
+    _invoke("apply", owner, ("apply", plan), request)
+
+
+def inspect_original(capture, transition, prepared, inspector_input, *, owner):
+    """After apply or an ambiguous reply, only inspect the original intent."""
+    plan, body = inspection_request(capture, transition, prepared, inspector_input)
+    observed = _invoke("inspect", owner, ("inspect", plan), body)
+    settlement(capture, transition, prepared, inspector_input, observed)
+    return observed
+
+
+def record_original(capture, transition, prepared, inspector_input, inspected, *, control, read_only):
+    """Commit once or reconcile an ambiguous settlement with a read only."""
+    _require(type(read_only) is bool)
+    payload = settlement(capture, transition, prepared, inspector_input, inspected)
+    mode = "recorded" if read_only else "settle"
+    check_recorded(payload, _invoke(mode, control, mode, payload))

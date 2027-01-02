@@ -227,3 +227,79 @@ def record_original(capture, transition, prepared, inspector_input, inspected, *
     payload = settlement(capture, transition, prepared, inspector_input, inspected)
     mode = "recorded" if read_only else "settle"
     check_recorded(payload, _invoke(mode, control, mode, payload))
+
+
+_INSPECT = "control-recovery-inspect"
+_CONTROL = "control-recovery-transition"
+_OWNER = "dsga-service-recovery"
+
+
+def _component(value):
+    _require(type(value) is str and len(value) <= 63
+             and re.fullmatch("[a-z0-9]([-a-z0-9]*[a-z0-9])?", value))
+    return value
+
+
+def command_container(role, image, arguments, *, user, database=None, timeout=None,
+                      actor=None, socket_name=None):
+    """Build the single command for a private, non-restarting recovery Pod.
+
+    The installer supplies release-bound images, validated Volume sources,
+    resource limits, identities and deadlines. Bind only the listed volumes.
+    Deliver the request on stdin after matching the Pod UID, never in the
+    manifest. Do not replay a command on an ambiguous attach.
+    """
+    _require(type(arguments) is tuple and all(type(a) is str for a in arguments))
+    _require(type(user) is int and 0 <= user < 1 << 31)
+    _require(type(image) is str and len(image) <= 512 and
+             re.fullmatch(r"[a-z0-9][-a-z0-9.]*(:[0-9]+)?(/[a-z0-9][a-z0-9._-]*)+@sha256:[0-9a-f]{64}", image))
+    _require(role in (_CONTROL, _INSPECT, _OWNER))
+    env, mounts = [], []
+
+    def variable(name, value):
+        env.append(dict(name=name, value=value))
+
+    def mount(name, path, writable=False):
+        mounts.append(dict(name=name, mountPath=path, readOnly=not writable))
+
+    if role == _OWNER:
+        _require(database is None and timeout is None and actor is None)
+        _require(type(socket_name) is str and re.fullmatch(r"[A-Za-z0-9_][-A-Za-z0-9_.]*", socket_name))
+        socket = "/run/owner/" + socket_name
+        _require(len(socket) < 108)
+        _require(arguments == ("plan",) or
+                 len(arguments) == 2 and arguments[0] in ("apply", "inspect"))
+        if len(arguments) == 2:
+            _hash(arguments[1])
+            mount("owner-evidence", "/run/evidence", arguments[0] == "apply")
+            variable("DSGA_RECOVERY_EVIDENCE_DIR", "/run/evidence")
+        mount("owner-control", "/run/owner")
+        variable("DSGA_CONTROL_SOCKET", socket)
+    else:
+        _require(socket_name is None and user > 0 and type(timeout) is int and 0 < timeout <= (2**63-1)//10**9)
+        _require(type(database) is tuple and len(database) == 2)
+        secret, key = database
+        _require(type(secret) is str and len(secret) <= 253 and all(_component(s) for s in secret.split(".")))
+        _require(type(key) is str and len(key) <= 253 and re.fullmatch(r"[A-Za-z0-9_.-]+", key)
+                 and key != "." and not key.startswith(".."))
+        ref = dict(name=secret, key=key, optional=False)
+        env.append(dict(name="NEON_V2_DATABASE_URL", valueFrom=dict(secretKeyRef=ref)))
+        if role == _INSPECT:
+            _require(not arguments and actor is None)
+            variable("NEON_DSGA_INSPECTION_TIMEOUT", str(timeout) + "s")
+        else:
+            _require(len(arguments) == 1 and arguments[0] in
+                     ("archive", "reserve", "claim", "prepare-inspection", "settle", "recorded"))
+            _id(actor)
+            _require("$" not in actor)
+            variable("NEON_DSGA_RECOVERY_TIMEOUT", str(timeout) + "s")
+            variable("NEON_DSGA_RECOVERY_ACTOR_ID", actor)
+            variable("NEON_DSGA_RECOVERY_ARCHIVE", "/run/archive")
+            mount("control-archive", "/run/archive", arguments[0] in ("archive", "prepare-inspection"))
+            mount("control-identity", "/var/run/secrets/kubernetes.io/serviceaccount")
+    security = dict(runAsUser=user, runAsGroup=user, runAsNonRoot=user != 0,
+                    readOnlyRootFilesystem=True, allowPrivilegeEscalation=False,
+                    capabilities=dict(drop=["ALL"]), seccompProfile=dict(type="RuntimeDefault"))
+    return dict(name=role, image=image, command=["/usr/bin/" + role], args=list(arguments),
+                securityContext=security, env=env, volumeMounts=mounts,
+                stdin=True, stdinOnce=True, tty=False)

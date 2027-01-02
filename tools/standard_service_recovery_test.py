@@ -197,3 +197,66 @@ class HandoffTest(unittest.TestCase):
                           self.transition, self.prepared, self.request, self.report("original_confirmed", self.next),
                           control=control, read_only=False)
         self.assertEqual(calls, ["settle"])
+
+    def command(self, name, args, **kwargs):
+        return handoff.command_container(name, "registry.example.org:5000/neon/" + name + "@sha256:" +
+                                         sha(name.encode()), args, **kwargs)
+
+    def test_owner_readonly_plan(self):
+        c = self.command("dsga-service-recovery", ("plan",), user=0, socket_name="control.sock")
+        self.assertEqual(c["volumeMounts"], [dict(name="owner-control", mountPath="/run/owner", readOnly=True)])
+        self.assertEqual(c["env"], [dict(name="DSGA_CONTROL_SOCKET", value="/run/owner/control.sock")])
+        self.assertTrue(c["stdinOnce"] and c["stdin"] and not c["tty"])
+        self.assertEqual(c["securityContext"]["capabilities"], dict(drop=["ALL"]))
+
+    def test_owner_evidence_write_only_during_apply(self):
+        for mode in ("apply", "inspect"):
+            c = self.command("dsga-service-recovery", (mode, self.plan), user=0, socket_name="o.sock")
+            self.assertEqual({v["name"]: v["readOnly"] for v in c["volumeMounts"]},
+                             {"owner-evidence": mode != "apply", "owner-control": True})
+            self.assertEqual(c["args"], [mode, self.plan])
+            self.assertNotIn("NEON_V2_DATABASE_URL", json.dumps(c))
+
+    def test_owner_rejects_cross_role_arguments(self):
+        for arg in (("apply",), ("apply", "x"), ("claim", self.plan), ("plan", self.plan), ()):
+            self.assertRaises(ValueError, self.command, "dsga-service-recovery", arg,
+                              user=0, socket_name="o.sock")
+        for extra in (dict(database=("db", "dsn")), dict(timeout=12), dict(actor="owner")):
+            self.assertRaises(ValueError, self.command, "dsga-service-recovery", ("plan",),
+                              user=0, socket_name="o.sock", **extra)
+
+    def test_owner_forbids_socket_escape(self):
+        for p in (None, "", ".", "..", "/tmp/sock", "../../sock", "x/y", "x$(TOKEN)", "x"*98):
+            self.assertRaises(ValueError, self.command, "dsga-service-recovery", ("plan",),
+                              user=0, socket_name=p)
+
+    def test_observer_only_receives_dsn_reference(self):
+        c = self.command("control-recovery-inspect", (), user=405, timeout=28, database=("metadata.db", "database_url"))
+        self.assertFalse(c["volumeMounts"])
+        actual = {v["name"]:v for v in c["env"]}
+        self.assertEqual(actual["NEON_DSGA_INSPECTION_TIMEOUT"]["value"], "28s")
+        self.assertEqual(actual["NEON_V2_DATABASE_URL"]["valueFrom"]["secretKeyRef"],
+                         dict(name="metadata.db", key="database_url", optional=False))
+        self.assertTrue(c["securityContext"]["runAsNonRoot"])
+
+    def test_control_archive_access(self):
+        for stage in ("archive", "reserve", "claim", "prepare-inspection", "settle", "recorded"):
+            c = self.command("control-recovery-transition", (stage,), actor="operator_1", user=317,
+                             timeout=91, database=("private", "URL"))
+            access = {v["name"]: v["readOnly"] for v in c["volumeMounts"]}
+            self.assertEqual(access, {"control-identity":True, "control-archive":stage not in ("archive", "prepare-inspection")})
+            self.assertTrue(c["securityContext"]["readOnlyRootFilesystem"])
+            self.assertFalse(c["securityContext"]["allowPrivilegeEscalation"])
+
+    def test_control_rejects_injected_input(self):
+        good = dict(actor="operator", user=24, timeout=77, database=("tenant", "DSN"))
+        for changes in (dict(socket_name="other"), dict(timeout=0), dict(user=0), dict(user=True),
+                        dict(actor="$(NEON_V2_DATABASE_URL)"), dict(database=("x", "..")), dict(database=("a/../b", "url"))):
+            self.assertRaises(ValueError, self.command, "control-recovery-transition", ("archive",), **(good | changes))
+        self.assertRaises(ValueError, self.command, "control-recovery-transition", ("plan",), **good)
+        self.assertRaises(ValueError, self.command, "control-recovery-inspect", (), **good)
+
+    def test_command_rejects_tag_and_incomplete_digest(self):
+        for image in ("local:latest", "reg/repo:canary", "reg/repo@sha256:55", "reg/repo@sha256:" + "X"*64):
+            self.assertRaises(ValueError, handoff.command_container, "dsga-service-recovery", image,
+                              ("plan",), user=0, socket_name="test.sock")

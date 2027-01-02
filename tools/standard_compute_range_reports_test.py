@@ -1,6 +1,6 @@
 import unittest
 
-from compute_range_reports import ceiling_window, report_slice, verify_slice
+from standard_compute_range_reports import ceiling_window, report_slice, verify_slice
 
 
 def point(ms, **kw):

@@ -93,6 +93,8 @@ const allowedPython = new Set([
   'tools/standard_compute_ordinary_test.py',
   'tools/standard_compute_pilot_schema_test.py',
   'tools/standard_compute_pilot_test.py',
+  'tools/standard_compute_range_reports.py',
+  'tools/standard_compute_range_reports_test.py',
   'tools/standard_compute_profiles.py',
   'tools/standard_compute_profiles_test.py',
   'tools/standard_compute_sizing.py',

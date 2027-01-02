@@ -129,8 +129,14 @@ def check_facts(entry, row, plan, facts):
             'Original Runner, VM or native PG measurements differ')
 
 
-def reconstruct(template, public, values, entry, material):
-    check_base(template, public)
+def reconstruct(template, public, values, entry, material, *, active_raw=None):
+    if active_raw is None:
+        check_base(template, public)
+    else:
+        # Only site admission supplies the independently pinned, complete wire document.
+        require(json.loads(active_raw, object_pairs_hook=require_document) == public,
+                'Qualification used a different site catalog')
+        check_base(template, _standard_rows(public))
     contract = values['contract']
     selection = dict(id=entry['id'], postgresVersion=entry['postgresVersion'], region=contract['region'])
     actual, binding = project(public, selection, material)
@@ -360,7 +366,7 @@ def verify_control(api, folder, env, sources, all_rows, *, reader=None, fixed=Fa
             == ['run', 'pass'], 'Control parser did not verify the original record')
 
 
-def _verified_profiles(lock, raw_lock, template, manifest, approval, api, env, verifier, reader, tmp, *, fixed_public=None):
+def _verified_profiles(lock, raw_lock, template, manifest, approval, api, env, verifier, reader, tmp, *, fixed_public=None, active_raw=None):
     # One verifier for the package and the active site. Reusing measurements
     # requires their original authority, bytes and complete operation identity.
     release = lock['dualFlavorRelease']
@@ -410,7 +416,10 @@ def _verified_profiles(lock, raw_lock, template, manifest, approval, api, env, v
         else:
             pin = item['sources']['material']['sha256']
             material = released(proof['material'][0], pin, dict(compactReleaseSHA256=pin, sourceLockSHA256=parent))
-            portable, full = reconstruct(template, public, values, item, material)
+            if active_raw is not None:
+                require(version == BANDWIDTH and proof['public'][2] == active_raw,
+                        'CPU measurements do not belong to this installed catalog')
+            portable, full = reconstruct(template, public, values, item, material, active_raw=active_raw)
         facts = json.loads(offline([str(verifier)], api, env, encode(dict(
             {k:v[1] for k,v in docs.items() if k != 'plan'}, nonce=entry['nonce']))), object_pairs_hook=require_document)
         check_facts(item, full, plan, facts)
@@ -476,18 +485,27 @@ def _proof_program(path, pin):
     return str(path)
 
 
-def _live_base(raw, catalog):
+def _standard_rows(public):
+    return dict(public, releases=[r for r in public['releases'] if identity(r) in STANDARD])
+
+
+def _live_base(raw, catalog, *, carry=False):
     """Translate image prefixes for the portability check, keeping all measured limits."""
     public = json.loads(raw, object_pairs_hook=require_document)
     require(pinned(catalog) and digest(raw) == catalog, 'Active catalog changed')
-    source = public['releases']
+    if carry:
+        # Preserve existing site-only extensions verbatim. They cannot become parents
+        # or authorize an additional deployment through a portable release lock.
+        _fixed_retained(public)
+    parents = _standard_rows(public) if carry else public
+    source = parents['releases']
     require(len(source) == len(STANDARD) and {identity(r) for r in source} == STANDARD,
             'Already extended or incomplete catalog')
-    template = deepcopy(public)
+    template = deepcopy(parents)
     template['releases'] = [
         relocate(row, image(row['creation']['image'])[0].rsplit('/', 1)[0] + '/', PLACEHOLDER)
         for row in source]
-    check_base(template, public)
+    check_base(template, parents)
     return public, template
 
 
@@ -512,6 +530,7 @@ def site_candidate(lock_path, manifest, public_raw, *, origin, approval, verifie
             'Different active control or qualification carrier')
     original_manifest, _ = document(manifest, approval)
     fixed = original_manifest['apiVersion'] == FIXED_SITE
+    carry = original_manifest['apiVersion'] == BANDWIDTH
     if fixed:
         require(pinned(origin['catalogSHA256']) and digest(public_raw) == origin['catalogSHA256'],
                 'Active fixed catalog changed')
@@ -519,15 +538,16 @@ def site_candidate(lock_path, manifest, public_raw, *, origin, approval, verifie
         template = None
         base_hash, carried = _fixed_retained(public)
     else:
-        public, template = _live_base(public_raw, origin['catalogSHA256'])
-        base_hash, carried = canonical_sha(public), {}
+        public, template = _live_base(public_raw, origin['catalogSHA256'], carry=carry)
+        base_hash, carried = _fixed_retained(public) if carry else (canonical_sha(public), {})
     proof = _proof_program(verifier, origin['proofSHA256'])
     controller = _proof_program(reader, origin['readerSHA256'])
     env = dict(LANG='C', HOME='/', TZ='UTC', GOMAXPROCS='2')
     with TemporaryDirectory() as tmp:
         observed = _verified_profiles(lock, raw, template, manifest, approval,
                                       Path(tmp), env, proof, controller, tmp,
-                                      fixed_public=public_raw if fixed else None)
+                                      fixed_public=public_raw if fixed else None,
+                                      active_raw=public_raw if carry else None)
     _, _, _, retained, additions, candidate = observed
     require(canonical_sha(retained) == canonical_sha(public)
             and document(lock_path, origin['lockSHA256'])[1] == raw

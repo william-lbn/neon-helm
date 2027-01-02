@@ -394,6 +394,60 @@ class CompactChoice(unittest.TestCase):
 class LiveProfileInput(unittest.TestCase):
     """Only file and value contracts. Real programs and birth evidence stay on the cluster."""
 
+    @staticmethod
+    def expanded(pg):
+        _, public, values, choice, material = example(pg)
+        trial = json.loads(values['candidateJSON'])
+        retained = deepcopy(trial['releases'][-1])
+        retained['creation']['flavor_id'] = 'prior-fixed'
+        public['releases'].append(retained)
+        trial['releases'].insert(-1, deepcopy(retained))
+        binary = encode(trial)
+        values['candidateJSON'] = binary.decode()
+        values['contract']['candidateSHA256'] = digest(binary)
+        return public, values, choice, material
+
+    def test_grid_keeps_coexisting_fixed_options(self):
+        from standard_compute_profiles import validate_additions
+        from standard_compute_promotion import _fixed_retained
+        for pg in (17, 18):
+            public, values, choice, material = self.expanded(pg)
+            raw = encode(public)
+            held, template = _live_base(raw, digest(raw), carry=True)
+            _, row = reconstruct(template, held, values, choice, material, active_raw=raw)
+            self.assertEqual(len(template['releases']), len(public['releases']) - 1)
+            self.assertEqual(len(row['creation']['vm']['placement']['allowed_node_names']), 2)
+            base, pins = _fixed_retained(public)
+            pins[f"{pg}/{choice['id']}"] = canonical_sha(row)
+            binding = dict(retainedBaseSHA256=base, retainedRowsSHA256=pins)
+            candidate = dict(held, releases=held['releases'] + [row])
+            validate_additions(binding, public, candidate)
+            self.assertEqual(encode(held), raw)
+            with self.assertRaises(ValueError):
+                _live_base(raw, digest(raw))
+            with self.assertRaises(ValueError):
+                reconstruct(template, held, values, choice, material)
+
+    def test_grid_rejects_foreign_original(self):
+        public, values, choice, material = self.expanded(17)
+        raw = encode(public)
+        held, template = _live_base(raw, digest(raw), carry=True)
+        held['releases'][-1]['bounds']['max_cpu_milli'] += 1
+        with self.assertRaises(ValueError):
+            reconstruct(template, held, values, choice, material, active_raw=raw)
+        with self.assertRaises(ValueError):
+            _live_base(encode(held), digest(raw), carry=True)
+        with self.assertRaises(ValueError):
+            reconstruct(template, held, values, choice, material, active_raw=encode(held))
+
+    def test_grid_rejects_duplicate_existing_offer(self):
+        public, *_ = self.expanded(18)
+        rows = public['releases']
+        for altered in (rows + rows[-1:], rows[1:], rows + rows[:1]):
+            raw = encode(dict(public, releases=altered))
+            with self.assertRaises(ValueError):
+                _live_base(raw, digest(raw), carry=True)
+
     def test_round_trip_uses_the_whole_placement_pool(self):
         _, public, values, choice, material = example()
         raw = encode(public)

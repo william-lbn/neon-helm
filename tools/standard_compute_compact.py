@@ -9,7 +9,7 @@ import re
 from standard_business_flavor import validate_flavor
 from standard_cache_capacity import GRANULE, MAX_BYTES
 from standard_compute_profiles import MIB, identity, valid_runner_memory
-from standard_compute_sizing import QUANTUM
+from standard_compute_sizing import QUANTUM, _bounds, _cpu_steps, _runner
 from standard_release_profile import document, pinned, require
 
 REQUEST = "neon-shared-compact-compute-pilot/v1"
@@ -369,6 +369,32 @@ def native_budget(spec, native, assembly):
     return policy
 
 
+def _standard_source(row):
+    """Accept installed ordinary parents, never inherit their CPU grants."""
+    vm = row["creation"]["vm"]
+    version = positive(vm["protocol_version"])
+    if version == 5:
+        return "runtime_contract_version" not in vm
+    if version != 6 or "compute_sizing" not in row or vm.get("runtime_contract_version") != 1:
+        return False
+    sizing = row["compute_sizing"]
+    require(type(sizing) is dict and {"default_bounds", "runner_floor"} <= sizing.keys()
+            and not sizing.keys() - {"default_bounds", "runner_floor", "automatic_cpu"},
+            "Missing or unknown committed parent sizing")
+    lo, hi, low, high = _bounds(row["bounds"])
+    left, right, first, last = _bounds(sizing["default_bounds"])
+    floor = _runner(sizing["runner_floor"], lo, low)
+    top = _runner(vm["runner_pod_resources"], hi, high)
+    limits = vm["resource_limits"]
+    if "automatic_cpu" in sizing:
+        _cpu_steps(sizing["automatic_cpu"], row["bounds"])
+    return (positive(vm["runtime_contract_version"]) == 1 and lo <= left <= right <= hi
+            and low <= first <= last <= high and (left == right or "automatic_cpu" in sizing)
+            and floor[0] == floor[1] <= top[0] == top[1] <= 64000
+            and decimal(limits["system_memory_max_bytes"]) < decimal(limits["outside_upper_bytes"])
+            and limits["huge_pools"] and all(p["pages"] == "0" for p in limits["huge_pools"]))
+
+
 def project(catalog, selection, material):
     release, assembly, pin = material
     spec = release["shape"]
@@ -391,8 +417,8 @@ def project(catalog, selection, material):
     guest = vm["generic_guest"]
     supply = guest["supply"]
     require(c["native_bootstrap_version"] == 3 and c["retained_catalog"] is True and
-            vm["protocol_version"] == 5 and vm["architecture"] == "amd64" and
-            not ({"compact_boot", "private_prewarm", "runtime_contract_version", "runner_envelope"} & vm.keys())
+            _standard_source(row) and vm["architecture"] == "amd64" and
+            not ({"compact_boot", "private_prewarm", "runner_envelope"} & vm.keys())
             and guest["protocol_version"] == 2 and supply["protocol_version"] == supply["qualified_birth_version"] == 1
             and not ({"cache_allocation", "huge_pool_ceiling"} & supply.keys())
             and guest["policy_templates"]["protocol_version"] == 1 and vm["runner_image"] == release["runner"]

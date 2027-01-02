@@ -223,6 +223,68 @@ class CompactRelease(unittest.TestCase):
             with self.assertRaises(ValueError):
                 project(base, choice, material)
 
+    @staticmethod
+    def committed_parent(pg=17):
+        from standard_compute_ordinary_test import committed_offer
+        from standard_compute_ordinary import COMMITTED_CONTRACT, ordinary_row
+        base, choice, material = inputs(pg)
+        row, = (r for r in base["releases"] if r["creation"]["postgres_version"] == pg
+                and r["creation"]["flavor_id"] == "standard")
+        offer = committed_offer(row)
+        parent = ordinary_row(row, offer, offer["default_bounds"], contract=COMMITTED_CONTRACT)
+        base["releases"][base["releases"].index(row)] = parent
+        bounds = parent["bounds"]
+        lo, hi = bounds["min_cpu_milli"], bounds["max_cpu_milli"]
+        parent["compute_sizing"]["automatic_cpu"] = dict(step_millicores=hi-lo,
+                qualified_millicores=[lo, hi], valid_for_seconds=60)
+        return base, choice, material, parent
+
+    def test_parent_grid_never_grants_elasticity_to_a_trial(self):
+        for pg in (17, 18):
+            base, choice, material, parent = self.committed_parent(pg)
+            before = deepcopy(base)
+            projected, _ = project(base, choice, material)
+            self.assertEqual(projected["releases"][:-1], before["releases"])
+            self.assertEqual(base, before)
+            self.assertNotIn("compute_sizing", projected["releases"][-1])
+            del parent["compute_sizing"]["automatic_cpu"]
+            self.assertNotIn("compute_sizing", project(base, choice, material)[0]["releases"][-1])
+
+    def test_parent_unsupported_runtime_and_unbacked_resources(self):
+        for change in ("protocol", "contract", "floor", "ceiling", "outside", "pages", "grid", "sizing", "default"):
+            base, choice, material, parent = self.committed_parent()
+            vm = parent["creation"]["vm"]
+            sizing = parent["compute_sizing"]
+            limits = vm["resource_limits"]
+            if change == "protocol":
+                vm["protocol_version"] += 1
+            elif change == "contract":
+                del vm["runtime_contract_version"]
+            elif change == "floor":
+                sizing["runner_floor"]["cpu_limit_milli"] += 1
+            elif change == "ceiling":
+                vm["runner_pod_resources"]["cpu_limit_milli"] += 1
+            elif change == "outside":
+                limits["outside_upper_bytes"] = limits["system_memory_max_bytes"]
+            elif change == "pages":
+                limits["huge_pools"][0]["pages"] = "1"
+            elif change == "grid":
+                sizing["automatic_cpu"]["qualified_millicores"].pop()
+            elif change == "sizing":
+                del parent["compute_sizing"]
+            else:
+                sizing["default_bounds"]["max_cpu_milli"] += parent["bounds"]["max_cpu_milli"]
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                project(base, choice, material)
+
+    def test_parent_pin_remains_mandatory_on_both_majors(self):
+        for pg in (17, 18):
+            for field in ("runner", "qualifier"):
+                base, choice, material, _ = self.committed_parent(pg)
+                material[0][field] = material[0]["guest"]
+                with self.assertRaises(ValueError):
+                    project(base, choice, material)
+
     def test_both_majors_inherit_authority_and_distinct_resources(self):
         for pg, cpu, mib, version in ((17, 500, 1024, 1), (18, 750, 1280, 2)):
             base, choice, material = inputs(pg, cpu, mib, version)
